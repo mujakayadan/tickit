@@ -1,29 +1,55 @@
 <p align="center">
-  <img src="docs/assets/hero.svg" alt="Tickit. Your agent investigates a failed build. You decide whether to open an issue." width="100%" />
+  <img src="docs/assets/hero.svg" alt="Tickit gives coding agents three levels of access. Read build logs automatically, ask before rebuilding a preview, and keep production locked by default." width="100%" />
 </p>
 
 <p align="center">
-  <a href="docs/setup.md"><strong>Setup guide</strong></a> ·
-  <a href="docs/plugins.md"><strong>Explore plugins</strong></a> ·
-  <a href="docs/safety.md"><strong>How approvals work</strong></a>
+  <a href="#get-started"><strong>Get started</strong></a> ·
+  <a href="docs/plugins.md"><strong>Browse plugins</strong></a> ·
+  <a href="docs/safety.md"><strong>Explore safeguards</strong></a> ·
+  <a href="docs/setup.md"><strong>Supported agents</strong></a>
 </p>
 
-**Let your coding agent investigate. Keep control of what changes.** Tickit connects your agent to GitHub, cloud platforms, and your inbox through [litemcp](https://github.com/mujakayadan/litemcp).
+Your build failed. The logs are in Vercel, the change is in GitHub, and the team is waiting for an update in Teams. **Tickit lets your coding agent follow that trail in one conversation.** You decide whether it can rerun the build or post the update.
+
+Tickit bundles tools, specialist skills, and automatic reviews for coding agents. It uses [litemcp](https://github.com/mujakayadan/litemcp) to bring the same workflows to Cursor, Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, and GitHub Copilot.
+
+## What can I ask it to do?
+
+| Task | Try asking |
+| --- | --- |
+| **Diagnose a deployment** | “Compare the failed Vercel build with the last successful one. Which GitHub change should I check first?” |
+| **Review a change** | “Check this diff for security risks, slow queries, coding standards, and docs that no longer match.” |
+| **Start a project** | “Scaffold a TypeScript service, draw the architecture, and write a runbook for the team.” |
+| **Pick up where you left off** | “Find our saved decision about retries and show me where the code implements it.” |
+| **Coordinate a release** | “Find a time on our calendars and draft a release update for Teams or Gmail.” |
+| **Publish research** | “Find related papers, build a BibTeX file, and prepare a LaTeX paper for Zenodo.” |
+
+[Explore the full catalog](docs/plugins.md) for AWS, DigitalOcean, Google Workspace, Microsoft 365, Bitwarden, and other integrations.
+
+## What changes when you give an agent access?
+
+With Tickit, permission to investigate a failed deployment doesn't give the agent permission to ship it. For example, the Vercel plugin treats these as three separate decisions.
+
+- **Read** · The agent can inspect build logs without interrupting you for each lookup.
+- **Write** · Rebuilding a preview asks for your approval and targets preview only.
+- **Privileged** · Production promotion is off by default. Once enabled, it requires approval and confirmation of the exact deployment.
+
+You can limit access to specific repositories or cloud accounts and inspect a redacted audit log. [Guardrails](docs/safety.md) also check shell commands, while [automatic reviews](docs/plugins.md#automatic-code-review) flag issues after edits.
 
 ## Get started
 
-Paste this into Cursor, Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, or GitHub Copilot.
+Paste this into your coding agent.
 
 ```text
 Set up https://github.com/mujakayadan/tickit on this machine.
 ```
 
-Review the install prompts and restart your agent. Sign in to your chosen services from the terminal. You can also [install manually](docs/setup.md#per-harness-setup).
+Review the install prompts, restart your agent, and sign in to the services you want from your terminal. With GitHub connected, try asking *“Why did the latest CI run fail?”*
 
-## Try it with GitHub
+Prefer a [manual setup](docs/setup.md#per-harness-setup)? Compiling the suite for Codex took **398 ms** in a [local benchmark](docs/development.md#codex-compile-benchmark) (median of five runs, excluding installation and sign-in).
 
-> Find the latest failed CI run in this repo. Explain what broke and show me the issue you’d open.
+---
 
-Tickit lets the agent read the failed logs without prompting for each lookup. You can refine the draft in chat. If you ask the agent to file it, Tickit requests approval before creating the issue.
+**Would this help your team?** [Star Tickit on GitHub](https://github.com/mujakayadan/tickit) ⭐
 
 [CLI and configuration](docs/reference.md) · [Development](docs/development.md) · [MIT license](LICENSE)
