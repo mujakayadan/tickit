@@ -252,7 +252,15 @@ function registerCodexPlugins(outDir: string): void {
   const merged = mergeTickitMarketplace(existing, names, home, resolve(outDir));
   writeFileSync(marketplacePath, `${JSON.stringify(merged, null, 2)}\n`);
   console.log(`registered ${names.length} Tickit plugins in ${marketplacePath}`);
-  const codex = resolveBinary("codex");
+  let codex: ReturnType<typeof resolveBinary>;
+  try {
+    codex = resolveBinary("codex");
+  } catch {
+    console.log(
+      `codex CLI not found on PATH; skipped \`codex plugin add\` (${marketplacePath} is ready for Codex app)`,
+    );
+    return;
+  }
   for (const name of names) {
     const result = spawnSync(
       codex.command,
