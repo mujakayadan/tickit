@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img" aria-label="tickit least-privilege architecture: Cloud providers, authoring, knowledge, guardrails, and 7 harnesses">
+  <defs>
+    <linearGradient id="taBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <marker id="taArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#30A2FF"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="360" rx="16" fill="url(#taBg)"/>
+  <rect x="0.75" y="0.75" width="958.5" height="358.5" rx="15.25" fill="none" stroke="#30363D" stroke-width="1.5"/>
+
+  <text x="32" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#58A6FF" letter-spacing="1.2">TICKIT 26-PLUGIN SUITE ARCHITECTURE</text>
+
+  <!-- Column 1: Cloud & External Providers -->
+  <rect x="32" y="50" width="276" height="278" rx="12" fill="#161B22" stroke="#30A2FF" stroke-opacity="0.6"/>
+  <text x="50" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F0F6FC">11 External Providers</text>
+  <text x="50" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#58A6FF">Separate read + write MCP servers</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#C9D1D9">
+    <text x="50" y="124">· ops-github      (PRs, CI, releases)</text>
+    <text x="50" y="144">· ops-aws         (ECS, CFN, costs)</text>
+    <text x="50" y="164">· ops-vercel      (deploys, envs)</text>
+    <text x="50" y="184">· ops-digitalocean(apps, DNS, VMs)</text>
+    <text x="50" y="204">· ops-google      (Gmail, Cal, Drive)</text>
+    <text x="50" y="224">· ops-msgraph     (M365, Teams)</text>
+    <text x="50" y="244">· ops-bitwarden   (vault metadata)</text>
+    <text x="50" y="264">· ops-inhouse     (legal docs/chat)</text>
+    <text x="50" y="284">· ops-zenodo      (DOIs &amp; archival)</text>
+    <text x="50" y="304">· ops-yarba · ops-rea</text>
+  </g>
+
+  <!-- Column 2: Engineering, Knowledge & Authoring -->
+  <rect x="342" y="50" width="276" height="278" rx="12" fill="#161B22" stroke="#A371F7" stroke-opacity="0.6"/>
+  <text x="360" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F0F6FC">9 Knowledge &amp; Authoring</text>
+  <text x="360" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#A371F7">Memory, diagrams, papers &amp; scaffolds</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#C9D1D9">
+    <text x="360" y="124">· ops-memory      (SQLite graph)</text>
+    <text x="360" y="146">· ops-fs          (FTS5 file index)</text>
+    <text x="360" y="168">· ops-scaffold    (Copier templates)</text>
+    <text x="360" y="190">· ops-architecture(ADRs &amp; diagrams)</text>
+    <text x="360" y="212">· ops-latex       (PDF &amp; TikZ)</text>
+    <text x="360" y="234">· ops-mermaid     (diagram renders)</text>
+    <text x="360" y="256">· ops-research    (arXiv, OpenAlex)</text>
+    <text x="360" y="278">· ops-oss         (package vetting)</text>
+    <text x="360" y="300">· ops-models      (model routing)</text>
+  </g>
+
+  <!-- Column 3: Guardrails, Control & Auto-Reviewers -->
+  <rect x="652" y="50" width="276" height="278" rx="12" fill="#161B22" stroke="#FE428E" stroke-opacity="0.6"/>
+  <text x="670" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14" font-weight="700" fill="#F0F6FC">6 Guardrails &amp; Reviewers</text>
+  <text x="670" y="96" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#FE428E">Fail-closed policy + turn-end lenses</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#C9D1D9">
+    <text x="670" y="124">· ops-core        (secrets, GitOps)</text>
+    <text x="670" y="148">· ops-control     (audit, reports)</text>
+    <text x="670" y="172">· ops-security    (OWASP &amp; pinning)</text>
+    <text x="670" y="196">· ops-performance (N+1, blocking IO)</text>
+    <text x="670" y="220">· ops-standards   (clean code)</text>
+    <text x="670" y="244">· ops-docs        (freshness &amp; README)</text>
+  </g>
+  <rect x="670" y="268" width="240" height="44" rx="8" fill="#0D1117" stroke="#3FB950" stroke-opacity="0.6"/>
+  <text x="790" y="286" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#3FB950">Compiled via litemcp</text>
+  <text x="790" y="303" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#8B949E">Cursor · Antigravity · Claude · Codex +3</text>
+</svg>
