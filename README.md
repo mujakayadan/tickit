@@ -1,16 +1,25 @@
 <p align="center">
-  <img src="docs/assets/tickit-logo.svg" alt="tickit" width="260" />
+  <img src="docs/assets/hero.svg" alt="tickit: Least-privilege operations toolkit for AI coding agents across 7 harnesses" width="100%" />
 </p>
 
 <p align="center">
-  <em>Canonical agentic toolkit compiled via <code>litemcp</code> for least-privilege work across 7 coding harnesses</em>
+  <a href="#get-started"><strong>Quick Start</strong></a> ·
+  <a href="#whats-inside"><strong>26 Plugins</strong></a> ·
+  <a href="#harness-support-and-capability-matrix"><strong>7 Harnesses</strong></a> ·
+  <a href="#per-harness-setup"><strong>Setup</strong></a> ·
+  <a href="https://github.com/mujakayadan/tickit"><strong>Star on GitHub</strong></a>
 </p>
 
 <p align="center">
+  <a href="https://github.com/mujakayadan/tickit/stargazers">
+    <img src="https://img.shields.io/github/stars/mujakayadan/tickit?style=for-the-badge&color=FE428E&logo=github" alt="GitHub Stars" />
+  </a>
+  <a href="https://github.com/mujakayadan/tickit/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/mujakayadan/tickit/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI" alt="CI status" />
+  </a>
   <img src="https://img.shields.io/badge/Node-%3E%3D24-339933?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node >= 24" />
-  <img src="https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" />
-  <img src="https://img.shields.io/badge/Runtime_Deps-0-30A2FF?style=for-the-badge" alt="Zero runtime dependencies" />
-  <img src="https://img.shields.io/badge/Harnesses-7-1A1B27?style=for-the-badge" alt="Seven coding harnesses" />
+  <img src="https://img.shields.io/badge/Plugins-26-30A2FF?style=for-the-badge" alt="26 Plugins" />
+  <img src="https://img.shields.io/badge/Runtime_Deps-0-1A1B27?style=for-the-badge" alt="Zero runtime dependencies" />
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-FE428E?style=for-the-badge" alt="MIT License" />
   </a>
@@ -18,21 +27,40 @@
 
 ---
 
-# tickit
+AI coding agents become dramatically more useful when they can inspect your cloud deploys, open PRs, check calendars, search literature, and render diagrams, **as long as they cannot accidentally drop a database, leak a secret, or push straight to `main`**.
 
-Canonical agentic toolkit compiled via `litemcp`. Author 26 modular plugins once in `.litemcp/` format, then compile native bundles for **Cursor**, **Antigravity**, **Claude Code**, **Gemini CLI**, **Codex**, **OpenCode**, and **Copilot**. Provider plugins operate external systems with separate read and write tiers, while guardrail, review, architecture, authoring, memory, research, and scaffolding plugins share one policy and standards core with zero runtime dependencies.
+**`tickit`** is a 26-plugin least-privilege operations suite built on [litemcp](https://github.com/mujakayadan/litemcp). Every provider splits read tools (served once on a fast loopback HTTP hub) from write and privileged tools (guarded by schema validation, path allowlists, fail-closed hooks, and typed confirmation), and compiles natively to **Cursor**, **Antigravity**, **Claude Code**, **Codex**, **Gemini CLI**, **OpenCode**, and **GitHub Copilot**.
 
-[`.litemcp/suite.json`](.litemcp/suite.json) declares the full 26-plugin suite and its shared read-hub entrypoint ([`scripts/hub.ts`](scripts/hub.ts)). Each provider plugin ships:
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="tickit 26-plugin least-privilege architecture" width="100%" />
+</p>
 
-| Layer | What it is | Where |
-|---|---|---|
-| MCP (read) | `ops-<p>-read` server: side-effect-free tools served over loopback HTTP by `litemcp serve` (`scripts/hub.ts`) | `mcp.json`, `provider.ts` |
-| MCP (write) | `ops-<p>-write` server: curated mutations over stdio; privileged tools require opt-in and typed `confirm` | `mcp.json`, `provider.ts` |
-| Guardrails | Canonical hooks (`beforeMcp`, `beforeShell`, `beforePrompt`, `afterFileEdit`, `stop`, fail-closed) plus server-side validation, scope checks, and redaction | `hooks/hooks.json`, `lib/core/` |
-| Rules & Skills | Portable canonical rules (`rules/*.md`) and workflows (`skills/*/SKILL.md`) | `rules/*.md`, `skills/*/SKILL.md` |
-| Evals | Policy cases, MCP contract cases, and live agent scenarios | `evals/*.json` |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Tiered Read / Write / Privileged MCPs</h3>
+      <p>138 side-effect-free read tools run on one shared loopback HTTP hub with zero prompts. 86 write and privileged tools run over stdio with strict JSON schemas, scope allowlists, and explicit confirmation.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>Fail-Closed Guardrails &amp; Audit Trail</h3>
+      <p>Block secret leaks in prompts, stop destructive shell commands and direct pushes to <code>main</code>/<code>dev</code>, govern third-party MCP servers, and log redacted JSONL audit trails automatically.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>4 Automatic Turn-End Reviewers</h3>
+      <p>Whenever code or docs change, targeted review lenses check <strong>security</strong>, <strong>performance</strong>, <strong>clean-code standards</strong>, and <strong>documentation freshness</strong> before you commit.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>Persistent Memory, Diagrams &amp; Scaffolds</h3>
+      <p>Includes a local SQLite knowledge graph, FTS5 filesystem index, Copier project templates, LaTeX/TikZ and Mermaid renderers, and academic paper + Zenodo DOI publishing workflows.</p>
+    </td>
+  </tr>
+</table>
 
-## What's inside
+<h2 id="whats-inside">What's inside</h2>
+
+[`.litemcp/suite.json`](.litemcp/suite.json) declares the full 26-plugin suite and its shared read-hub entrypoint ([`scripts/hub.ts`](scripts/hub.ts)):
 
 - **External providers:** `ops-github`, `ops-digitalocean`, `ops-vercel`, `ops-aws`, `ops-msgraph`, `ops-google`, `ops-bitwarden`, `ops-inhouse`, `ops-yarba`, `ops-zenodo`, and `ops-rea` (pinned `rea-agents` MCP bridge).
 - **Scaffolding and architecture:** `ops-scaffold` generates Python, TypeScript, and Java projects from Copier templates ([Scaffolders](#scaffolders)); `ops-architecture` writes `ARCHITECTURE.md`, ADRs, `docs/runbook.md`, `TODO.md`, and cloud icon diagrams ([Architecture and delivery plans](#architecture-and-delivery-plans)).
@@ -479,3 +507,10 @@ See [config.example.json](config.example.json) for defaults.
 ## License
 
 MIT, see [LICENSE](LICENSE). Projects generated by `ops-scaffold` pick their own license (`MIT`, `Apache-2.0`, or `none` for proprietary).
+
+---
+
+<p align="center">
+  <strong>If <code>tickit</code> helped make your AI coding agents safer and more capable, please give it a star!</strong><br/>
+  It helps other engineers discover the toolkit and supports ongoing development.
+</p>

@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="tickit: Canonical plugin toolkit for least-privilege agent operations across 7 coding harnesses">
+  <defs>
+    <linearGradient id="tBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B0F19"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#0D1117"/>
+    </linearGradient>
+    <radialGradient id="tGlowPink" cx="18%" cy="24%" r="48%">
+      <stop offset="0%" stop-color="#FE428E" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FE428E" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="tGlowCyan" cx="84%" cy="76%" r="45%">
+      <stop offset="0%" stop-color="#30A2FF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#30A2FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FE428E"/>
+      <stop offset="50%" stop-color="#A371F7"/>
+      <stop offset="100%" stop-color="#30A2FF"/>
+    </linearGradient>
+    <pattern id="tDots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#30363D" fill-opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <rect width="960" height="280" rx="18" fill="url(#tBg)"/>
+  <rect width="960" height="280" rx="18" fill="url(#tDots)"/>
+  <rect width="960" height="280" rx="18" fill="url(#tGlowPink)"/>
+  <rect width="960" height="280" rx="18" fill="url(#tGlowCyan)"/>
+  <rect x="0.75" y="0.75" width="958.5" height="278.5" rx="17.25" fill="none" stroke="#30363D" stroke-width="1.5"/>
+
+  <rect x="44" y="34" width="64" height="4" rx="2" fill="url(#tAccent)"/>
+
+  <text x="44" y="88" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="44" font-weight="800" fill="#F0F6FC" letter-spacing="-0.8">tickit</text>
+  <rect x="180" y="61" width="160" height="26" rx="13" fill="#161B22" stroke="#FE428E" stroke-opacity="0.65"/>
+  <text x="260" y="78" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#FE428E">26 PLUGINS · 7 HARNESSES</text>
+
+  <text x="44" y="124" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="500" fill="#C9D1D9">Least-privilege operations toolkit for AI coding agents.</text>
+  <text x="44" y="150" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#8B949E">Tiered read/write MCP servers, fail-closed guardrail hooks,</text>
+  <text x="44" y="172" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#8B949E">automatic code reviewers, and persistent memory in one suite.</text>
+
+  <!-- Stat pills -->
+  <g transform="translate(44, 206)">
+    <rect width="136" height="38" rx="10" fill="#161B22" stroke="#30363D"/>
+    <text x="14" y="16" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10" font-weight="700" fill="#8B949E" letter-spacing="0.6">CURATED TOOLS</text>
+    <text x="14" y="31" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#58A6FF">224 (138R / 86W)</text>
+
+    <rect x="148" width="136" height="38" rx="10" fill="#161B22" stroke="#30363D"/>
+    <text x="162" y="16" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10" font-weight="700" fill="#8B949E" letter-spacing="0.6">GUARDRAILS</text>
+    <text x="162" y="31" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#3FB950">Fail-closed</text>
+
+    <rect x="296" width="142" height="38" rx="10" fill="#161B22" stroke="#30363D"/>
+    <text x="310" y="16" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10" font-weight="700" fill="#8B949E" letter-spacing="0.6">RUNTIME DEPS</text>
+    <text x="310" y="31" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700" fill="#FE428E">0 (Node &gt;= 24)</text>
+  </g>
+
+  <!-- Right side: 3-tier security & capability stack -->
+  <g transform="translate(534, 34)">
+    <rect x="0" y="0" width="382" height="60" rx="12" fill="#161B22" stroke="#3FB950" stroke-opacity="0.7"/>
+    <circle cx="22" cy="24" r="5" fill="#3FB950"/>
+    <text x="36" y="28" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#F0F6FC">Read Tier · 138 side-effect-free tools</text>
+    <text x="36" y="47" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#8B949E">1 loopback HTTP hub · zero prompts · instant</text>
+
+    <rect x="0" y="74" width="382" height="60" rx="12" fill="#161B22" stroke="#30A2FF" stroke-opacity="0.7"/>
+    <circle cx="22" cy="98" r="5" fill="#30A2FF"/>
+    <text x="36" y="102" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#F0F6FC">Write Tier · 86 scoped mutations</text>
+    <text x="36" y="121" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#8B949E">Schema validated · path allowlist · approval</text>
+
+    <rect x="0" y="148" width="382" height="60" rx="12" fill="#161B22" stroke="#FE428E" stroke-opacity="0.7"/>
+    <circle cx="22" cy="172" r="5" fill="#FE428E"/>
+    <text x="36" y="176" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#F0F6FC">Guardrails &amp; 4 Auto Reviewers</text>
+    <text x="36" y="195" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#8B949E">Security · Performance · Standards · Docs + Audit</text>
+  </g>
+</svg>
