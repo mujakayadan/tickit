@@ -1,0 +1,141 @@
+# Tickit plugins
+
+[Tickit](../README.md) · [Setup](setup.md) · [Plugins](plugins.md) · [Safety](safety.md) · [CLI and configuration](reference.md) · [Development](development.md)
+
+[`.litemcp/suite.json`](../.litemcp/suite.json) declares the suite and its shared read-hub entrypoint ([`scripts/hub.ts`](../scripts/hub.ts)):
+
+- **External providers:** `ops-github`, `ops-digitalocean`, `ops-vercel`, `ops-aws`, `ops-msgraph`, `ops-google`, `ops-bitwarden`, `ops-inhouse`, `ops-yarba`, `ops-zenodo`, and `ops-rea` (pinned `rea-agents` MCP bridge).
+- **Scaffolding and architecture:** `ops-scaffold` generates Python, TypeScript, and Java projects from Copier templates ([Scaffolders](#scaffolders)); `ops-architecture` writes `ARCHITECTURE.md`, ADRs, `docs/runbook.md`, `TODO.md`, and cloud icon diagrams ([Architecture and delivery plans](#architecture-and-delivery-plans)).
+- **Diagram and paper authoring:** `ops-mermaid` and `ops-latex` render Mermaid diagrams, LaTeX documents, and TikZ figures with local preview PNGs ([Authoring](#authoring-mermaid-and-latex)).
+- **Guardrails and control plane:** `ops-core` enforces secret blocking, [safety guardrails](safety.md#safety-guardrails), third-party MCP policies, audit logging, and the operating-model rule; `ops-control` inspects suite status, audits, reviews, enabled plugins, user profiles, and feedback reports, and ships the `suite-maintainer` agent and workflow ([Suite control](#suite-control)).
+- **Automatic code review:** `ops-security`, `ops-performance`, `ops-standards`, and `ops-docs` record edits and prompt targeted turn-end reviews ([Automatic code review](#automatic-code-review)).
+- **Knowledge, research, and routing:** `ops-memory` keeps a scoped knowledge graph, `ops-fs` maintains a local SQLite + FTS5 filesystem tree index, `ops-oss` vets open-source packages and repos, `ops-research` searches OpenAlex, arXiv, and Semantic Scholar, and `ops-models` advises on model and effort selection.
+
+## Sessions
+
+Every supported harness keeps local sessions tied to the workspace folder opened on your machine. Keep each topic in its own folder under a dedicated code root rather than moving or renaming active workspace folders, and avoid opening a parent shelf folder as one mixed workspace. When two agents work in the same repository at the same time, isolate the second agent in a linked worktree (`ops worktree add`) rather than sharing a working tree. The `workspace-sessions` skill (`ops-core`) documents local vs. remote agent sessions across harnesses.
+
+## Providers
+
+### Microsoft 365 (`ops-msgraph`)
+
+`ops-msgraph` calls the Microsoft Graph REST API v1.0 directly over Node `fetch()` with OAuth2 v2 PKCE (`S256`) and rolling 90-day refresh tokens (`offline_access`) stored in `~/.ops/msgraph/connections.json` (`mode 0600`).
+- **Read:** identity (`msgraph_whoami`, `msgraph_connection_list`), mail list/get/folders, people search, calendars, events (recurrences expanded), meeting-time suggestions, joined teams, channels, chats, and messages.
+- **Write (always approved):** send, draft (up to 10 attachments, 25 MB each; Graph upload sessions above 3 MB; `msgraph_mail_attach`), reply, forward, move, mark mail; create, update, respond to, and cancel events; post Teams chat/channel messages and thread replies; `msgraph_connection_use` to switch active connections. Nothing hard-deletes.
+- **Accounts:** `ops msgraph login` (or `node plugins/ops-msgraph/login-browser.ts`) per account (pure-Node PKCE browser flow by default or `--authType deviceCode` fallback; supports both personal MSA and work/school; Teams requires work/school) and `ops msgraph status` to check readiness. `msgraph_connection_use` or `providers.msgraph.account` selects the active account.
+- **Guards:** `providers.msgraph.scope.allowedRecipientDomains` fences recipients, `providers.msgraph.scope.allowedRoots` fences attachments (with `~/.ops` always blocked), `secret-file-read` blocks shell reads under `~/.ops/msgraph/`, and message/event bodies are treated as untrusted data. See `msgraph-setup` and `m365-assistant`.
+
+### Google (`ops-google`)
+
+`ops-google` acts on Gmail, Google Calendar, contacts (People), Meet, and Drive via [gog](https://gogcli.sh/) (`gog`).
+- **Read:** identity and auth list, Gmail search/get/labels, contacts search, calendars, events, free/busy, Meet space get/history/participants, Drive list/search/get/tree.
+- **Write (always approved):** send, draft, reply, forward, trash, archive, and mark mail; create, update, respond to, and delete events; create/update/end Meet spaces; create Drive folders, share, and trash files.
+- **Accounts:** `gog auth credentials`, then `gog auth add you@example.com --services gmail,calendar,drive,contacts,people,meet`. `providers.google.account` or the `account` parameter selects a mailbox.
+- **Guards:** `providers.google.scope.allowedRecipientDomains` fences Gmail, invitations, and Drive shares. See `google-setup` and `google-assistant`.
+
+### Bitwarden (`ops-bitwarden`)
+
+`ops-bitwarden` interacts with Bitwarden vaults through the [Bitwarden CLI](https://bitwarden.com/help/cli/) (`bw`) using `BW_SESSION` from the host `process.env` only.
+- **Read (metadata only):** vault status (`bitwarden_status`, `bitwarden_whoami`), folders, organization collections, item search, and item metadata (`id`, `name`, `type`, `folderId`, `organizationId`, `collectionIds`, `username`, `uris`, custom field names/types, presence flags, and dates). Passwords, TOTP seeds, notes, cards, identities, SSH keys, password history, and custom field values are stripped before returning.
+- **Write (blind secret broker, always approved):** `bitwarden_sync`, `bitwarden_inject_env` (writes mapped fields into `.env` files at `0o600` with typed `confirm: "inject:<basename>"`, returning only path and written key names), `bitwarden_create_login`, and `bitwarden_rotate_password` (generates 20–128 char passwords in Node with typed `confirm: "rotate:<id>"`, never returning plaintext secrets).
+- **Guards:** `providers.bitwarden.scope.allowedRoots` fences `.env` targets, and `beforeShell` denies secret-printing `bw` commands (`bw get password|totp|notes|exposed|exposure|item|attachment`, `bw list items`, `bw export`, `bw unlock --raw`, `bw serve`, `--session`). See `bitwarden-setup` and `bitwarden-vault-ops`.
+
+### YARBA, REA, Inhouse, and Zenodo (`ops-yarba`, `ops-rea`, `ops-inhouse`, `ops-zenodo`)
+
+- **`ops-yarba`:** reads published [YARBA](https://yarba.app) portfolios (`yarba_status`, `yarba_portfolio`) using `YARBA_PORTFOLIO_TOKEN` (`X-Portfolio-Site-Token`).
+- **`ops-rea`:** pins the upstream [REA](https://github.com/morluto/rea) (`rea-agents`) MCP in `plugins/ops-rea/mcp.json`.
+- **`ops-inhouse`:** creates and queries [Inhouse](https://www.inhouse.ai) threads, uploads evidence (`<= 25 MB`), posts thread replies, polls thread completion, reads/paginates messages, document library, and document text (`offset`/`limit`), and saves documents to disk (`inhouse_document_save`) using the live token in `~/.ops/inhouse.token` or `INHOUSE_ACCESS_TOKEN` (`ops inhouse login`, `ops inhouse status`, immediate effect with no restart; see `inhouse-setup`).
+- **`ops-zenodo`:** reads and publishes [Zenodo](https://zenodo.org) depositions (`zenodo_status`, `zenodo_deposition_list`, `zenodo_deposition_get`, `zenodo_deposition_create`, `zenodo_deposition_update`, `zenodo_file_upload`, `zenodo_deposition_publish`, `zenodo_deposition_newversion`) against production (`ZENODO_TOKEN`) or sandbox (`ZENODO_SANDBOX_TOKEN || ZENODO_TOKEN`) with serialized 1,500 ms inter-request spacing, `429`/`502`/`503`/`504` backoff, immediate zero-retry fail-fast on WAF HTML `403` blocks, `providers.zenodo.scope.allowedRoots` upload fencing (`<= 50 MB`), and `beforeShell` steering (`zenodo-use-mcp`; see `zenodo-archival`).
+
+## Automatic code review
+
+Install any combination of `ops-security`, `ops-performance`, `ops-standards`, and `ops-docs` to review every turn that edits code or docs:
+
+| Lens | Plugin | Reviews | Static hints on added lines |
+|---|---|---|---|
+| Security | `ops-security` | code and infrastructure files | string-built SQL or shell commands, `eval`, raw HTML sinks, hardcoded secrets, disabled TLS, weak crypto, unsafe deserialization, CORS `*`, workflow script injection, permissive containers |
+| Performance | `ops-performance` | code (excludes tests) | queries or `await` inside loops, `forEach(async`, sync I/O, `SELECT *`, unbounded queries, nested scans, JSON clones |
+| Standards | `ops-standards` | code, infrastructure, and docs (excludes changelogs) | history narration, commented-out code, `legacy`/`V1`/`@deprecated` duplicates, TODO markers, unreasoned suppressions, debug leftovers, personal paths |
+| Docs | `ops-docs` | code, infrastructure, and docs (excludes tests and changelogs) | stale identifier references, broken relative links, missing backticked repo paths |
+
+1. **Track edits:** `afterFileEdit` hooks record changed files and static hints into a shared per-conversation log in `~/.ops/review/` (pruned after 7 days).
+2. **Request review:** `stop` hooks emit a single combined review prompt naming changed files and attached hints (`security-review`, `performance-review`, `standards-review`, `docs-review`). Changes of 8+ files delegate to read-only reviewer subagents.
+3. **Prevent loops:** review edits do not re-trigger another round (`maxRounds: 1` by default). Always-on rules (`secure-by-default`, `performance-aware`, `clean-code`, `docs-current`) keep code aligned from the start. Turn reviews off with `review.enabled: false`, `review.lenses.<lens>: false`, or `OPS_REVIEW=off`.
+
+## Suite control
+
+`ops-control` manages suite state and feedback intake through `ops-control-read` and `ops-control-write` (10 tools: 6 read, 4 write):
+
+| Tool | Tier | What it does |
+|---|---|---|
+| `control_status` | read | Suite checkout and branch, active host harness and compiled bundles, read hub status, plugin versions and enabled state, review settings, and privileged flags |
+| `control_audit` | read | Newest-first redacted audit records filtered by days, source, decision, and text |
+| `control_reviews` | read | Per-conversation changed files, static hints, and review requests |
+| `control_review_set` | write | Toggle reviews or lenses, `maxRounds`, `minChangedLines`, `maxFiles` |
+| `control_plugin_set` | write | Enable or disable plugins (`suite.disabledPlugins`); recompile harness bundles or reload session to apply |
+| `control_profile_get` | read | User expertise level, role, and standing preferences |
+| `control_profile_set` | write | Save expertise level, role, and preferences to `~/.ops/profile.json` |
+| `control_report` | read | Submit a redacted, home-path-scrubbed feedback report (`~/.ops/feedback/reports.json`, SHA-256 fingerprint dedup) with live diagnostics and self-service `driftHints` |
+| `control_reports` | read | List local feedback reports filtered by `status`, `type`, `component`, and `limit` with an untrusted-data notice |
+| `control_report_update` | write | Update report `status`, `disposition`, linked GitHub issue/PR URLs, `fixCommit`, and `resolutionNote` |
+
+`ops-control` edits only `review` and `suite` in `~/.ops/config.json`, `~/.ops/profile.json`, and `~/.ops/feedback/reports.json`. Guardrail overrides, `allowPrivileged`, credentials, scopes, and third-party MCP policies stay user-managed. Project agents call `control_report` once when hitting suite bugs, gaps, MCP outages, or guardrail issues; the `suite-maintainer` agent (`suite-maintainer` skill) verifies claims against code, audit logs, and tests, files clean `mujakayadan/tickit` GitHub issues, lands PRs to `dev`, and updates report triage state.
+
+## User profile, memory, filesystem, and research
+
+- **Profile (`~/.ops/profile.json`):** `ops-core`'s `sessionStart` hook injects your expertise level (`senior-engineer`, `engineer`, `technical`, `non-technical`), role, and up to 20 short preferences into each new conversation.
+- **Memory (`ops-memory`):** maintains a scoped knowledge graph (`global`, `user`, `project:<owner>/<repo>`) in `~/.ops/memory/graph.json` (`OPS_MEMORY_FILE`) via `memory_status`, `memory_search`, `memory_open`, `memory_remember`, and `memory_forget`. `sessionStart` injects a user-scope digest, and `stop` prompts optional fact harvesting (`memory.harvest.enabled: false` or `OPS_MEMORY_HARVEST=off` disables it).
+- **Filesystem index (`ops-fs`):** maintains a read-only local SQLite + FTS5 tree index in `~/.ops/fs/index.sqlite` (`fs_status`, `fs_roots`, `fs_label`, `fs_scan`, `fs_enrich`, `fs_search`, `fs_tree`) with three-state directory labels (`root`, `project`, `skip`/`noise`).
+- **Open-source vetting (`ops-oss`):** evaluates packages and repos via [deps.dev](https://deps.dev), [OSV](https://osv.dev), and [OpenSSF Scorecard](https://scorecard.dev) (`oss_package`, `oss_project`).
+- **Literature (`ops-research`):** searches [OpenAlex](https://openalex.org), [arXiv](https://arxiv.org), and [Semantic Scholar](https://www.semanticscholar.org) (`research_search`, `research_paper`, `research_related`, `research_save` for verified BibTeX).
+- **Model routing (`ops-models`):** inspects available model plans (`models_account`) and recommends model/effort tiers (`models_route`) with safe defaults across harnesses.
+
+## Authoring (Mermaid and LaTeX)
+
+Both plugins render locally and write preview PNGs to a temp folder so the agent can inspect layout visually:
+
+| | `ops-mermaid` | `ops-latex` |
+|---|---|---|
+| Use for | flowcharts, sequence, state, class, ER, Gantt, git graphs, mind maps | documents, papers, equations, and complex TikZ/PGFPlots figures |
+| Read (auto-allowed) | `mermaid_status`, `mermaid_preview` (inline, `.mmd`, or Markdown fenced blocks) | `latex_status`, `latex_preview` (`.tex` or TikZ snippet) |
+| Write (approved) | `mermaid_render` to `.svg`, `.png`, or `.pdf` | `latex_render` to `.pdf`, `.svg`, or `.png` |
+| Needs (`ops setup`) | `mermaid-cli` plus Chrome, Chromium, or Edge | MiKTeX or TeX Live (`pdftocairo` or `dvisvgm` with `--optional`) |
+
+The shared `diagram-routing` rule routes cloud/infrastructure topology views to `ops-architecture` and picks between Mermaid and LaTeX/TikZ by diagram complexity. Compiles disable shell escape, enforce `openout_any=p`, and respect `providers.<p>.scope.allowedRoots`.
+
+## Architecture and delivery plans
+
+`ops-architecture` (`architecture-blueprint` skill) creates or updates `ARCHITECTURE.md`, `docs/adr/NNNN-*.md`, `docs/runbook.md`, `docs/architecture/*.diagram.json` (+ rendered PNG/SVG via Python `diagrams` + Graphviz), and `TODO.md`.
+
+| Tool | Tier | What it does |
+|---|---|---|
+| `architecture_status` | read | Checks `uv` and Graphviz availability (`ops setup ops-architecture`) |
+| `architecture_icons` | read | Searches available cloud/service icon classes |
+| `architecture_preview` | read | Validates a spec and renders a temporary preview PNG |
+| `architecture_render` | write | Renders a spec to PNG or SVG alongside the JSON spec |
+| `architecture_check` | read | Verifies all 19 sections, requirement traceability, task fields, acyclic dependencies, ADRs, rendered diagrams, and relative links |
+
+Once approved, `github_issues_import` (`ops-github`) syncs milestones, epics, and `T-*` tasks into GitHub Issues labelled `plan`.
+
+## Scaffolders
+
+`copier.yml` and `templates/` form one unified [Copier](https://copier.readthedocs.io/) template across Python, TypeScript, and Java:
+
+| Language | Profiles | Runtime | Toolchain |
+|---|---|---|---|
+| Python | `package` (typed src layout), `backend` (FastAPI, SQLModel, Alembic) | 3.13 | uv, Ruff, ty, pytest, prek, `uv_build` |
+| TypeScript | `next` (Next.js App Router, Turbopack) | Node 24 | pnpm, Biome, TypeScript 7, Vitest + Testing Library, prek |
+| Java | `simple` (main class), `backend` (Spring Boot, JDBC, Flyway, Postgres, Testcontainers), `library` (package tree) | 25 | Gradle wrapper (Kotlin DSL, version catalog, foojay toolchains), Spotless, Error Prone + NullAway (JSpecify), JUnit, prek |
+
+Generated repositories include `AGENTS.md` (with synced engineering standards), agent rules/skills, optional Context7/GitHub MCP configs, GitHub Actions CI (`ci.yml`, `pr-policy.yml`, `release.yml`, optional `image.yml` and `api-compat.yml`), Dependabot, `.editorconfig`, `.gitattributes`, `.vscode/extensions.json`, and an initial `main` commit.
+
+**From the agent:** `scaffold-project` interviews the user (including license, copyright holder, and GitHub visibility), runs `scaffold_create`, bootstraps GitOps via `gitops-workflow`, and hands off to `architecture-blueprint`.
+
+**From a shell:**
+
+```sh
+uvx copier copy --trust https://github.com/mujakayadan/tickit.git ~/code/my-app
+cd ~/code/my-app && uvx copier update --trust
+```
+
+Run `pnpm run templates:test` before pushing template changes to render every profile and execute each generated project's lint, typecheck, test, build, and `prek` checks.
