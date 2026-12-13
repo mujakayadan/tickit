@@ -3,6 +3,7 @@ import {
   chmodSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -175,16 +176,95 @@ function fieldTypeName(type: number | undefined): FieldTypeName {
   }
 }
 
-/** True when host environment defines a non-empty BW_SESSION key. */
-export function hasSessionEnv(env: NodeJS.ProcessEnv = process.env): boolean {
-  return Boolean(env.BW_SESSION?.trim());
+export type BitwardenSessionSource = "env" | "file" | "none";
+
+export interface BitwardenSessionResolution {
+  session: string | null;
+  source: BitwardenSessionSource;
+  sessionPath: string;
 }
 
-/** Require BW_SESSION in host process.env; never accepts session tokens via MCP args. */
+function resolveOpsHomeForEnv(env: NodeJS.ProcessEnv): string | null {
+  if (env.OPS_HOME?.trim()) return env.OPS_HOME.trim();
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim();
+  if (home) return join(home, ".ops");
+  return env === process.env ? opsHome() : null;
+}
+
+/** Path to the live Bitwarden session file (`~/.ops/bitwarden.session`, honoring `OPS_HOME`). */
+export function bitwardenSessionPath(env: NodeJS.ProcessEnv = process.env): string {
+  const dir = resolveOpsHomeForEnv(env) ?? opsHome();
+  return join(dir, "bitwarden.session");
+}
+
+/** Resolve the active Bitwarden session from `~/.ops/bitwarden.session` (live) or `BW_SESSION`. */
+export function resolveBitwardenSession(
+  env: NodeJS.ProcessEnv = process.env,
+): BitwardenSessionResolution {
+  const opsDir = resolveOpsHomeForEnv(env);
+  const sessionPath = join(opsDir ?? opsHome(), "bitwarden.session");
+  if (opsDir && existsSync(sessionPath)) {
+    try {
+      const raw = readFileSync(sessionPath, "utf8").trim();
+      if (raw) {
+        return { session: raw, source: "file", sessionPath };
+      }
+    } catch {
+      // Fall through to env check when file cannot be read.
+    }
+  }
+  const fromEnv = env.BW_SESSION?.trim();
+  if (fromEnv) {
+    return { session: fromEnv, source: "env", sessionPath };
+  }
+  return { session: null, source: "none", sessionPath };
+}
+
+/** Atomically save a Bitwarden session key to `~/.ops/bitwarden.session` with mode `0600`. */
+export function writeBitwardenSession(
+  rawSession: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const session = rawSession.trim();
+  if (!session) {
+    throw new ToolError("Refusing to write an empty Bitwarden session key.");
+  }
+  const target = bitwardenSessionPath(env);
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmp, `${session}\n`, { encoding: "utf8", mode: 0o600 });
+  try {
+    chmodSync(tmp, 0o600);
+  } catch {
+    // Windows ACLs govern user profile ownership.
+  }
+  renameSync(tmp, target);
+  try {
+    chmodSync(target, 0o600);
+  } catch {
+    // Windows ACLs govern user profile ownership.
+  }
+  return target;
+}
+
+/** Delete `~/.ops/bitwarden.session` if present. Returns true if a file was removed. */
+export function clearBitwardenSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  const target = bitwardenSessionPath(env);
+  if (!existsSync(target)) return false;
+  rmSync(target, { force: true });
+  return true;
+}
+
+/** True when a non-empty Bitwarden session is available from ~/.ops/bitwarden.session or BW_SESSION. */
+export function hasSessionEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return resolveBitwardenSession(env).session !== null;
+}
+
+/** Require a live Bitwarden session from ~/.ops/bitwarden.session or BW_SESSION; never accepts session tokens via MCP args. */
 export function assertSessionEnv(env: NodeJS.ProcessEnv = process.env): void {
   if (!hasSessionEnv(env)) {
     throw new ToolError(
-      "Missing BW_SESSION in host environment. Unlock your vault in a terminal with `bw unlock --raw` and set BW_SESSION before starting the MCP server.",
+      "Missing BW_SESSION in host environment or ~/.ops/bitwarden.session. Run `ops bitwarden unlock` in your terminal (or `bw unlock --raw` and export BW_SESSION); `ops bitwarden unlock` takes effect immediately with no restart needed.",
     );
   }
 }
@@ -194,12 +274,12 @@ function normalizeBwError(err: unknown): ToolError {
   const safe = redact(rawMessage);
   if (/vault is locked/i.test(safe)) {
     return new ToolError(
-      "Bitwarden vault is locked (missing or expired BW_SESSION). Unlock in your terminal with `bw unlock` and set BW_SESSION in the host environment.",
+      "Bitwarden vault is locked (missing or expired BW_SESSION). Run `ops bitwarden unlock` in your terminal (takes effect immediately, no restart needed).",
     );
   }
   if (/not logged in/i.test(safe)) {
     return new ToolError(
-      "Bitwarden CLI is not logged in. Run `bw login` in your terminal, then `bw unlock` and set BW_SESSION in the host environment.",
+      "Bitwarden CLI is not logged in. Run `bw login` in your terminal, then `ops bitwarden unlock`.",
     );
   }
   if (/more than one result/i.test(safe)) {
@@ -213,17 +293,36 @@ function normalizeBwError(err: unknown): ToolError {
   return new ToolError(safe);
 }
 
-async function runBwJson<T>(cli: Cli, args: string[], options?: { input?: string }): Promise<T> {
+function bwSessionCliEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> | undefined {
+  const { session } = resolveBitwardenSession(env);
+  return session ? { BW_SESSION: session } : undefined;
+}
+
+async function runBwJson<T>(
+  cli: Cli,
+  args: string[],
+  options?: { input?: string; env?: NodeJS.ProcessEnv },
+): Promise<T> {
+  const cliEnv = bwSessionCliEnv(options?.env);
   try {
-    return await cli<T>(args, { parse: "json", ...options });
+    return await cli<T>(args, {
+      parse: "json",
+      ...(options?.input !== undefined ? { input: options.input } : {}),
+      ...(cliEnv ? { env: cliEnv } : {}),
+    });
   } catch (err) {
     throw normalizeBwError(err);
   }
 }
 
-async function runBwText(cli: Cli, args: string[]): Promise<string> {
+async function runBwText(
+  cli: Cli,
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const cliEnv = bwSessionCliEnv(env);
   try {
-    return await cli(args, { parse: "text" });
+    return await cli(args, { parse: "text", ...(cliEnv ? { env: cliEnv } : {}) });
   } catch (err) {
     throw normalizeBwError(err);
   }
@@ -311,7 +410,7 @@ export async function getVaultStatus(
   cli: Cli,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<SanitizedStatus> {
-  const raw = await runBwJson<BwStatusRaw>(cli, ["status"]);
+  const raw = await runBwJson<BwStatusRaw>(cli, ["status"], { env });
   return sanitizeStatus(raw, env);
 }
 
@@ -330,12 +429,12 @@ export async function getWhoami(
   const st = await getVaultStatus(cli, env);
   if (st.status === "unauthenticated") {
     throw new ToolError(
-      "Bitwarden CLI is not logged in. Run `bw login` in your terminal, then `bw unlock --raw` and set BW_SESSION in the host environment.",
+      "Bitwarden CLI is not logged in. Run `bw login` in your terminal, then `ops bitwarden unlock`.",
     );
   }
   if (!st.unlocked || !st.sessionConfigured) {
     throw new ToolError(
-      "Bitwarden vault is locked or BW_SESSION is missing. Unlock in your terminal with `bw unlock --raw` and set BW_SESSION in the host environment.",
+      "Bitwarden vault is locked or BW_SESSION is missing. Run `ops bitwarden unlock` in your terminal (takes effect immediately, no restart needed).",
     );
   }
   return {
@@ -357,7 +456,7 @@ export async function listFolders(
   assertSessionEnv(env);
   const args = ["list", "folders"];
   if (search) args.push("--search", notFlag(search, "search"));
-  const folders = await runBwJson<BwFolderRaw[]>(cli, args);
+  const folders = await runBwJson<BwFolderRaw[]>(cli, args, { env });
   return (Array.isArray(folders) ? folders : []).map(sanitizeFolder);
 }
 
@@ -372,7 +471,7 @@ export async function listCollections(
   if (opts.search) args.push("--search", notFlag(opts.search, "search"));
   if (opts.organizationId)
     args.push("--organizationid", notFlag(opts.organizationId, "organizationId"));
-  const collections = await runBwJson<BwCollectionRaw[]>(cli, args);
+  const collections = await runBwJson<BwCollectionRaw[]>(cli, args, { env });
   return (Array.isArray(collections) ? collections : []).map(sanitizeCollection);
 }
 
@@ -401,7 +500,7 @@ export async function searchItems(
   }
   if (opts.trash) args.push("--trash");
 
-  const items = await runBwJson<BwItemRaw[]>(cli, args);
+  const items = await runBwJson<BwItemRaw[]>(cli, args, { env });
   const limit = opts.limit ?? 50;
   return (Array.isArray(items) ? items : []).slice(0, limit).map(sanitizeItemMetadata);
 }
@@ -414,7 +513,7 @@ export async function getItemMetadata(
 ): Promise<SanitizedItemMetadata> {
   assertSessionEnv(env);
   const safeId = notFlag(id, "id");
-  const item = await runBwJson<BwItemRaw>(cli, ["get", "item", safeId]);
+  const item = await runBwJson<BwItemRaw>(cli, ["get", "item", safeId], { env });
   return sanitizeItemMetadata(item);
 }
 
@@ -611,7 +710,7 @@ export async function injectEnv(
   const itemCache = new Map<string, BwItemRaw>();
   for (const m of opts.mappings) {
     if (!itemCache.has(m.itemId)) {
-      const item = await runBwJson<BwItemRaw>(cli, ["get", "item", m.itemId]);
+      const item = await runBwJson<BwItemRaw>(cli, ["get", "item", m.itemId], { env });
       itemCache.set(m.itemId, item);
     }
   }
@@ -698,7 +797,7 @@ export async function createLoginItem(
   if (opts.organizationId) {
     args.push("--organizationid", notFlag(opts.organizationId, "organizationId"));
   }
-  const created = await runBwJson<BwItemRaw>(cli, args, { input: encoded });
+  const created = await runBwJson<BwItemRaw>(cli, args, { input: encoded, env });
   return {
     id: created.id ?? "",
     name: created.name ?? opts.name,
@@ -730,7 +829,7 @@ export async function rotateLoginPassword(
     );
   }
   assertSessionEnv(env);
-  const existing = await runBwJson<BwItemRaw>(cli, ["get", "item", safeId]);
+  const existing = await runBwJson<BwItemRaw>(cli, ["get", "item", safeId], { env });
   if (existing.type !== 1 || !existing.login || typeof existing.login !== "object") {
     throw new ToolError(`Bitwarden item "${safeId}" is not a login item and cannot be rotated.`);
   }
@@ -743,7 +842,10 @@ export async function rotateLoginPassword(
     },
   };
   const encoded = encodeBwPayload(updatedPayload);
-  const updated = await runBwJson<BwItemRaw>(cli, ["edit", "item", safeId], { input: encoded });
+  const updated = await runBwJson<BwItemRaw>(cli, ["edit", "item", safeId], {
+    input: encoded,
+    env,
+  });
   return {
     id: updated.id ?? safeId,
     name: updated.name ?? existing.name ?? "",
@@ -760,7 +862,7 @@ export async function syncVault(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ synced: true; lastSync: string | null; serverUrl: string | null }> {
   assertSessionEnv(env);
-  await runBwText(cli, force ? ["sync", "--force"] : ["sync"]);
+  await runBwText(cli, force ? ["sync", "--force"] : ["sync"], env);
   const st = await getVaultStatus(cli, env);
   return {
     synced: true,
