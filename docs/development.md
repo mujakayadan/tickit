@@ -42,3 +42,31 @@ pnpm run templates:test   # full Copier render + language toolchain verification
 ```
 
 See the [architecture](../ARCHITECTURE.md) and [contributor instructions](../AGENTS.md#change-the-suite).
+
+## Codex compile benchmark
+
+The median time to compile Tickit `3bf289d` for Codex with litemcp `c75e858` is **398 ms** on Windows x64, Intel Core i7-14700F, Node.js 26.14.0. Five runs after one warm-up took 408, 391, 398, 381, and 465 ms. Each run starts a fresh Node process and writes the bundle to an empty directory. This measures local compilation only. Installation, sign-in, agent startup, and provider calls are outside the measurement.
+
+Check out the two revisions in adjacent `tickit` and `litemcp` directories. Save this script as a temporary `.mjs` file and run it with Node from the Tickit checkout.
+
+```js
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const samples = [];
+for (let i = 0; i < 6; i++) {
+  const out = mkdtempSync(join(tmpdir(), "tickit-bench-"));
+  try {
+    const start = performance.now();
+    execFileSync(process.execPath, [
+      "../litemcp/src/cli.ts", "compile", ".", "--to", "codex", "--out", out
+    ]);
+    if (i > 0) samples.push(Math.round(performance.now() - start));
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+}
+console.log(samples, samples.toSorted((a, b) => a - b)[2]);
+```
