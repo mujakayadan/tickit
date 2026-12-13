@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveBinary } from "../packages/core/cli.ts";
 import { opsHome } from "../packages/core/config.ts";
@@ -100,6 +100,15 @@ export function compileArgsFor(
   return args;
 }
 
+function codexMarketplacePluginPath(home: string, outDir: string, name: string): string {
+  const full = join(outDir, name);
+  const rel = relative(home, full);
+  if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+    return `./${rel.split(sep).join("/")}`;
+  }
+  return full.split(sep).join("/");
+}
+
 export function mergeTickitMarketplace(
   existing: unknown,
   pluginNames: string[],
@@ -114,10 +123,7 @@ export function mergeTickitMarketplace(
     ? (root.plugins.filter((p) => p && typeof p === "object") as Record<string, unknown>[])
     : [];
   const paths = new Map(
-    pluginNames.map((name) => [
-      name,
-      `./${relative(home, join(outDir, name)).split(sep).join("/")}`,
-    ]),
+    pluginNames.map((name) => [name, codexMarketplacePluginPath(home, outDir, name)]),
   );
   const merged = plugins.filter((plugin) => !paths.has(String(plugin.name)));
   for (const name of pluginNames) {
@@ -128,15 +134,104 @@ export function mergeTickitMarketplace(
       category: "Productivity",
     });
   }
+  const existingName = typeof root.name === "string" ? root.name.trim() : "";
+  const existingInterface =
+    root.interface && typeof root.interface === "object" && !Array.isArray(root.interface)
+      ? (root.interface as Record<string, unknown>)
+      : {};
+  const existingDisplay =
+    typeof existingInterface.displayName === "string" ? existingInterface.displayName.trim() : "";
   return {
     ...root,
-    name: "tickit",
+    name: existingName || "tickit",
     interface: {
-      ...((root.interface as Record<string, unknown> | undefined) ?? {}),
-      displayName: "Tickit Ops Plugins",
+      ...existingInterface,
+      displayName: existingDisplay || "Tickit Ops Plugins",
     },
     plugins: merged,
   };
+}
+
+export function removeTickitMarketplace(existing: unknown, pluginNames: string[]) {
+  const root =
+    existing && typeof existing === "object" && !Array.isArray(existing)
+      ? (existing as Record<string, unknown>)
+      : {};
+  const plugins = Array.isArray(root.plugins)
+    ? (root.plugins.filter((p) => p && typeof p === "object") as Record<string, unknown>[])
+    : [];
+  const names = new Set(pluginNames);
+  const remaining = plugins.filter((plugin) => {
+    const pluginName = String(plugin.name ?? "");
+    if (names.has(pluginName)) return false;
+    const src =
+      plugin.source && typeof plugin.source === "object" && !Array.isArray(plugin.source)
+        ? (plugin.source as Record<string, unknown>)
+        : undefined;
+    const srcPath = typeof src?.path === "string" ? src.path : "";
+    return !(pluginName.startsWith("ops-") && srcPath.includes(".codex/tickit/"));
+  });
+  return {
+    ...root,
+    plugins: remaining,
+  };
+}
+
+function unregisterCodexPlugins(): void {
+  const home = homedir();
+  const marketplacePath = join(home, ".agents", "plugins", "marketplace.json");
+  if (!existsSync(marketplacePath)) return;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(marketplacePath, "utf8"));
+  } catch {
+    return;
+  }
+  const root =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  const marketplaceName =
+    typeof root.name === "string" && root.name.trim() ? root.name.trim() : "tickit";
+  const plugins = Array.isArray(root.plugins)
+    ? (root.plugins.filter((p) => p && typeof p === "object") as Record<string, unknown>[])
+    : [];
+  const tickitNames = plugins
+    .filter((p) => {
+      const name = String(p.name ?? "");
+      const src =
+        p.source && typeof p.source === "object" && !Array.isArray(p.source)
+          ? (p.source as Record<string, unknown>)
+          : undefined;
+      const srcPath = typeof src?.path === "string" ? src.path : "";
+      return name.startsWith("ops-") && srcPath.includes(".codex/tickit/");
+    })
+    .map((p) => String(p.name));
+
+  if (tickitNames.length > 0) {
+    try {
+      const codex = resolveBinary("codex");
+      for (const name of tickitNames) {
+        spawnSync(
+          codex.command,
+          [...codex.prefixArgs, "plugin", "remove", `${name}@${marketplaceName}`, "--json"],
+          { encoding: "utf8" },
+        );
+      }
+    } catch {
+      // codex CLI may not be installed during uninstall.
+    }
+  }
+
+  const next = removeTickitMarketplace(parsed, tickitNames);
+  if (next.plugins.length === 0) {
+    rmSync(marketplacePath, { force: true });
+    console.log(`removed ${marketplacePath}`);
+  } else {
+    writeFileSync(marketplacePath, `${JSON.stringify(next, null, 2)}\n`);
+    console.log(`removed ${tickitNames.length} Tickit plugin(s) from ${marketplacePath}`);
+  }
 }
 
 function registerCodexPlugins(outDir: string): void {
@@ -154,21 +249,19 @@ function registerCodexPlugins(outDir: string): void {
   let existing: unknown = {};
   if (existsSync(marketplacePath)) existing = JSON.parse(readFileSync(marketplacePath, "utf8"));
   mkdirSync(marketplaceDir, { recursive: true });
-  writeFileSync(
-    marketplacePath,
-    `${JSON.stringify(mergeTickitMarketplace(existing, names, home, resolve(outDir)), null, 2)}\n`,
-  );
+  const merged = mergeTickitMarketplace(existing, names, home, resolve(outDir));
+  writeFileSync(marketplacePath, `${JSON.stringify(merged, null, 2)}\n`);
   console.log(`registered ${names.length} Tickit plugins in ${marketplacePath}`);
   const codex = resolveBinary("codex");
   for (const name of names) {
     const result = spawnSync(
       codex.command,
-      [...codex.prefixArgs, "plugin", "add", `${name}@tickit`, "--json"],
+      [...codex.prefixArgs, "plugin", "add", `${name}@${merged.name}`, "--json"],
       { encoding: "utf8" },
     );
     if (result.status !== 0) {
       throw new Error(
-        `codex plugin add ${name}@tickit failed: ${(result.stderr || result.stdout || result.error?.message || "unknown error").trim()}`,
+        `codex plugin add ${name}@${merged.name} failed: ${(result.stderr || result.stdout || result.error?.message || "unknown error").trim()}`,
       );
     }
   }
@@ -325,7 +418,10 @@ if ([Environment]::GetEnvironmentVariable('${SERVE_TOKEN_ENV}', 'User') -ne $tok
     console.log(`  export ${SERVE_TOKEN_ENV}="$(cat ${tokenFile})"`);
   }
 
-  if (uninstall) return;
+  if (uninstall) {
+    unregisterCodexPlugins();
+    return;
+  }
 
   mkdirSync(home, { recursive: true });
   const cfg = join(home, "config.json");
