@@ -1,3 +1,4 @@
+import type { PersonalIdentity } from "./identity.ts";
 import { findSecrets } from "./redact.ts";
 import type { ReviewLensId } from "./types.ts";
 
@@ -11,6 +12,8 @@ interface LineRule {
   id: string;
   re: RegExp;
   message: string;
+  /** Lines matching `unless` are exempt from this rule (e.g. package author/copyright attribution). */
+  unless?: RegExp;
   /** Workspace-relative paths the rule applies to; all reviewed files when omitted. */
   files?: RegExp;
 }
@@ -184,6 +187,28 @@ const PERSONAL_PATH = new RegExp(
   [WINDOWS_HOME, POSIX_HOME, DATA_DRIVE].map((r) => r.source).join("|"),
   "i",
 );
+const ATTRIBUTION = /\b(?:author|authors|copyright|maintainers?)\b|©/i;
+const PERSONAL_EMAIL =
+  /\b(?!(?:you|user|username|name|example|someone|jane\.doe|john\.doe)@)[\w.+-]+@(?:gmail\.com|googlemail\.com|outlook\.[a-z.]+|hotmail\.[a-z.]+|live\.[a-z.]+|msn\.com|yahoo\.[a-z.]+|ymail\.com|icloud\.com|me\.com|mac\.com|aol\.com|proton\.me|protonmail\.(?:com|ch)|pm\.me|gmx\.[a-z.]+|yandex\.[a-z.]+|mail\.ru|zoho\.com|fastmail\.com|hey\.com|tutanota\.com)\b/i;
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function identityRule(identity: PersonalIdentity): LineRule | undefined {
+  const terms = [
+    ...identity.names.filter((n) => n.trim().length >= 3 && /\s/.test(n)),
+    ...identity.emails.filter((e) => e.includes("@") && !/noreply/i.test(e)),
+  ].map((t) => escapeRegex(t.trim()));
+  if (terms.length === 0) return undefined;
+  return {
+    id: "standards/personal-identity",
+    re: new RegExp(`(?<![\\w.+-])(?:${terms.join("|")})(?![\\w-])`, "i"),
+    unless: ATTRIBUTION,
+    message:
+      "the local git user's name or email; resolve identity at runtime (ops-memory, git config, provider whoami) or use a placeholder",
+  };
+}
 
 const STANDARDS_RULES: LineRule[] = [
   {
@@ -231,6 +256,13 @@ const STANDARDS_RULES: LineRule[] = [
       "user- or machine-specific path; derive it at runtime (home dir, env, config) or use a placeholder such as ~/code/app",
   },
   {
+    id: "standards/personal-email",
+    re: PERSONAL_EMAIL,
+    unless: ATTRIBUTION,
+    message:
+      "personal email address; use a placeholder such as user@example.com or resolve it at runtime",
+  },
+  {
     id: "standards/debug-leftover",
     re: /\bdebugger\s*;|\bconsole\.debug\s*\(|\bbreakpoint\(\)|\bpdb\.set_trace\(/,
     message: "debugging leftover; remove it",
@@ -273,14 +305,20 @@ function scanLines(
   path: string,
   lines: string[],
   base: number | undefined,
+  extra: LineRule[] = [],
 ): ReviewHint[] {
   const hints: ReviewHint[] = [];
   const at = (i: number) => (base === undefined ? undefined : base + i);
-  const applicable = LINE_RULES[lens].filter((r) => !r.files || r.files.test(path));
+  const applicable = [
+    ...LINE_RULES[lens].filter((r) => !r.files || r.files.test(path)),
+    ...extra.filter((r) => !r.files || r.files.test(path)),
+  ];
 
   lines.forEach((text, i) => {
     for (const rule of applicable) {
-      if (rule.re.test(text)) hints.push({ rule: rule.id, message: rule.message, line: at(i) });
+      if (rule.re.test(text) && !rule.unless?.test(text)) {
+        hints.push({ rule: rule.id, message: rule.message, line: at(i) });
+      }
     }
     if (lens === "security") {
       const kinds = findSecrets(text);
@@ -318,14 +356,23 @@ export function scanEdit(
   lens: ScanLensId,
   path: string,
   edits: { newString?: string | undefined }[],
-  fileText?: string,
+  fileText?: string | undefined,
+  identity?: PersonalIdentity | undefined,
 ): ReviewHint[] {
   const seen = new Set<string>();
   const hints: ReviewHint[] = [];
+  const dyn = lens === "standards" && identity ? identityRule(identity) : undefined;
+  const extra = dyn ? [dyn] : [];
   for (const edit of edits) {
     const added = edit.newString ?? "";
     if (!added.trim()) continue;
-    for (const hint of scanLines(lens, path, added.split(/\r?\n/), lineOf(fileText, added))) {
+    for (const hint of scanLines(
+      lens,
+      path,
+      added.split(/\r?\n/),
+      lineOf(fileText, added),
+      extra,
+    )) {
       const key = `${hint.rule}:${hint.line ?? ""}`;
       if (seen.has(key)) continue;
       seen.add(key);

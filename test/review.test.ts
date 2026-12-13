@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { deepMerge, loadConfig } from "../packages/core/config.ts";
+import { localIdentity } from "../packages/core/identity.ts";
 import {
   displayPath,
   REVIEW_MARKER,
@@ -276,6 +277,61 @@ describe("review scanner", () => {
     ]) {
       assert.deepEqual(rules(text), [], text);
     }
+  });
+
+  it("flags personal email addresses but not placeholders, company domains, or attribution", () => {
+    const rules = (text: string, path = "docs/setup.md") =>
+      scanEdit("standards", path, [{ newString: text }]).map((h) => h.rule);
+    assert.deepEqual(rules("Contact ada.lovelace@gmail.com for access."), [
+      "standards/personal-email",
+    ]);
+    for (const text of [
+      "Contact ada@example.com.",
+      "Contact ops@acme.com.",
+      "Use you@gmail.com as the sample login.",
+      '"author": "x@gmail.com"',
+    ]) {
+      assert.deepEqual(rules(text), [], text);
+    }
+  });
+
+  it("flags the local git identity only when an identity is supplied", () => {
+    const identity = { names: ["Ada Lovelace"], emails: ["ada@example.org"] };
+    const rules = (text: string, id: typeof identity | null = identity) =>
+      scanEdit("standards", "docs/guide.md", [{ newString: text }], undefined, id ?? undefined).map(
+        (h) => h.rule,
+      );
+    for (const text of [
+      "Written by Ada Lovelace.",
+      "ADA LOVELACE signs off.",
+      "Mail ada@example.org.",
+    ]) {
+      assert.deepEqual(rules(text), ["standards/personal-identity"], text);
+    }
+    assert.deepEqual(rules("Adalovelace is a handle."), []);
+    assert.deepEqual(rules("Copyright Ada Lovelace"), []);
+    assert.deepEqual(rules("Written by Ada Lovelace.", null), []);
+    assert.ok(
+      !scanEdit("standards", "docs/guide.md", [{ newString: "Ada Lovelace" }], undefined, identity)
+        .map((h) => h.message)
+        .join(" ")
+        .includes("Ada"),
+    );
+  });
+
+  it("reads the local identity through an injected git config reader", () => {
+    const values: Record<string, string> = {
+      "user.name": "Ada Lovelace",
+      "user.email": "ada@example.org",
+    };
+    assert.deepEqual(
+      localIdentity((key) => values[key] ?? ""),
+      { names: ["Ada Lovelace"], emails: ["ada@example.org"] },
+    );
+    assert.deepEqual(
+      localIdentity(() => ""),
+      { names: [], emails: [] },
+    );
   });
 
   it("finds docs that mention identifiers an edit removed", () => {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { localIdentity } from "../packages/core/identity.ts";
 import { PLUGINS_DIR, REPO_ROOT } from "./lib.ts";
 
 const [id, bin, displayName = id] = process.argv.slice(2);
@@ -28,7 +29,7 @@ const files: Record<string, string> = {
       displayName: `Ops: ${displayName}`,
       version: suiteVersion,
       description: `${displayName} operations with separate read and write MCP servers and ${bin} guardrails.`,
-      author: { name: "Muja Kayadan" },
+      author: { name: localIdentity().names[0] ?? "Maintainer" },
       license: "MIT",
       keywords: [id],
       category: "developer-tools",

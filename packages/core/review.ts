@@ -10,6 +10,7 @@ import {
 import { dirname, isAbsolute, join, relative } from "node:path";
 import { loadConfig, reviewDir } from "./config.ts";
 import { type HookHandler, hashPrompt, isMidTurnPrompt } from "./hook-runtime.ts";
+import { localIdentity } from "./identity.ts";
 import { referenceHints, removedIdentifiers, staleMentions } from "./review-docs.ts";
 import { DOC, HISTORY_FILE, lineOf, type ReviewHint, scanEdit } from "./review-scan.ts";
 import type {
@@ -110,7 +111,7 @@ function hintsFor(
     case "security":
     case "performance":
     case "standards":
-      return scanEdit(lens, file, edits, text);
+      return scanEdit(lens, file, edits, text, lens === "standards" ? localIdentity() : undefined);
     case "docs": {
       const abs = payload.filePath ?? "";
       const root = rootOf(abs, payload.workspaceRoots);
