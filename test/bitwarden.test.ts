@@ -20,6 +20,7 @@ import {
   assertSessionEnv,
   type BwItemRaw,
   type BwStatusRaw,
+  clearBitwardenSession,
   encodeBwPayload,
   extractSecretField,
   formatEnvValue,
@@ -30,12 +31,15 @@ import {
   hasSessionEnv,
   injectEnv,
   mergeEnvContent,
+  resolveBitwardenSession,
   sanitizeItemMetadata,
   sanitizeStatus,
+  writeBitwardenSession,
 } from "../plugins/ops-bitwarden/client.ts";
 import { ToolError } from "../plugins/ops-bitwarden/lib/core/schema-helpers.ts";
 import bitwarden from "../plugins/ops-bitwarden/provider.ts";
 import { normalizeCommand } from "../plugins/ops-core/hooks/guardrails.ts";
+import { formatBitwardenStatusReport } from "../scripts/ops.ts";
 
 const ITEM_ID = "11111111-2222-3333-4444-555555555555";
 const ITEM_ID_2 = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -828,7 +832,7 @@ describe("ops-bitwarden vault lock, missing BW_SESSION, and auth hygiene", () =>
       () => getItemMetadata(lockedErrCli, ITEM_ID, { BW_SESSION: "ok" }),
       (err: unknown) => {
         assert.ok(err instanceof ToolError);
-        assert.match(err.message, /vault is locked.*bw unlock/i);
+        assert.match(err.message, /vault is locked.*ops bitwarden unlock/i);
         assert.equal(err.message.includes("LEAKED_INLINE_PASSWORD"), false);
         return true;
       },
@@ -868,6 +872,38 @@ describe("ops-bitwarden vault lock, missing BW_SESSION, and auth hygiene", () =>
           `${tool.name} must not accept "${forbidden}" as an MCP parameter`,
         );
       }
+    }
+  });
+
+  it("reads live ~/.ops/bitwarden.session per call and passes BW_SESSION to cli without restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tickit-bw-session-"));
+    try {
+      const env = { OPS_HOME: dir };
+      assert.equal(hasSessionEnv(env), false);
+      assert.equal(resolveBitwardenSession(env).source, "none");
+      assert.equal(formatBitwardenStatusReport(env).json.ready, false);
+
+      const savedPath = writeBitwardenSession("LIVE_SESSION_FILE_KEY", env);
+      assert.equal(savedPath, join(dir, "bitwarden.session"));
+      assert.equal(hasSessionEnv(env), true);
+      assert.equal(resolveBitwardenSession(env).source, "file");
+      assert.equal(formatBitwardenStatusReport(env).json.ready, true);
+
+      let receivedEnv: Record<string, string> | undefined;
+      const captureCli = (async (_args: string[], opts?: { env?: Record<string, string> }) => {
+        receivedEnv = opts?.env;
+        return { id: ITEM_ID, name: "Demo", type: 1 };
+      }) as unknown as Cli;
+
+      const meta = await getItemMetadata(captureCli, ITEM_ID, env);
+      assert.equal(meta.id, ITEM_ID);
+      assert.deepEqual(receivedEnv, { BW_SESSION: "LIVE_SESSION_FILE_KEY" });
+
+      assert.equal(clearBitwardenSession(env), true);
+      assert.equal(clearBitwardenSession(env), false);
+      assert.equal(hasSessionEnv(env), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

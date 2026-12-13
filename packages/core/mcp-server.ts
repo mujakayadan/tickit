@@ -88,10 +88,11 @@ export function makeContext(
       withBaseArgs = true,
       timeoutMs = cfg.execution.timeoutMs,
       cwd,
+      env: extraEnv,
     } = options;
     const base = withBaseArgs ? (provider.baseArgs ?? []) : [];
     const result = await runCommand(provider.bin, [...creds.args, ...base, ...args], {
-      env: { ...(provider.baseEnv ?? {}), ...creds.env },
+      env: { ...(provider.baseEnv ?? {}), ...creds.env, ...(extraEnv ?? {}) },
       timeoutMs,
       ...(input !== undefined ? { input } : {}),
       ...(cwd !== undefined ? { cwd } : {}),

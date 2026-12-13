@@ -92,6 +92,7 @@ export interface CliOptions {
   withBaseArgs?: boolean;
   timeoutMs?: number;
   cwd?: string;
+  env?: Record<string, string>;
 }
 
 /** Runs the provider CLI with this tier's credentials. JSON output is typed by the caller. */
