@@ -28,7 +28,11 @@ import {
   submitReport,
   UNTRUSTED_NOTICE,
 } from "../plugins/ops-control/reports.ts";
-import { compileArgsFor, defaultHarnessOutDir } from "../scripts/install.ts";
+import {
+  compileArgsFor,
+  defaultHarnessOutDir,
+  mergeTickitMarketplace,
+} from "../scripts/install.ts";
 import { REPO_ROOT } from "../scripts/lib.ts";
 import { formatReportsReport } from "../scripts/ops.ts";
 
@@ -165,7 +169,46 @@ describe("suite install and canonical discovery", () => {
       "/out/cc",
       "--multiplex",
     ]);
+    assert.deepEqual(compileArgsFor("codex", "/suite", "/out/codex", tokenFile), [
+      "compile",
+      "/suite",
+      "--to",
+      "codex",
+      "--out",
+      "/out/codex",
+      "--bridge-self",
+    ]);
     assert.ok(defaultHarnessOutDir("codex", "/home/u").endsWith(join(".codex", "tickit")));
+  });
+
+  it("merges Tickit Codex plugins without dropping other marketplace entries", () => {
+    const result = mergeTickitMarketplace(
+      {
+        name: "old",
+        plugins: [
+          { name: "other", source: { source: "local", path: "./other" } },
+          { name: "ops-control", source: { source: "local", path: "./stale" } },
+        ],
+      },
+      ["ops-control", "ops-github"],
+      "/home/u",
+      "/home/u/.codex/tickit",
+    );
+    assert.deepEqual(result.plugins, [
+      { name: "other", source: { source: "local", path: "./other" } },
+      {
+        name: "ops-control",
+        source: { source: "local", path: "./.codex/tickit/ops-control" },
+        policy: { installation: "INSTALLED_BY_DEFAULT", authentication: "ON_INSTALL" },
+        category: "Productivity",
+      },
+      {
+        name: "ops-github",
+        source: { source: "local", path: "./.codex/tickit/ops-github" },
+        policy: { installation: "INSTALLED_BY_DEFAULT", authentication: "ON_INSTALL" },
+        category: "Productivity",
+      },
+    ]);
   });
 
   it("suitePlugins reads .litemcp/plugin.json and keeps always-on plugins enabled", () => {
