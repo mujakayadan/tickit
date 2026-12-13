@@ -55,7 +55,7 @@ const tools = [
     title: "Current Bitwarden session",
     tier: "read",
     description:
-      "Verify the Bitwarden CLI is logged in and unlocked with BW_SESSION set in the host environment; returns safe account metadata or an actionable unlock hint.",
+      "Verify the Bitwarden CLI is logged in and unlocked via ~/.ops/bitwarden.session or BW_SESSION; returns safe account metadata or an actionable unlock hint.",
     run: (_a, { cli }) => getWhoami(cli),
   }),
   tool({
@@ -290,7 +290,7 @@ const provider: Provider = {
     {
       re: /Master password:|Email address:/i,
       message:
-        "Bitwarden CLI prompted interactively. Run `bw login` / `bw unlock` in your terminal and set BW_SESSION in the host environment.",
+        "Bitwarden CLI prompted interactively. Run `bw login` (if needed) and `ops bitwarden unlock` in your terminal (no restart needed).",
     },
   ],
   setup: [
@@ -305,13 +305,13 @@ const provider: Provider = {
   onboarding: {
     whoami: "bitwarden_whoami",
     signIn: {
-      command: "bw login && bw unlock --raw",
-      note: "unlocks the vault in your terminal; export BW_SESSION in the host environment (never pass master password or BW_SESSION to MCP tools)",
+      command: "ops bitwarden unlock",
+      note: "unlocks the vault in your terminal and saves to ~/.ops/bitwarden.session (mode 0600, takes effect immediately with no restart; never pass master password or BW_SESSION to MCP tools)",
     },
     skill: "bitwarden-setup",
   },
   instructions: {
-    read: "Metadata-only Bitwarden vault access (status, folders, collections, item search/metadata). Passwords, TOTP seeds, notes, cards, identities, SSH keys, and custom field values are stripped. Requires BW_SESSION in host process.env.",
+    read: "Metadata-only Bitwarden vault access (status, folders, collections, item search/metadata). Passwords, TOTP seeds, notes, cards, identities, SSH keys, and custom field values are stripped. Reads ~/.ops/bitwarden.session (from `ops bitwarden unlock`) or host BW_SESSION live per tool call with no restart needed.",
     write:
       "Blind Bitwarden secret broker (sync, create login with generated password, rotate login password, inject secrets into .env files with 0o600 permissions). Plaintext secrets are never returned. Every call requires user approval; inject_env and rotate_password also require typed confirmation.",
   },

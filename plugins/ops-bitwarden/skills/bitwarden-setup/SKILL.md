@@ -1,11 +1,11 @@
 ---
 name: bitwarden-setup
-description: Set up, unlock, or troubleshoot the ops-bitwarden tools (Bitwarden CLI `bw`, host `BW_SESSION` environment setup, and `allowedRoots` scope fencing). Use when `bitwarden_whoami` or `bitwarden_status` reports unauthenticated or locked, when `BW_SESSION` is missing or expired, or when installing the Bitwarden CLI.
+description: Set up, unlock, or troubleshoot the ops-bitwarden tools (Bitwarden CLI `bw`, live `~/.ops/bitwarden.session` via `ops bitwarden unlock`, and `allowedRoots` scope fencing). Use when `bitwarden_whoami` or `bitwarden_status` reports unauthenticated or locked, when a Bitwarden session is missing or expired, or when installing the Bitwarden CLI.
 ---
 
 # Bitwarden setup
 
-`ops-bitwarden` runs the local Bitwarden CLI (`bw`) with `--nointeraction` and reads `BW_SESSION` only from the host `process.env`. Never pass a master password or `BW_SESSION` to MCP arguments, shell `--session` flags, or chat.
+`ops-bitwarden` runs the local Bitwarden CLI (`bw`) with `--nointeraction` and reads the session live per tool call from `~/.ops/bitwarden.session` (written by `ops bitwarden unlock`, mode `0600`) or host `process.env.BW_SESSION`. Never pass a master password or `BW_SESSION` to MCP arguments, shell `--session` flags, or chat.
 
 ## 1. Install `bw`
 
@@ -18,30 +18,30 @@ bw --version
 - macOS / Linux: `brew install bitwarden-cli` (or `@bitwarden/cli` via `ops setup`)
 - Docs: https://bitwarden.com/help/cli/
 
-## 2. Log in and unlock in your terminal
+## 2. Log in and unlock in your terminal (no restart needed)
 
 If using a self-hosted or EU Bitwarden server, set it first in your terminal (`bw config server https://vault.example.com`).
 
-Run login and unlock in your own terminal, then export `BW_SESSION` in the environment that launches the harness and `litemcp serve`:
+Log in once (if needed), then unlock with `ops bitwarden unlock`:
 
 ```powershell
 bw login
-$env:BW_SESSION = (bw unlock --raw)
+ops bitwarden unlock
 ```
 
-On macOS / Linux:
+`ops bitwarden unlock` runs `bw unlock --raw` directly in your terminal and writes the session key atomically to `~/.ops/bitwarden.session` (mode `0600`). Both `ops-bitwarden-read` and `ops-bitwarden-write` pick it up on the very next tool call with **no `ops serve --restart` and no harness restart**.
 
-```sh
-bw login
-export BW_SESSION="$(bw unlock --raw)"
+To lock and clear the saved session file when finished:
+
+```powershell
+ops bitwarden lock
 ```
-
-Restart the shared read hub (`ops serve --restart`) and reconnect or restart the harness session after setting or refreshing `BW_SESSION` so both `ops-bitwarden-read` and `ops-bitwarden-write` pick up the variable.
 
 ## 3. Verify readiness
 
+- Run `ops bitwarden status` in your terminal to check session source (`~/.ops/bitwarden.session` or `BW_SESSION`).
 - Call `bitwarden_status` to inspect `status`, `unlocked`, `serverUrl`, `lastSync`, `userEmail`, and `sessionConfigured` (works even while locked).
-- Call `bitwarden_whoami` to confirm the vault is unlocked and `BW_SESSION` is active.
+- Call `bitwarden_whoami` to confirm the vault is unlocked and active.
 
 ## 4. Scope settings (`~/.ops/config.json`)
 
@@ -63,6 +63,6 @@ When `allowedRoots` is empty, `bitwarden_inject_env` accepts any valid `.env`, `
 
 ## Troubleshooting
 
-- `unauthenticated` / `not logged in`: run `bw login`, unlock with `bw unlock --raw`, export `BW_SESSION`, and restart the hub/harness.
-- `locked` / `Missing BW_SESSION`: unlock in your terminal (`bw unlock --raw`), export `BW_SESSION` in the host environment, and run `ops serve --restart` / reconnect the MCP servers.
+- `unauthenticated` / `not logged in`: run `bw login` in your terminal, then `ops bitwarden unlock`.
+- `locked` / `Missing BW_SESSION`: run `ops bitwarden unlock` in your terminal, then retry immediately (no restart needed).
 - Interactive prompt abort (`Master password:` / `Email address:`): `bw` runs non-interactively under MCP; always log in and unlock in your own terminal first.

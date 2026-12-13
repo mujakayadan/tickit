@@ -6,6 +6,11 @@ import { pathToFileURL } from "node:url";
 import { resolveBinary } from "../packages/core/cli.ts";
 import { loadConfig } from "../packages/core/config.ts";
 import { makeContext } from "../packages/core/mcp-server.ts";
+import {
+  clearBitwardenSession,
+  resolveBitwardenSession,
+  writeBitwardenSession,
+} from "../plugins/ops-bitwarden/client.ts";
 import control from "../plugins/ops-control/provider.ts";
 import {
   type ListReportsFilter,
@@ -43,6 +48,8 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
                           linked checkouts for concurrent agents (ops worktree --help)
   ops fs status|refresh [options]
                           maintain the local SQLite + FTS5 filesystem index (ops fs --help)
+  ops bitwarden unlock|lock|status [--json]
+                          unlock/lock Bitwarden into ~/.ops/bitwarden.session (0600, live with no restart)
   ops inhouse login [options]
                           sign in to Inhouse and store token in ~/.ops/inhouse.token (ops inhouse login --help)
   ops inhouse status [--json]
@@ -71,8 +78,16 @@ const REPORTS_USAGE = `ops reports — inspect local suite feedback reports
               [--type bug|feature_request|new_plugin|mcp_down|guardrail_false_positive|template_or_docs_gap]
               [--component <name>] [--limit <n>] [--json]`;
 
+const BITWARDEN_USAGE = `ops bitwarden — manage live ops-bitwarden vault sessions
+
+  ops bitwarden unlock          run \`bw unlock --raw\` in your terminal and save to ~/.ops/bitwarden.session (0600, takes effect immediately with no restart)
+  ops bitwarden lock            run \`bw lock\` and remove ~/.ops/bitwarden.session
+  ops bitwarden status [--json] show active Bitwarden session source and readiness`;
+
 const INHOUSE_USAGE = `ops inhouse — manage ops-inhouse authentication
 
+  ops bitwarden unlock|lock|status [--json]
+                          unlock/lock Bitwarden into ~/.ops/bitwarden.session (0600, live with no restart)
   ops inhouse login [options]   capture accessToken2 into ~/.ops/inhouse.token (ops inhouse login --help)
   ops inhouse status [--json]   show live Inhouse token readiness, source, host, and expiration metadata`;
 
@@ -93,6 +108,7 @@ type Command =
   | "status"
   | "serve"
   | "worktree"
+  | "bitwarden"
   | "inhouse"
   | "msgraph"
   | "fs"
@@ -106,6 +122,7 @@ const COMMANDS: readonly string[] = [
   "status",
   "serve",
   "worktree",
+  "bitwarden",
   "inhouse",
   "msgraph",
   "fs",
@@ -245,6 +262,90 @@ function runStatusSubcommand(
   const report = buildReport();
   console.log(jsonFlag ? JSON.stringify(report.json, null, 2) : report.lines.join("\n"));
   return 0;
+}
+
+export function formatBitwardenStatusReport(env: NodeJS.ProcessEnv = process.env): {
+  json: Record<string, unknown>;
+  lines: string[];
+} {
+  const res = resolveBitwardenSession(env);
+  const ready = res.session !== null;
+  const sourceDesc =
+    res.source === "file"
+      ? `file (${res.sessionPath})`
+      : res.source === "env"
+        ? "env (BW_SESSION)"
+        : `none (checked ${res.sessionPath} and BW_SESSION)`;
+  const lines = [`status  ${ready ? "ready" : "locked"}`, `source  ${sourceDesc}`];
+  if (!ready) lines.push("fix     run `ops bitwarden unlock`");
+  return {
+    json: {
+      ready,
+      source: res.source,
+      sessionPath: res.sessionPath,
+    },
+    lines,
+  };
+}
+
+function bitwardenCmd(args: string[]): number {
+  const [sub, ...rest] = args;
+  switch (sub) {
+    case "unlock": {
+      if (rest.includes("--help") || rest.includes("-h")) {
+        console.log(BITWARDEN_USAGE);
+        return 0;
+      }
+      let bin: ReturnType<typeof resolveBinary>;
+      try {
+        bin = resolveBinary("bw");
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+      const result = spawnSync(bin.command, [...bin.prefixArgs, "unlock", "--raw"], {
+        stdio: ["inherit", "pipe", "inherit"],
+        encoding: "utf8",
+      });
+      if (result.status !== 0) {
+        return result.status ?? 1;
+      }
+      const key = (result.stdout ?? "").trim();
+      if (!key) {
+        console.error("bw unlock --raw did not output a session key.");
+        return 1;
+      }
+      const savedPath = writeBitwardenSession(key);
+      console.log(
+        `unlocked  saved session to ${savedPath} (mode 0600; takes effect immediately, no restart needed)`,
+      );
+      return 0;
+    }
+    case "lock": {
+      try {
+        const bin = resolveBinary("bw");
+        spawnSync(bin.command, [...bin.prefixArgs, "lock"], { stdio: "inherit" });
+      } catch {
+        // Still clear the local session file even if bw is unavailable.
+      }
+      const removed = clearBitwardenSession();
+      console.log(
+        removed ? "locked    removed ~/.ops/bitwarden.session" : "locked    no session file found",
+      );
+      return 0;
+    }
+    case "status":
+      return runStatusSubcommand(rest, BITWARDEN_USAGE, () => formatBitwardenStatusReport());
+    case undefined:
+    case "help":
+    case "--help":
+    case "-h":
+      console.log(BITWARDEN_USAGE);
+      return 0;
+    default:
+      console.error(`Unknown bitwarden subcommand "${sub}"\n\n${BITWARDEN_USAGE}`);
+      return 64;
+  }
 }
 
 function inhouseCmd(args: string[]): number {
@@ -474,6 +575,8 @@ async function main(command: Command, args: string[]): Promise<number> {
       return serve(args);
     case "worktree":
       return worktree(args);
+    case "bitwarden":
+      return bitwardenCmd(args);
     case "inhouse":
       return inhouseCmd(args);
     case "msgraph":
