@@ -1,9 +1,17 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveBinary } from "../packages/core/cli.ts";
 import { opsHome } from "../packages/core/config.ts";
@@ -77,8 +85,10 @@ export function compileArgsFor(
     case "claude-code":
       args.push("--multiplex");
       break;
-    case "gemini-cli":
     case "codex":
+      args.push("--bridge-self");
+      break;
+    case "gemini-cli":
     case "opencode":
     case "copilot":
       break;
@@ -88,6 +98,81 @@ export function compileArgsFor(
     }
   }
   return args;
+}
+
+export function mergeTickitMarketplace(
+  existing: unknown,
+  pluginNames: string[],
+  home = homedir(),
+  outDir = defaultHarnessOutDir("codex", home),
+) {
+  const root =
+    existing && typeof existing === "object" && !Array.isArray(existing)
+      ? (existing as Record<string, unknown>)
+      : {};
+  const plugins = Array.isArray(root.plugins)
+    ? (root.plugins.filter((p) => p && typeof p === "object") as Record<string, unknown>[])
+    : [];
+  const paths = new Map(
+    pluginNames.map((name) => [
+      name,
+      `./${relative(home, join(outDir, name)).split(sep).join("/")}`,
+    ]),
+  );
+  const merged = plugins.filter((plugin) => !paths.has(String(plugin.name)));
+  for (const name of pluginNames) {
+    merged.push({
+      name,
+      source: { source: "local", path: paths.get(name) },
+      policy: { installation: "INSTALLED_BY_DEFAULT", authentication: "ON_INSTALL" },
+      category: "Productivity",
+    });
+  }
+  return {
+    ...root,
+    name: "tickit",
+    interface: {
+      ...((root.interface as Record<string, unknown> | undefined) ?? {}),
+      displayName: "Tickit Ops Plugins",
+    },
+    plugins: merged,
+  };
+}
+
+function registerCodexPlugins(outDir: string): void {
+  const home = homedir();
+  const marketplaceDir = join(home, ".agents", "plugins");
+  const marketplacePath = join(marketplaceDir, "marketplace.json");
+  const names = readdirSync(outDir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isDirectory() && existsSync(join(outDir, entry.name, ".codex-plugin", "plugin.json")),
+    )
+    .map((entry) => entry.name)
+    .sort();
+  if (names.length === 0) throw new Error(`No native Codex plugins found in ${outDir}`);
+  let existing: unknown = {};
+  if (existsSync(marketplacePath)) existing = JSON.parse(readFileSync(marketplacePath, "utf8"));
+  mkdirSync(marketplaceDir, { recursive: true });
+  writeFileSync(
+    marketplacePath,
+    `${JSON.stringify(mergeTickitMarketplace(existing, names, home, resolve(outDir)), null, 2)}\n`,
+  );
+  console.log(`registered ${names.length} Tickit plugins in ${marketplacePath}`);
+  const codex = resolveBinary("codex");
+  for (const name of names) {
+    const result = spawnSync(
+      codex.command,
+      [...codex.prefixArgs, "plugin", "add", `${name}@tickit`, "--json"],
+      { encoding: "utf8" },
+    );
+    if (result.status !== 0) {
+      throw new Error(
+        `codex plugin add ${name}@tickit failed: ${(result.stderr || result.stdout || result.error?.message || "unknown error").trim()}`,
+      );
+    }
+  }
+  console.log(`installed ${names.length} Tickit plugins in Codex`);
 }
 
 const USAGE = `Usage: ops install [--uninstall] [--no-user-env] [--to <harness>] [--out <dir>]
@@ -262,6 +347,7 @@ if ([Environment]::GetEnvironmentVariable('${SERVE_TOKEN_ENV}', 'User') -ne $tok
         process.exitCode = res.status ?? 1;
         return;
       }
+      if (target === "codex") registerCodexPlugins(targetOut);
     }
     if ((await hubListenerPid(300)).listening && (await stopServer())) {
       console.log("stopped the running read hub so the next MCP call starts an updated one");

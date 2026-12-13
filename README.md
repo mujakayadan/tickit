@@ -59,11 +59,11 @@ The agent follows [AGENTS.md](AGENTS.md#set-up-the-suite-on-this-machine): it ve
 | **Antigravity** | **Guarded** | Full (`litemcp dispatch` multiplexed `PreToolUse`, `PostToolUse`, `BeforeAgent`, `AfterAgent`, `SessionStart`) | `rules/*.md`, `skills/`, `agents/` | `--stdio-env-proxy` (`litemcp mcp-proxy --autostart`) + stdio write servers + fail-closed client hooks |
 | **Claude Code** | **Guarded** | Full (`hooks/hooks.json` via `litemcp hook --from claude-code`) | `rules/*.md`, `skills/`, `agents/` | Loopback HTTP read hub (`.mcp.json`) + stdio write servers + fail-closed client hooks |
 | **Gemini CLI** | **Guarded** | Full (`hooks/hooks.json` `BeforeTool` / `AfterTool` / `SessionStart` / `BeforeAgent` / `AfterAgent` via `litemcp hook`) | `GEMINI.md`, `skills/` (agents skipped) | Loopback HTTP read hub (`gemini-extension.json`) + stdio write servers + fail-closed client hooks |
-| **Codex** | **Guided** | Advisory / skipped (Codex has no lifecycle hooks) | `AGENTS.md`, `skills/` (agents skipped) | Loopback HTTP + stdio write servers (`.codex/config.toml`); server-side schema, scope, and `confirm` checks enforce safety |
+| **Codex** | **Native** | Full (`hooks/hooks.json`, Codex event names, bridged through `litemcp hook`) | `skills/`, workspace `AGENTS.md` (agents skipped) | Native plugin manifest + `.mcp.json`; bearer tokens use Codex environment references; server-side schema, scope, and `confirm` checks enforce safety |
 | **OpenCode** | **Guided** | Advisory / skipped (`hooks.json` not emitted; uses `AGENTS.md` guidance) | `AGENTS.md`, `.opencode/skills/`, `.opencode/agents/` | Loopback HTTP (`{env:OPS_MCP_TOKEN}`) + local write servers (`opencode.json`); server-side validation enforces safety |
 | **Copilot** | **Guided** | Advisory / skipped (customization files omit lifecycle hooks) | `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`, `.github/skills/` | Loopback HTTP + stdio write servers (`.vscode/mcp.json`); server-side validation enforces safety |
 
-On **Guided** harnesses (`codex`, `opencode`, `copilot`), `litemcp compile` reports skipped lifecycle hooks at compile time. Every `write` and `privileged` tool still runs strict JSON-schema validation, path traversal guards, provider `scope` allowlists, and typed `confirm` verification inside the MCP server itself.
+On **Guided** harnesses (`opencode`, `copilot`), `litemcp compile` reports skipped lifecycle hooks at compile time. Every `write` and `privileged` tool still runs strict JSON-schema validation, path traversal guards, provider `scope` allowlists, and typed `confirm` verification inside the MCP server itself. Codex loads bundled hooks only after the user trusts the local plugin.
 
 ## Per-harness setup
 
@@ -131,7 +131,7 @@ litemcp compile ~/code/tickit --to gemini-cli --out ~/.gemini/extensions/tickit 
 litemcp doctor --probe-url http://127.0.0.1:47821/health
 ```
 
-#### Codex (Guided)
+#### Codex (Native)
 
 ```sh
 ops install --to codex
@@ -139,6 +139,8 @@ ops install --to codex
 litemcp compile ~/code/tickit --to codex --out ~/.codex/tickit
 litemcp doctor --probe-url http://127.0.0.1:47821/health
 ```
+
+`ops install --to codex` compiles native plugin bundles, registers them in `~/.agents/plugins/marketplace.json`, and installs them with `codex plugin add`. Restart Codex after compiling so the desktop app reloads the bundles. Review and trust local hooks in Codex when prompted; hook execution depends on that trust decision.
 
 #### OpenCode (Guided)
 
