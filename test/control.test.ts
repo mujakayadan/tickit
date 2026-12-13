@@ -32,6 +32,7 @@ import {
   compileArgsFor,
   defaultHarnessOutDir,
   mergeTickitMarketplace,
+  removeTickitMarketplace,
 } from "../scripts/install.ts";
 import { REPO_ROOT } from "../scripts/lib.ts";
 import { formatReportsReport } from "../scripts/ops.ts";
@@ -208,6 +209,24 @@ describe("suite install and canonical discovery", () => {
         policy: { installation: "INSTALLED_BY_DEFAULT", authentication: "ON_INSTALL" },
         category: "Productivity",
       },
+    ]);
+    assert.equal(result.name, "old");
+
+    const crossDrive = mergeTickitMarketplace(
+      {},
+      ["ops-control"],
+      "C:/Users/example",
+      "D:/codex-plugins",
+    );
+    assert.equal(crossDrive.name, "tickit");
+    assert.deepEqual(crossDrive.plugins[0]?.source, {
+      source: "local",
+      path: "D:/codex-plugins/ops-control",
+    });
+
+    const removed = removeTickitMarketplace(result, ["ops-control", "ops-github"]);
+    assert.deepEqual(removed.plugins, [
+      { name: "other", source: { source: "local", path: "./other" } },
     ]);
   });
 
