@@ -177,8 +177,65 @@ export function removeTickitMarketplace(existing: unknown, pluginNames: string[]
   };
 }
 
+const CODEX_AGENT_MARKER = "# managed-by: tickit";
+
+function syncCodexAgents(outDir: string, home = homedir()): number {
+  const agentsTargetDir = join(home, ".codex", "agents");
+  const expected = new Set<string>();
+  let synced = 0;
+
+  for (const pluginEntry of readdirSync(outDir, { withFileTypes: true })) {
+    if (!pluginEntry.isDirectory()) continue;
+    const pluginAgentsDir = join(outDir, pluginEntry.name, ".codex", "agents");
+    if (!existsSync(pluginAgentsDir)) continue;
+    mkdirSync(agentsTargetDir, { recursive: true });
+    for (const file of readdirSync(pluginAgentsDir, { withFileTypes: true })) {
+      if (!file.isFile() || !file.name.endsWith(".toml")) continue;
+      const body = readFileSync(join(pluginAgentsDir, file.name), "utf8");
+      const content = body.startsWith(CODEX_AGENT_MARKER) ? body : `${CODEX_AGENT_MARKER}\n${body}`;
+      writeFileSync(join(agentsTargetDir, file.name), content, "utf8");
+      expected.add(file.name);
+      synced += 1;
+    }
+  }
+
+  if (existsSync(agentsTargetDir)) {
+    for (const file of readdirSync(agentsTargetDir, { withFileTypes: true })) {
+      if (!file.isFile() || !file.name.endsWith(".toml") || expected.has(file.name)) continue;
+      const full = join(agentsTargetDir, file.name);
+      if (readFileSync(full, "utf8").startsWith(CODEX_AGENT_MARKER)) {
+        rmSync(full, { force: true });
+      }
+    }
+  }
+
+  if (synced > 0) {
+    console.log(`synced ${synced} Tickit subagent(s) into ${agentsTargetDir}`);
+  }
+  return synced;
+}
+
+function removeCodexAgents(home = homedir()): number {
+  const agentsTargetDir = join(home, ".codex", "agents");
+  if (!existsSync(agentsTargetDir)) return 0;
+  let removed = 0;
+  for (const file of readdirSync(agentsTargetDir, { withFileTypes: true })) {
+    if (!file.isFile() || !file.name.endsWith(".toml")) continue;
+    const full = join(agentsTargetDir, file.name);
+    if (readFileSync(full, "utf8").startsWith(CODEX_AGENT_MARKER)) {
+      rmSync(full, { force: true });
+      removed += 1;
+    }
+  }
+  if (removed > 0) {
+    console.log(`removed ${removed} Tickit subagent(s) from ${agentsTargetDir}`);
+  }
+  return removed;
+}
+
 function unregisterCodexPlugins(): void {
   const home = homedir();
+  removeCodexAgents(home);
   const marketplacePath = join(home, ".agents", "plugins", "marketplace.json");
   if (!existsSync(marketplacePath)) return;
 
@@ -252,6 +309,7 @@ function registerCodexPlugins(outDir: string): void {
   const merged = mergeTickitMarketplace(existing, names, home, resolve(outDir));
   writeFileSync(marketplacePath, `${JSON.stringify(merged, null, 2)}\n`);
   console.log(`registered ${names.length} Tickit plugins in ${marketplacePath}`);
+  syncCodexAgents(outDir, home);
   let codex: ReturnType<typeof resolveBinary>;
   try {
     codex = resolveBinary("codex");
