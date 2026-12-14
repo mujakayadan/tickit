@@ -108,7 +108,7 @@ describe("litemcp unified read hub", () => {
   it("resolves bearer token from env and builds litemcp serve command args", () => {
     process.env[SERVE_TOKEN_ENV] = "  env-secret-token  ";
     assert.equal(serveToken(), "env-secret-token");
-    assert.deepEqual(serveCommandArgs("/suite/root", "/ops/serve.token"), [
+    assert.deepEqual(serveCommandArgs("/suite/root", "/ops/serve.token", {}), [
       "serve",
       "--config",
       "/suite/root",
@@ -116,7 +116,26 @@ describe("litemcp unified read hub", () => {
       SERVE_TOKEN_ENV,
       "--token-file",
       "/ops/serve.token",
+      "--idle-timeout-ms",
+      "900000",
+      "--backend-idle-ms",
+      "900000",
     ]);
+    assert.deepEqual(
+      serveCommandArgs("/suite/root", "/ops/serve.token", {
+        OPS_HUB_IDLE_TIMEOUT_MS: "0",
+        OPS_BACKEND_IDLE_MS: "0",
+      }),
+      [
+        "serve",
+        "--config",
+        "/suite/root",
+        "--token-env",
+        SERVE_TOKEN_ENV,
+        "--token-file",
+        "/ops/serve.token",
+      ],
+    );
   });
 
   it("stops any listener on the hub port even when /health is non-canonical", async () => {
