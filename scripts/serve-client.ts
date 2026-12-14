@@ -26,8 +26,16 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export const serveLogPath = () => join(opsHome(), "serve.log");
 
-export function serveCommandArgs(configDir = REPO_ROOT, tokenFile = serveTokenPath()): string[] {
-  return [
+const DEFAULT_HUB_IDLE_TIMEOUT_MS = "900000";
+
+export function serveCommandArgs(
+  configDir = REPO_ROOT,
+  tokenFile = serveTokenPath(),
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const idleMs = env.OPS_HUB_IDLE_TIMEOUT_MS?.trim() || DEFAULT_HUB_IDLE_TIMEOUT_MS;
+  const backendIdleMs = env.OPS_BACKEND_IDLE_MS?.trim() || DEFAULT_HUB_IDLE_TIMEOUT_MS;
+  const args = [
     "serve",
     "--config",
     configDir,
@@ -36,6 +44,9 @@ export function serveCommandArgs(configDir = REPO_ROOT, tokenFile = serveTokenPa
     "--token-file",
     tokenFile,
   ];
+  if (idleMs !== "0") args.push("--idle-timeout-ms", idleMs);
+  if (backendIdleMs !== "0") args.push("--backend-idle-ms", backendIdleMs);
+  return args;
 }
 
 export interface HubListener {
