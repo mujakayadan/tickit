@@ -178,6 +178,72 @@ export function removeTickitMarketplace(existing: unknown, pluginNames: string[]
 }
 
 const CODEX_AGENT_MARKER = "# managed-by: tickit";
+const CODEX_RULES_START = "<!-- tickit:start -->";
+const CODEX_RULES_END = "<!-- tickit:end -->";
+
+export function mergeCodexAgentsMd(existing: string, rulesSection: string): string {
+  const block = `${CODEX_RULES_START}\n${rulesSection.trim()}\n${CODEX_RULES_END}`;
+  const startIdx = existing.indexOf(CODEX_RULES_START);
+  const endIdx = existing.indexOf(CODEX_RULES_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const before = existing.slice(0, startIdx).trimEnd();
+    const after = existing.slice(endIdx + CODEX_RULES_END.length).trimStart();
+    return `${[before, block, after].filter(Boolean).join("\n\n")}\n`;
+  }
+  const trimmed = existing.trimEnd();
+  return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+}
+
+export function stripCodexAgentsMd(existing: string): string {
+  const startIdx = existing.indexOf(CODEX_RULES_START);
+  const endIdx = existing.indexOf(CODEX_RULES_END);
+  if (startIdx < 0 || endIdx <= startIdx) return existing;
+  const before = existing.slice(0, startIdx).trimEnd();
+  const after = existing.slice(endIdx + CODEX_RULES_END.length).trimStart();
+  const joined = [before, after].filter(Boolean).join("\n\n");
+  return joined ? `${joined}\n` : "";
+}
+
+function syncCodexRules(outDir: string, home = homedir()): number {
+  const sections: string[] = [];
+  const pluginNames = readdirSync(outDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  for (const name of pluginNames) {
+    const agentsMdPath = join(outDir, name, "AGENTS.md");
+    if (!existsSync(agentsMdPath)) continue;
+    const body = readFileSync(agentsMdPath, "utf8").trim();
+    if (!body) continue;
+    sections.push(`<!-- plugin: ${name} -->\n${body}`);
+  }
+  if (sections.length === 0) return 0;
+  const codexDir = join(home, ".codex");
+  const targetPath = join(codexDir, "AGENTS.md");
+  mkdirSync(codexDir, { recursive: true });
+  const existing = existsSync(targetPath) ? readFileSync(targetPath, "utf8") : "";
+  const header = "# Tickit global rules (managed by `ops install --to codex`)";
+  const merged = mergeCodexAgentsMd(existing, `${header}\n\n${sections.join("\n\n---\n\n")}`);
+  writeFileSync(targetPath, merged, "utf8");
+  console.log(`synced ${sections.length} Tickit rule bundle(s) into ${targetPath}`);
+  return sections.length;
+}
+
+function removeCodexRules(home = homedir()): boolean {
+  const targetPath = join(home, ".codex", "AGENTS.md");
+  if (!existsSync(targetPath)) return false;
+  const existing = readFileSync(targetPath, "utf8");
+  if (!existing.includes(CODEX_RULES_START)) return false;
+  const stripped = stripCodexAgentsMd(existing);
+  if (!stripped.trim()) {
+    rmSync(targetPath, { force: true });
+    console.log(`removed ${targetPath}`);
+  } else {
+    writeFileSync(targetPath, stripped, "utf8");
+    console.log(`removed Tickit rules block from ${targetPath}`);
+  }
+  return true;
+}
 
 function syncCodexAgents(outDir: string, home = homedir()): number {
   const agentsTargetDir = join(home, ".codex", "agents");
@@ -236,6 +302,7 @@ function removeCodexAgents(home = homedir()): number {
 function unregisterCodexPlugins(): void {
   const home = homedir();
   removeCodexAgents(home);
+  removeCodexRules(home);
   const marketplacePath = join(home, ".agents", "plugins", "marketplace.json");
   if (!existsSync(marketplacePath)) return;
 
@@ -310,6 +377,7 @@ function registerCodexPlugins(outDir: string): void {
   writeFileSync(marketplacePath, `${JSON.stringify(merged, null, 2)}\n`);
   console.log(`registered ${names.length} Tickit plugins in ${marketplacePath}`);
   syncCodexAgents(outDir, home);
+  syncCodexRules(outDir, home);
   let codex: ReturnType<typeof resolveBinary>;
   try {
     codex = resolveBinary("codex");
