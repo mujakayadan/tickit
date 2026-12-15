@@ -8,6 +8,7 @@
 |---|---|
 | `ops status` | Checkout, branch, active host harness and compiled bundles, read hub status, plugin versions, and review settings |
 | `ops setup [--optional] [--yes] [--dry-run] [plugin...]` | Installs missing provider CLIs (`pnpm` tools in `~/.ops/tools`; OS packages via `winget` or `brew`) |
+| `ops doctor --investigation control\|github [--json]` | Check a single selected read route through the running hub. Verify authenticated tool discovery followed by control_status or github_whoami. Reports include a run identifier, elapsed time, attempt stages and a remedy on failure. Identity data is omitted. |
 | `ops doctor [--dir <compiled-dir>] [--json]` | Checks Node `>= 24`, `litemcp`, `OPS_MCP_TOKEN`, read hub `/health`, optional compiled bundle, config, and sign-in per tier |
 | `ops serve [--background\|--stop\|--restart]` | Starts, checks, or stops `litemcp serve --config <suite> --token-env OPS_MCP_TOKEN --token-file ~/.ops/serve.token` |
 | `ops worktree add\|list\|remove ...` | Manages linked worktrees under `$OPS_WORKTREE_ROOT` (or OS temp directory) |

@@ -21,10 +21,11 @@ import {
 import type { Config, Provider, ServerTier } from "../packages/core/types.ts";
 import { resolveInhouseToken } from "../plugins/ops-inhouse/client.ts";
 import { formatDuration } from "../plugins/ops-inhouse/login.ts";
+import { investigationProbe } from "./investigation.ts";
 import { PLUGINS_DIR, providerPlugins, REPO_ROOT } from "./lib.ts";
 import { ensureServer, hubListenerPid } from "./serve-client.ts";
 
-const USAGE = `Usage: ops doctor [--dir <compiled-dir>] [--json]
+const USAGE = `Usage: ops doctor [--dir <compiled-dir> | --investigation control|github] [--json]\n  --investigation <route>  only test authenticated discovery and a bounded read through this worker
 
 Checks the runtime, litemcp, the read hub, the config, optional compiled bundles, and per
 provider its CLIs, toolchain and sign-in for each credential tier. Every failure has a fix.
@@ -243,12 +244,20 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  let investigation: string | undefined;
   let bundleDir: string | undefined;
   let jsonFlag = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
     if (arg === "--json") {
       jsonFlag = true;
+    } else if (arg === "--investigation") {
+      const route = args[++i];
+      if (investigation || !route || !["control", "github"].includes(route)) {
+        console.error(USAGE);
+        process.exit(64);
+      }
+      investigation = route;
     } else if (arg === "--dir") {
       const val = args[i + 1];
       if (!val) {
@@ -263,6 +272,20 @@ async function main(): Promise<void> {
     }
   }
 
+  if (investigation) {
+    if (bundleDir) {
+      console.error(USAGE);
+      process.exit(64);
+    }
+    const report = await investigationProbe(investigation);
+    console.log(
+      jsonFlag
+        ? JSON.stringify(report)
+        : `${report.ok ? "OK" : "FAIL"} ${report.route}/${report.tool} · ${report.run} · ${report.elapsedMs}ms ${report.fix ?? ""}`,
+    );
+    process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
   const rows: Row[] = [];
   const row = (...rowArgs: Parameters<typeof toRow>): void => {
     rows.push(toRow(...rowArgs));

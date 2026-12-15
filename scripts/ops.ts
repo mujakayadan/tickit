@@ -40,7 +40,7 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
 
   ops status              suite checkout, host harness, shared read hub, plugins, review settings
   ops setup [options]     install the CLIs the enabled plugins need (ops setup --help)
-  ops doctor [--dir <d>] [--json]
+  ops doctor [--dir <d> | --investigation control|github] [--json]
                           check runtime, litemcp, read hub, config, and sign-in per tier
   ops serve [--background|--stop|--restart]
                           the shared read-tier MCP hub via litemcp serve (foreground by default)
