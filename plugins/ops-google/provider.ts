@@ -82,9 +82,8 @@ export function pickGoogleAccount(
 
 let cachedAccount: string | undefined;
 
-async function listedAccounts(cli: Cli): Promise<GogAccount[]> {
-  // No --check: listing alone is enough to pick an account; token checks stay on google_auth_list.
-  const out = await gog(cli, ["auth", "list"], true);
+async function listedAccounts(cli: Cli, check = false): Promise<GogAccount[]> {
+  const out = await gog(cli, ["auth", "list", ...(check ? ["--check"] : [])], true);
   if (out && typeof out === "object" && !Array.isArray(out) && Array.isArray(out.accounts)) {
     return out.accounts as GogAccount[];
   }
@@ -101,16 +100,21 @@ async function resolveAccount(
   cli: Cli,
   provider: ProviderConfig,
   account?: string,
+  check = false,
 ): Promise<string> {
   if (account) return account;
   const preferred = preferredAccount(provider);
-  if (cachedAccount && (!preferred || cachedAccount.toLowerCase() === preferred.toLowerCase())) {
+  if (
+    !check &&
+    cachedAccount &&
+    (!preferred || cachedAccount.toLowerCase() === preferred.toLowerCase())
+  ) {
     return cachedAccount;
   }
-  const picked = pickGoogleAccount(await listedAccounts(cli), preferred);
+  const picked = pickGoogleAccount(await listedAccounts(cli, check), preferred);
   if (!picked) {
     throw new ToolError(
-      "gog is not authorized (no stored Google accounts). Ask the user to follow the google-setup skill (store OAuth client, then gog auth add).",
+      "gog is not authorized (no valid Google accounts). Ask the user to follow the google-setup skill (store OAuth client, then gog auth add).",
     );
   }
   cachedAccount = picked;
@@ -123,12 +127,89 @@ const withAccount = async (
   ctx: { cli: Cli; provider: ProviderConfig },
   args: string[],
   readonly = false,
-) =>
-  gog(
-    ctx.cli,
-    ["--account", await resolveAccount(ctx.cli, ctx.provider, account), ...args],
-    readonly,
-  );
+) => {
+  const chosen = await resolveAccount(ctx.cli, ctx.provider, account);
+  try {
+    return await gog(ctx.cli, ["--account", chosen, ...args], readonly);
+  } catch (err) {
+    // When auto-picking without an explicit account, retry once against verified accounts
+    // so an expired secondary token does not mask a valid primary account.
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!account && /invalid_grant|token expired|revoked/i.test(msg)) {
+      cachedAccount = undefined;
+      const fallback = await resolveAccount(ctx.cli, ctx.provider, undefined, true);
+      if (fallback.toLowerCase() !== chosen.toLowerCase()) {
+        return await gog(ctx.cli, ["--account", fallback, ...args], readonly);
+      }
+    }
+    throw err;
+  }
+};
+
+export interface ParsedGogMessage {
+  from: string;
+  subject: string;
+  body: string;
+  dateRaw?: string | undefined;
+  timestampMs?: number | undefined;
+}
+
+/** Normalize both nested (`{ message: { headers, body, internalDate } }`) and flat `gog gmail get` JSON. */
+export function parseGogMessage(raw: unknown): ParsedGogMessage {
+  const outer = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const msg =
+    outer.message && typeof outer.message === "object"
+      ? (outer.message as Record<string, unknown>)
+      : outer;
+  const headers =
+    msg.headers && typeof msg.headers === "object"
+      ? (msg.headers as Record<string, unknown>)
+      : ({} as Record<string, unknown>);
+
+  const from =
+    typeof headers.from === "string" ? headers.from : typeof msg.from === "string" ? msg.from : "";
+  const subject =
+    typeof headers.subject === "string"
+      ? headers.subject
+      : typeof msg.subject === "string"
+        ? msg.subject
+        : "";
+  const body =
+    typeof msg.body === "string"
+      ? msg.body
+      : typeof msg.text === "string"
+        ? msg.text
+        : typeof msg.snippet === "string"
+          ? msg.snippet
+          : "";
+
+  const internal = msg.internalDate;
+  let timestampMs: number | undefined;
+  let dateRaw: string | undefined;
+  if (typeof internal === "number" && Number.isFinite(internal)) {
+    timestampMs = internal;
+    dateRaw = new Date(internal).toISOString();
+  } else if (typeof internal === "string" && /^\d{13}$/.test(internal)) {
+    timestampMs = Number(internal);
+    dateRaw = new Date(timestampMs).toISOString();
+  }
+
+  const headerDate =
+    typeof headers.date === "string"
+      ? headers.date
+      : typeof msg.date === "string"
+        ? msg.date
+        : undefined;
+  if (headerDate) {
+    dateRaw ??= headerDate;
+    if (timestampMs === undefined) {
+      const parsed = Date.parse(headerDate);
+      if (!Number.isNaN(parsed)) timestampMs = parsed;
+    }
+  }
+
+  return { from, subject, body, dateRaw, timestampMs };
+}
 
 // ---------- tools ----------
 
@@ -251,21 +332,21 @@ const tools = [
       const deadline = Date.now() + a.timeoutSeconds * 1000;
       const cutoffMs = Date.now() - a.sinceMinutes * 60_000;
       const checkedIds = new Set<string>();
-      const query = `from:${a.fromDomain} newer_than:1d`;
+      const query = `in:anywhere from:${a.fromDomain} newer_than:1d`;
 
       while (true) {
         const searchRaw = await withAccount(
           a.account,
           ctx,
-          ["gmail", "search", query, "--max", "5"],
+          ["gmail", "messages", "search", query, "--max", "5"],
           true,
         );
         const rows = Array.isArray(searchRaw)
           ? searchRaw
-          : Array.isArray((searchRaw as { threads?: unknown }).threads)
-            ? ((searchRaw as { threads: JsonObject[] }).threads ?? [])
-            : Array.isArray((searchRaw as { messages?: unknown }).messages)
-              ? ((searchRaw as { messages: JsonObject[] }).messages ?? [])
+          : Array.isArray((searchRaw as { messages?: unknown }).messages)
+            ? ((searchRaw as { messages: JsonObject[] }).messages ?? [])
+            : Array.isArray((searchRaw as { threads?: unknown }).threads)
+              ? ((searchRaw as { threads: JsonObject[] }).threads ?? [])
               : [];
 
         for (const row of rows) {
@@ -273,41 +354,19 @@ const tools = [
           if (!id || checkedIds.has(id)) continue;
           checkedIds.add(id);
 
-          const full = (await withAccount(
-            a.account,
-            ctx,
-            ["gmail", "get", notFlag(id, "id"), "--sanitize-content"],
-            true,
-          )) as Record<string, unknown>;
-
-          const dateRaw =
-            typeof full.date === "string"
-              ? full.date
-              : typeof full.internalDate === "string"
-                ? full.internalDate
-                : undefined;
-          if (dateRaw) {
-            const parsedMs = /^\d{13}$/.test(dateRaw) ? Number(dateRaw) : Date.parse(dateRaw);
-            if (!Number.isNaN(parsedMs) && parsedMs < cutoffMs) continue;
-          }
-
-          const from = typeof full.from === "string" ? full.from : "";
-          const subject = typeof full.subject === "string" ? full.subject : "";
-          const body =
-            typeof full.body === "string"
-              ? full.body
-              : typeof full.text === "string"
-                ? full.text
-                : typeof full.snippet === "string"
-                  ? full.snippet
-                  : "";
+          // Omit --sanitize-content here because it replaces verification URLs with [url removed];
+          // extractVerificationFromMessage discards all untrusted prose and returns only OTP codes
+          // and same-domain HTTPS links.
+          const full = await withAccount(a.account, ctx, ["gmail", "get", notFlag(id, "id")], true);
+          const parsed = parseGogMessage(full);
+          if (parsed.timestampMs !== undefined && parsed.timestampMs < cutoffMs) continue;
 
           const extracted = extractVerificationFromMessage({
-            from,
-            subject,
-            body,
+            from: parsed.from,
+            subject: parsed.subject,
+            body: parsed.body,
             expectedDomain: a.fromDomain,
-            receivedAt: dateRaw,
+            receivedAt: parsed.dateRaw,
           });
           if (extracted.matched) {
             return {
