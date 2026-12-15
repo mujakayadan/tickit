@@ -53,3 +53,7 @@ Prefer a [manual setup](docs/setup.md#per-harness-setup)? Compiling the suite fo
 **Would this help your team?** [Star Tickit on GitHub](https://github.com/mujakayadan/tickit) ⭐
 
 [CLI and configuration](docs/reference.md) · [Development](docs/development.md) · [MIT license](LICENSE)
+
+## Investigation readiness
+
+Run `ops doctor --investigation control --json` from the worker to verify the running read hub with control_status. For GitHub identity access select `ops doctor --investigation github --json`. Each check uses authenticated discovery and an actual read. No other credentials are probed. A transient transport failure permits one retry with the same credential and fresh discovery. A denial or invalid result stops the check. Retain the run ID and remedy when escalating. A successful identity check does not establish access to a particular resource. Local Git investigations need neither route.
