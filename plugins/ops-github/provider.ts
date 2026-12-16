@@ -9,6 +9,7 @@ import {
   dict,
   int,
   list,
+  notFlag,
   obj,
   oneOf,
   PATTERNS,
@@ -1828,6 +1829,144 @@ const tools = [
   }),
 
   tool({
+    name: "github_release_create",
+    title: "Create release",
+    tier: "write",
+    description:
+      "Create a GitHub release and Git tag on a branch or commit SHA (supports Markdown release notes, auto-generated notes, draft, and prerelease flags).",
+    input: obj(
+      {
+        repo,
+        tag: str("Release tag name (e.g. v2.0.1).", {
+          minLength: 1,
+          maxLength: 128,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+        }),
+        target: str(
+          "Target branch name or commit SHA to tag (defaults to the repository default branch).",
+          { minLength: 1, maxLength: 255, pattern: "^[A-Za-z0-9._/-]+$" },
+        ),
+        title: str("Release title (defaults to tag).", { minLength: 1, maxLength: 256 }),
+        notes: str("Release notes body (Markdown).", { maxLength: 65_536 }),
+        generateNotes: bool("Automatically generate release notes from commits and PRs.", false),
+        draft: bool("Create as a draft release.", false),
+        prerelease: bool("Mark as a prerelease.", false),
+        latest: bool("Explicitly mark as latest release (omit to let GitHub decide)."),
+      },
+      ["repo", "tag"],
+    ),
+    scope: ownerScope,
+    summarize: (a) =>
+      `${a.repo}: create ${a.draft ? "draft " : ""}release ${a.tag}${a.target ? ` on ${a.target}` : ""}`,
+    run: async (a, { cli }) => {
+      const args = ["release", "create", notFlag(a.tag, "tag"), "-R", a.repo];
+      if (a.target) args.push("--target", notFlag(a.target, "target"));
+      if (a.title) args.push("--title", a.title);
+      if (a.notes !== undefined) {
+        args.push("--notes-file", "-");
+      } else if (!a.generateNotes) {
+        args.push("--notes", "");
+      }
+      if (a.generateNotes) args.push("--generate-notes");
+      if (a.draft) args.push("--draft");
+      if (a.prerelease) args.push("--prerelease");
+      if (a.latest === true) args.push("--latest");
+      if (a.latest === false) args.push("--latest=false");
+      const url = (
+        await cli(args, {
+          ...(a.notes !== undefined ? { input: a.notes } : {}),
+          parse: "text",
+        })
+      ).trim();
+      return {
+        repo: a.repo,
+        tag: a.tag,
+        target: a.target ?? null,
+        draft: Boolean(a.draft),
+        prerelease: Boolean(a.prerelease),
+        url,
+      };
+    },
+  }),
+
+  tool({
+    name: "github_release_edit",
+    title: "Edit release",
+    tier: "write",
+    description:
+      "Update an existing GitHub release's title, notes, draft/prerelease status, or latest flag.",
+    input: obj(
+      {
+        repo,
+        tag: str("Existing release tag name.", {
+          minLength: 1,
+          maxLength: 128,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+        }),
+        title: str("Updated release title.", { minLength: 1, maxLength: 256 }),
+        notes: str("Updated release notes body (Markdown).", { maxLength: 65_536 }),
+        draft: bool("Set draft status."),
+        prerelease: bool("Set prerelease status."),
+        latest: bool("Set latest release flag."),
+      },
+      ["repo", "tag"],
+    ),
+    scope: ownerScope,
+    summarize: (a) => `${a.repo}: edit release ${a.tag}`,
+    run: async (a, { cli }) => {
+      const args = ["release", "edit", notFlag(a.tag, "tag"), "-R", a.repo];
+      if (a.title) args.push("--title", a.title);
+      if (a.notes !== undefined) args.push("--notes-file", "-");
+      if (a.draft !== undefined) args.push(a.draft ? "--draft" : "--draft=false");
+      if (a.prerelease !== undefined)
+        args.push(a.prerelease ? "--prerelease" : "--prerelease=false");
+      if (a.latest !== undefined) args.push(a.latest ? "--latest" : "--latest=false");
+      if (args.length === 5) {
+        throw new ToolError(
+          "Provide at least one field to update (title, notes, draft, prerelease, latest).",
+        );
+      }
+      const url = (
+        await cli(args, {
+          ...(a.notes !== undefined ? { input: a.notes } : {}),
+          parse: "text",
+        })
+      ).trim();
+      return { repo: a.repo, tag: a.tag, url };
+    },
+  }),
+
+  tool({
+    name: "github_release_delete",
+    title: "Delete release",
+    tier: "privileged",
+    description:
+      "Delete a GitHub release (and optionally its Git tag). Published releases may be referenced by external packages or DOIs.",
+    input: obj(
+      {
+        repo,
+        tag: str("Release tag name to delete.", {
+          minLength: 1,
+          maxLength: 128,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+        }),
+        cleanupTag: bool("Also delete the associated Git tag on GitHub.", false),
+      },
+      ["repo", "tag"],
+    ),
+    confirmHint: '"OWNER/REPO:TAG"',
+    confirm: (a) => `${a.repo}:${a.tag}`,
+    scope: ownerScope,
+    summarize: (a) => `${a.repo}: delete release ${a.tag}${a.cleanupTag ? " (and tag)" : ""}`,
+    run: async (a, { cli }) => {
+      const args = ["release", "delete", notFlag(a.tag, "tag"), "-R", a.repo, "--yes"];
+      if (a.cleanupTag) args.push("--cleanup-tag");
+      await cli(args, { parse: "text" });
+      return { repo: a.repo, deleted: a.tag, cleanupTag: Boolean(a.cleanupTag) };
+    },
+  }),
+
+  tool({
     name: "github_repo_set_visibility",
     title: "Change repository visibility",
     tier: "privileged",
@@ -1872,7 +2011,7 @@ const shellRules: ShellRule[] = [
     decision: "deny",
     re: new RegExp(`${gh}(pr|issue|run|workflow|repo|release|search|project|api)(?=\\s|$)`, "i"),
     reason:
-      "Use ops-github MCP tools instead of raw `gh` (`github_pr_list`, `github_pr_view`, `github_pr_checks`, `github_pr_create`, `github_pr_edit`, `github_pr_comment`, `github_pr_merge`, `github_pr_auto_merge`, `github_issue_*`, `github_run_*`, `github_repo_*`, `github_release_list`, `github_search_code`, `github_project_*`, `github_api_get`), or `ops github pr-wait <owner/repo>#<n>` for event-driven CI waiting. Keep `gh auth`, `gh --version`/`--help`, and `gh secret|variable` for setup and secrets.",
+      "Use ops-github MCP tools instead of raw `gh` (`github_pr_list`, `github_pr_view`, `github_pr_checks`, `github_pr_create`, `github_pr_edit`, `github_pr_comment`, `github_pr_merge`, `github_pr_auto_merge`, `github_issue_*`, `github_run_*`, `github_repo_*`, `github_release_*`, `github_search_code`, `github_project_*`, `github_api_get`), or `ops github pr-wait <owner/repo>#<n>` for event-driven CI waiting. Keep `gh auth`, `gh --version`/`--help`, and `gh secret|variable` for setup and secrets.",
   },
   {
     id: "gh-secret",
