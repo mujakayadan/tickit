@@ -24,6 +24,9 @@ export const MEMORY_MARKER = "[ops-memory]";
 /** Prefix of automatic review follow-ups; prompts starting with it are not user turns. */
 const REVIEW_MARKER = "[ops-review]";
 
+/** Prefix of automatic control gap-report follow-ups; prompts starting with it are not user turns. */
+const CONTROL_MARKER = "[ops-control]";
+
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface PromptEvent {
@@ -93,7 +96,11 @@ export function harvestEnabled(cfg: Config = loadConfig()): boolean {
 
 function isSystemPrompt(prompt: string | undefined): boolean {
   const text = (prompt ?? "").trimStart();
-  return text.startsWith(REVIEW_MARKER) || text.startsWith(MEMORY_MARKER);
+  return (
+    text.startsWith(REVIEW_MARKER) ||
+    text.startsWith(MEMORY_MARKER) ||
+    text.startsWith(CONTROL_MARKER)
+  );
 }
 
 export function buildHarvestMessage(): string {

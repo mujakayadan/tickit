@@ -1,11 +1,36 @@
 {
   "version": 1,
   "hooks": {
+    "beforePrompt": [
+      {
+        "command": "node ./hooks/gap-report.ts beforePrompt",
+        "timeout": 10
+      }
+    ],
     "beforeMcp": [
       {
         "command": "node ./lib/core/run-guard.ts beforeMcp",
         "timeout": 10,
         "failClosed": true
+      }
+    ],
+    "afterMcp": [
+      {
+        "command": "node ./hooks/gap-report.ts afterMcp",
+        "timeout": 10
+      }
+    ],
+    "afterShell": [
+      {
+        "command": "node ./hooks/gap-report.ts afterShell",
+        "timeout": 10
+      }
+    ],
+    "stop": [
+      {
+        "command": "node ./hooks/gap-report.ts stop",
+        "timeout": 10,
+        "loopLimit": 2
       }
     ]
   }
