@@ -26,6 +26,9 @@ const REVIEW_MARKER = "[ops-review]";
 /** Prefix of automatic control gap-report follow-ups; prompts starting with it are not user turns. */
 const CONTROL_MARKER = "[ops-control]";
 
+/** Prefix of automatic GitHub CI-watch follow-ups; prompts starting with it are not user turns. */
+const GITHUB_MARKER = "[ops-github]";
+
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface PromptEvent {
@@ -98,7 +101,8 @@ function isSystemPrompt(prompt: string | undefined): boolean {
   return (
     text.startsWith(REVIEW_MARKER) ||
     text.startsWith(MEMORY_MARKER) ||
-    text.startsWith(CONTROL_MARKER)
+    text.startsWith(CONTROL_MARKER) ||
+    text.startsWith(GITHUB_MARKER)
   );
 }
 

@@ -19,7 +19,7 @@ import type {
 /** Prefix of automatic control gap-report follow-ups; prompts starting with it are not user turns. */
 export const CONTROL_MARKER = "[ops-control]";
 
-const SYSTEM_PREFIXES = ["[ops-review]", "[ops-memory]", CONTROL_MARKER] as const;
+const SYSTEM_PREFIXES = ["[ops-review]", "[ops-memory]", "[ops-github]", CONTROL_MARKER] as const;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**

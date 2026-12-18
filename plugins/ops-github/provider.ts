@@ -1086,12 +1086,21 @@ const tools = [
     scope: ownerScope,
     summarize: (a) =>
       `${a.repo}: ${a.head} → ${a.base ?? "(default)"} "${a.title}"${a.draft ? " [draft]" : ""}`,
-    run: (a, { cli }) => {
+    run: async (a, { cli }) => {
       const args = ["pr", "create", "-R", a.repo, `--title=${a.title}`, `--body=${a.body}`];
       args.push(`--head=${a.head}`);
       if (a.base) args.push(`--base=${a.base}`);
       if (a.draft) args.push("--draft");
-      return cli(args, { parse: "text" });
+      const url = (await cli(args, { parse: "text" })).trim();
+      const numMatch = /\/pull\/([0-9]+)$/.exec(url);
+      if (!numMatch?.[1]) return { url, repo: a.repo };
+      const prNumber = Number(numMatch[1]);
+      return {
+        url,
+        repo: a.repo,
+        number: prNumber,
+        watchCommand: `ops github pr-wait ${a.repo}#${prNumber}`,
+      };
     },
   }),
   tool({
