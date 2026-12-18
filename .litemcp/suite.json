@@ -109,6 +109,10 @@
     {
       "name": "ops-zenodo",
       "source": "./plugins/ops-zenodo"
+    },
+    {
+      "name": "ops-persona",
+      "source": "./plugins/ops-persona"
     }
   ],
   "hub": {

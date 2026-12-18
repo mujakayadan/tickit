@@ -1,0 +1,265 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import { buildSceneFilterGraph, buildSrt } from "../plugins/ops-persona/compositor/ffmpeg.ts";
+import {
+  alignmentToWordTimings,
+  createElevenLabsProvider,
+} from "../plugins/ops-persona/providers/elevenlabs.ts";
+import { createHeyGenProvider, mapHeyGenStatus } from "../plugins/ops-persona/providers/heygen.ts";
+import {
+  createLocalAvatarProvider,
+  createLocalVoiceProvider,
+  resolveLocalBaseUrl,
+} from "../plugins/ops-persona/providers/local-http.ts";
+import { mapTavusStatus } from "../plugins/ops-persona/providers/tavus.ts";
+import {
+  assertProfileName,
+  computeCacheKey,
+  deleteProfile,
+  getProfile,
+  listProfiles,
+  saveProfile,
+} from "../plugins/ops-persona/vault.ts";
+
+let workDir = "";
+const savedEnv: Record<string, string | undefined> = {};
+
+function setEnv(key: string, value: string | undefined): void {
+  if (!(key in savedEnv)) savedEnv[key] = process.env[key];
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}
+
+beforeEach(() => {
+  workDir = mkdtempSync(join(tmpdir(), "ops-persona-test-"));
+  setEnv("OPS_PERSONA_DIR", workDir);
+});
+
+afterEach(() => {
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+    delete savedEnv[k];
+  }
+  if (workDir) rmSync(workDir, { recursive: true, force: true });
+});
+
+describe("ops-persona vault", () => {
+  it("validates profile slugs and rejects traversal", () => {
+    assert.equal(assertProfileName("default"), "default");
+    assert.equal(assertProfileName("founder_1-v2"), "founder_1-v2");
+    assert.throws(() => assertProfileName("../escape"));
+    assert.throws(() => assertProfileName("UpperCase"));
+  });
+
+  it("saves, lists, fetches, and deletes profiles", () => {
+    const now = "2026-01-01T00:00:00.000Z";
+    saveProfile({
+      name: "founder",
+      createdAt: now,
+      updatedAt: now,
+      consentRecordedAt: now,
+      voice: { provider: "elevenlabs", voiceId: "v_123" },
+    });
+    assert.equal(listProfiles().length, 1);
+    assert.equal(getProfile("founder")?.voice?.voiceId, "v_123");
+    assert.equal(deleteProfile("founder"), true);
+    assert.equal(getProfile("founder"), null);
+  });
+
+  it("produces deterministic content-address cache keys regardless of key order", () => {
+    const a = computeCacheKey({ text: "hello", voiceId: "v1", speed: 1 });
+    const b = computeCacheKey({ speed: 1, voiceId: "v1", text: "hello" });
+    assert.equal(a, b);
+    assert.match(a, /^[a-f0-9]{64}$/);
+  });
+});
+
+describe("ElevenLabs adapter", () => {
+  it("converts character-level alignment into word timings", () => {
+    const { wordTimings, durationMs } = alignmentToWordTimings({
+      characters: ["H", "i", " ", "Y", "a", "r", "b", "a"],
+      character_start_times_seconds: [0.0, 0.08, 0.16, 0.2, 0.28, 0.35, 0.42, 0.5],
+      character_end_times_seconds: [0.08, 0.16, 0.2, 0.28, 0.35, 0.42, 0.5, 0.62],
+    });
+    assert.deepEqual(wordTimings, [
+      { word: "Hi", startMs: 0, endMs: 160 },
+      { word: "Yarba", startMs: 200, endMs: 620 },
+    ]);
+    assert.equal(durationMs, 620);
+  });
+
+  it("synthesizes speech and writes decoded audio via mocked fetch", async () => {
+    setEnv("ELEVENLABS_API_KEY", "test-eleven-key");
+    const audioBytes = Buffer.from("FAKE_MP3_BYTES");
+    const mockFetch: typeof fetch = async (input, init) => {
+      assert.match(String(input), /\/text-to-speech\/voice_abc\/with-timestamps$/);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      assert.equal(headers["xi-api-key"], "test-eleven-key");
+      return new Response(
+        JSON.stringify({
+          audio_base64: audioBytes.toString("base64"),
+          alignment: {
+            characters: ["O", "k"],
+            character_start_times_seconds: [0, 0.1],
+            character_end_times_seconds: [0.1, 0.25],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const provider = createElevenLabsProvider(mockFetch);
+    const out = join(workDir, "speech.mp3");
+    const res = await provider.synthesize({
+      voiceId: "voice_abc",
+      text: "Ok",
+      outputPath: out,
+    });
+    assert.equal(res.durationMs, 250);
+    assert.deepEqual(res.wordTimings, [{ word: "Ok", startMs: 0, endMs: 250 }]);
+    assert.equal(readFileSync(out, "utf8"), "FAKE_MP3_BYTES");
+  });
+});
+
+describe("HeyGen & Tavus adapters", () => {
+  it("maps provider job statuses consistently", () => {
+    assert.equal(mapHeyGenStatus("pending"), "queued");
+    assert.equal(mapHeyGenStatus("processing"), "running");
+    assert.equal(mapHeyGenStatus("completed"), "done");
+    assert.equal(mapHeyGenStatus("failed"), "failed");
+
+    assert.equal(mapTavusStatus("queued"), "queued");
+    assert.equal(mapTavusStatus("generating"), "running");
+    assert.equal(mapTavusStatus("ready"), "done");
+    assert.equal(mapTavusStatus("error"), "failed");
+  });
+
+  it("rejects mode=3d on HeyGen with a clear error", async () => {
+    setEnv("HEYGEN_API_KEY", "test-heygen-key");
+    const provider = createHeyGenProvider();
+    await assert.rejects(
+      () =>
+        provider.enrollLikeness({
+          name: "founder",
+          mediaPaths: [join(workDir, "video.mp4")],
+          mode: "3d",
+        }),
+      /does not support mode "3d"/,
+    );
+  });
+
+  it("submits audio-driven render and downloads finished clip via mocked fetch", async () => {
+    setEnv("HEYGEN_API_KEY", "test-heygen-key");
+    const audioFile = join(workDir, "narration.mp3");
+    writeFileSync(audioFile, "FAKE_AUDIO");
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/v1/asset")) {
+        return new Response(JSON.stringify({ data: { id: "audio_99" } }), { status: 200 });
+      }
+      if (url.endsWith("/v2/video/generate")) {
+        return new Response(JSON.stringify({ data: { video_id: "vid_42" } }), { status: 200 });
+      }
+      if (url.includes("/v1/video_status.get")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              status: "completed",
+              video_url: "https://cdn.heygen.test/vid_42.mp4",
+              duration: 4.5,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url === "https://cdn.heygen.test/vid_42.mp4") {
+        return new Response(Buffer.from("FAKE_MP4"), { status: 200 });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    };
+
+    const provider = createHeyGenProvider(mockFetch);
+    const { jobId } = await provider.submitRender({
+      avatarId: "avatar_1",
+      audioPath: audioFile,
+      framing: "pip",
+      background: "chroma",
+    });
+    assert.equal(jobId, "vid_42");
+
+    const cacheMp4 = join(workDir, "avatar.mp4");
+    const job = await provider.getJob(jobId, cacheMp4);
+    assert.equal(job.status, "done");
+    assert.equal(job.durationMs, 4500);
+    assert.equal(job.videoPath, cacheMp4);
+    assert.equal(existsSync(cacheMp4), true);
+  });
+});
+
+describe("local-http adapter", () => {
+  it("allows loopback http and remote https, rejects remote plain http", () => {
+    assert.equal(resolveLocalBaseUrl("http://127.0.0.1:8765/"), "http://127.0.0.1:8765");
+    assert.equal(
+      resolveLocalBaseUrl("https://gpu.example.com/api/"),
+      "https://gpu.example.com/api",
+    );
+    assert.throws(() => resolveLocalBaseUrl("http://example.com:8765"));
+    assert.throws(() => resolveLocalBaseUrl("http://169.254.169.254/latest/meta-data"));
+  });
+
+  it("supports both talking_head and 3d capabilities", () => {
+    const voice = createLocalVoiceProvider(fetch, "http://127.0.0.1:8765");
+    const avatar = createLocalAvatarProvider(fetch, "http://127.0.0.1:8765");
+    assert.equal(voice.isConfigured(), true);
+    assert.equal(avatar.capabilities.view3d, true);
+  });
+});
+
+describe("FFmpeg compositor helpers", () => {
+  it("builds PiP filter graph with optional chroma key", () => {
+    const graph = buildSceneFilterGraph(
+      {
+        id: "scene-1",
+        layout: "pip-bottom-right",
+        screenVideoPath: "/tmp/screen.mp4",
+        avatarVideoPath: "/tmp/avatar.mp4",
+        audioPath: "/tmp/audio.mp3",
+        chromaKey: true,
+      },
+      { width: 1920, height: 1080, fps: 30, pipWidth: 360 },
+    );
+    assert.equal(graph.inputs.length, 3);
+    assert.match(graph.filterComplex, /chromakey=0x00FF00/);
+    assert.match(graph.filterComplex, /overlay=W-w-32:H-h-32/);
+    assert.equal(graph.mapAudio, "2:a");
+  });
+
+  it("generates sequential SRT captions", () => {
+    const { srt, totalDurationMs } = buildSrt([
+      {
+        id: "intro",
+        layout: "fullscreen-avatar",
+        avatarVideoPath: "/tmp/a.mp4",
+        audioPath: "/tmp/a.mp3",
+        captionText: "Welcome to Yarba.",
+        durationMs: 3200,
+      },
+      {
+        id: "walkthrough",
+        layout: "screen-only",
+        screenVideoPath: "/tmp/b.mp4",
+        audioPath: "/tmp/b.mp3",
+        captionText: "Here is the dashboard.",
+        durationMs: 4800,
+      },
+    ]);
+    assert.equal(totalDurationMs, 8000);
+    assert.match(srt, /00:00:00,000 --> 00:00:03,200\nWelcome to Yarba\./);
+    assert.match(srt, /00:00:03,200 --> 00:00:08,000\nHere is the dashboard\./);
+  });
+});

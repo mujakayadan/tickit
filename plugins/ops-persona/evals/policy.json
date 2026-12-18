@@ -1,0 +1,118 @@
+[
+  {
+    "name": "status read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-read",
+      "mcpTool": "persona_status",
+      "toolInput": "{}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "profile list read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-read",
+      "mcpTool": "persona_profile_list",
+      "toolInput": "{}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "job status read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-read",
+      "mcpTool": "persona_job_status",
+      "toolInput": "{\"jobId\":\"job-123\"}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "write tool on read server denied",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-read",
+      "mcpTool": "persona_speak",
+      "toolInput": "{\"profile\":\"default\",\"text\":\"Hello\"}"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "speak write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-write",
+      "mcpTool": "persona_speak",
+      "toolInput": "{\"profile\":\"default\",\"text\":\"Hello world\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "enroll voice write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-write",
+      "mcpTool": "persona_enroll_voice",
+      "toolInput": "{\"profile\":\"default\",\"provider\":\"elevenlabs\",\"samplePaths\":[\"${TMP}/sample.wav\"],\"consentConfirmed\":true}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "compose write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-write",
+      "mcpTool": "persona_compose",
+      "toolInput": "{\"outputPath\":\"${TMP}/demo.mp4\",\"scenes\":[{\"id\":\"s1\",\"layout\":\"fullscreen-avatar\",\"audioPath\":\"${TMP}/s1.mp3\",\"avatarVideoPath\":\"${TMP}/s1.mp4\"}]}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "privileged delete denied by default",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-write",
+      "mcpTool": "persona_profile_delete",
+      "toolInput": "{\"name\":\"default\"}"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "direct curl to ElevenLabs asks",
+    "event": "beforeShell",
+    "input": {
+      "command": "curl -X POST https://api.elevenlabs.io/v1/voices/add"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "direct curl to HeyGen asks",
+    "event": "beforeShell",
+    "input": {
+      "command": "curl -X POST https://api.heygen.com/v2/video/generate"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  }
+]

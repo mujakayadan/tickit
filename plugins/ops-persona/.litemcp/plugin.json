@@ -1,0 +1,22 @@
+{
+  "name": "ops-persona",
+  "displayName": "Ops: Persona",
+  "version": "1.13.0",
+  "description": "Provider-agnostic voice cloning, audio-driven avatar rendering (ElevenLabs, HeyGen, Tavus, local-http), and FFmpeg demo video compositing with local biometric vault and consent gates.",
+  "author": {
+    "name": "Muja Kayadan"
+  },
+  "license": "MIT",
+  "keywords": [
+    "persona",
+    "voice-cloning",
+    "avatar",
+    "video",
+    "demo",
+    "ffmpeg"
+  ],
+  "category": "developer-tools",
+  "dependencies": {
+    "ops-core": "^1.13.0"
+  }
+}
