@@ -148,34 +148,16 @@ export function createHeyGenProvider(
       const key = apiKey();
       const audio = await uploadAsset(req.audioPath, key, fetchImpl, apiBase);
 
-      const character =
-        req.avatarType === "photo"
-          ? { type: "talking_photo", talking_photo_id: req.avatarId }
-          : { type: "avatar", avatar_id: req.avatarId, avatar_style: "normal" };
-
-      const background =
-        req.background === "chroma" || req.background === "transparent"
-          ? { type: "color", value: "#00FF00" }
-          : undefined;
-
-      const body = {
-        video_inputs: [
-          {
-            character,
-            voice: {
-              type: "audio",
-              audio_asset_id: audio.assetId,
-            },
-            ...(background ? { background } : {}),
-          },
-        ],
-        dimension: {
-          width: req.width ?? (req.framing === "pip" ? 720 : 1920),
-          height: req.height ?? (req.framing === "pip" ? 720 : 1080),
-        },
+      const body: Record<string, unknown> = {
+        type: req.avatarType === "photo" ? "image" : "avatar",
+        avatar_id: req.avatarId,
+        audio_asset_id: audio.assetId,
+        aspect_ratio: req.framing === "pip" ? "1:1" : "16:9",
+        resolution: req.framing === "pip" ? "720p" : "1080p",
+        output_format: "mp4",
       };
 
-      const res = await fetchImpl(`${apiBase}/v2/video/generate`, {
+      const res = await fetchImpl(`${apiBase}/v3/videos`, {
         method: "POST",
         headers: {
           "x-api-key": key,
@@ -188,17 +170,20 @@ export function createHeyGenProvider(
         const text = (await res.text()).slice(0, 400);
         throw new ToolError(`HeyGen video generate failed (${res.status}): ${text}`);
       }
-      const json = (await res.json()) as { data?: { video_id?: string } };
-      const jobId = json.data?.video_id;
+      const json = (await res.json()) as {
+        video_id?: string;
+        data?: { video_id?: string; id?: string };
+      };
+      const jobId = json.data?.video_id ?? json.data?.id ?? json.video_id;
       if (!jobId) {
-        throw new ToolError("HeyGen video generate did not return data.video_id");
+        throw new ToolError("HeyGen /v3/videos did not return video_id");
       }
       return { jobId };
     },
 
     async getJob(jobId: string, cacheVideoPath?: string): Promise<AvatarJobResult> {
       const key = apiKey();
-      const url = `${apiBase}/v1/video_status.get?video_id=${encodeURIComponent(jobId)}`;
+      const url = `${apiBase}/v3/videos/${encodeURIComponent(jobId)}`;
       const res = await fetchImpl(url, {
         method: "GET",
         headers: { "x-api-key": key },
@@ -209,6 +194,10 @@ export function createHeyGenProvider(
         throw new ToolError(`HeyGen video status failed (${res.status}): ${text}`);
       }
       const json = (await res.json()) as {
+        status?: string;
+        video_url?: string;
+        duration?: number;
+        error?: string | { message?: string };
         data?: {
           status?: string;
           video_url?: string;
@@ -216,12 +205,12 @@ export function createHeyGenProvider(
           error?: string | { message?: string };
         };
       };
-      const status = mapHeyGenStatus(json.data?.status);
-      const videoUrl = json.data?.video_url;
+      const payload = json.data ?? json;
+      const status = mapHeyGenStatus(payload.status);
+      const videoUrl = payload.video_url;
       const durationMs =
-        typeof json.data?.duration === "number" ? Math.round(json.data.duration * 1000) : undefined;
-      const error =
-        typeof json.data?.error === "string" ? json.data.error : json.data?.error?.message;
+        typeof payload.duration === "number" ? Math.round(payload.duration * 1000) : undefined;
+      const error = typeof payload.error === "string" ? payload.error : payload.error?.message;
 
       let videoPath: string | undefined;
       if (status === "done" && videoUrl && cacheVideoPath) {

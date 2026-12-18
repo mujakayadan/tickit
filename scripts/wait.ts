@@ -14,7 +14,7 @@ const PR_REF_RE = /^([A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100})#([1-9][0-9]*)$/;
 
 export const WAIT_USAGE = `ops wait — event-driven waiters for CI checks, deployments, and hub events
 
-  ops wait pr <owner/repo>#<n> [--run-id <id>] [--settle <sec>] [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
+  ops wait pr <owner/repo>#<n> | --repo <owner/repo> --pr <n> [--run-id <id>] [--settle <sec>] [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
   ops wait run <owner/repo> <run-id> [--settle <sec>] [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
   ops wait vercel <deployment-id-or-url> [--timeout <sec>] [--interval <sec>] [--json]
   ops wait do <app-id> [--deployment <id>] [--timeout <sec>] [--interval <sec>] [--json]
@@ -772,6 +772,8 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
   let deploymentId: string | undefined;
   let runId: string | undefined;
   let settleSec: number | undefined;
+  let repoFlag: string | undefined;
+  let prFlag: number | undefined;
   const positional: string[] = [];
 
   for (let i = 0; i < rest.length; i += 1) {
@@ -829,6 +831,14 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
       const taken = takeFlag(rest, i, "--settle");
       settleSec = parsePositiveInt(taken.value, "--settle");
       i = taken.nextIndex;
+    } else if (arg === "--repo" || arg === "-R") {
+      const taken = takeFlag(rest, i, arg);
+      repoFlag = taken.value;
+      i = taken.nextIndex;
+    } else if (arg === "--pr") {
+      const taken = takeFlag(rest, i, "--pr");
+      prFlag = parsePositiveInt(taken.value, "--pr");
+      i = taken.nextIndex;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option "${arg}".\n\n${WAIT_USAGE}`);
     } else {
@@ -839,8 +849,13 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
   switch (sub) {
     case "pr":
     case "pr-wait": {
-      const ref = positional[0];
-      if (!ref) throw new Error(`Missing <owner/repo>#<n>.\n\n${WAIT_USAGE}`);
+      const ref =
+        positional[0] ?? (repoFlag && prFlag !== undefined ? `${repoFlag}#${prFlag}` : undefined);
+      if (!ref) {
+        throw new Error(
+          `Missing <owner/repo>#<n> (or --repo <owner/repo> --pr <n>).\n\n${WAIT_USAGE}`,
+        );
+      }
       const { repo, number } = parsePrRef(ref);
       const { exitCode } = await waitForPrChecks(
         { repo, number, runId, settleSec, timeoutSec, intervalSec, failFast, json },
@@ -849,8 +864,8 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
       return exitCode;
     }
     case "run": {
-      const repo = positional[0];
-      const targetRunId = positional[1] ?? runId;
+      const repo = repoFlag ?? positional[0];
+      const targetRunId = repoFlag ? (positional[0] ?? runId) : (positional[1] ?? runId);
       if (!repo || !targetRunId) {
         throw new Error(`Missing <owner/repo> <run-id>.\n\n${WAIT_USAGE}`);
       }

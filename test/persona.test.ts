@@ -169,10 +169,10 @@ describe("HeyGen & Tavus adapters", () => {
           status: 200,
         });
       }
-      if (url.endsWith("/v2/video/generate")) {
+      if (url.endsWith("/v3/videos")) {
         return new Response(JSON.stringify({ data: { video_id: "vid_42" } }), { status: 200 });
       }
-      if (url.includes("/v1/video_status.get")) {
+      if (url.endsWith("/v3/videos/vid_42")) {
         return new Response(
           JSON.stringify({
             data: {
