@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "ops-persona-read": {
+      "url": "http://127.0.0.1:47821/mcp/persona",
+      "headers": {
+        "Authorization": "Bearer ${env:OPS_MCP_TOKEN}"
+      }
+    },
+    "ops-persona-write": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/lib/core/run-mcp.ts",
+        "--tier",
+        "write"
+      ]
+    }
+  }
+}

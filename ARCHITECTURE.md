@@ -2,7 +2,7 @@
 
 ![tickit - Agentic toolkit](docs/assets/tickit-logo.svg)
 
-`tickit` (from *Agentic toolkit*) is a canonical, least-privilege plugin toolkit and Copier template suite authored once in `.litemcp/` canonical format and compiled via `litemcp` to Cursor, Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, and Copilot. It ships 26 modular plugins—tiered `read`/`write`/`privileged` external provider integrations, fail-closed security and GitOps guardrails, automated code/doc/performance/security review gates, project scaffolders, Mermaid/LaTeX diagramming, enterprise architecture blueprinting, and persistent workstation memory—with zero runtime npm dependencies.
+`tickit` (from *Agentic toolkit*) is a canonical, least-privilege plugin toolkit and Copier template suite authored once in `.litemcp/` canonical format and compiled via `litemcp` to Cursor, Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, and Copilot. It ships 27 modular plugins—tiered `read`/`write`/`privileged` external provider integrations, fail-closed security and GitOps guardrails, automated code/doc/performance/security review gates, project scaffolders, Mermaid/LaTeX diagramming, enterprise architecture blueprinting, persistent workstation memory, and voice/avatar presenter workflows—with zero runtime npm dependencies.
 
 | | |
 | --- | --- |
@@ -15,11 +15,11 @@
 
 ### In scope
 
-- **Canonical 26-plugin toolkit (`.litemcp/suite.json` + `.litemcp/plugin.json`):**
-  - 20 tiered provider plugins (`ops-architecture`, `ops-aws`, `ops-bitwarden`, `ops-control`, `ops-digitalocean`, `ops-fs`, `ops-github`, `ops-google`, `ops-inhouse`, `ops-latex`, `ops-memory`, `ops-mermaid`, `ops-models`, `ops-msgraph`, `ops-oss`, `ops-research`, `ops-scaffold`, `ops-vercel`, `ops-yarba`, `ops-zenodo`).
+- **Canonical 27-plugin toolkit (`.litemcp/suite.json` + `.litemcp/plugin.json`):**
+  - 21 tiered provider plugins (`ops-architecture`, `ops-aws`, `ops-bitwarden`, `ops-control`, `ops-digitalocean`, `ops-fs`, `ops-github`, `ops-google`, `ops-inhouse`, `ops-latex`, `ops-memory`, `ops-mermaid`, `ops-models`, `ops-msgraph`, `ops-oss`, `ops-persona`, `ops-research`, `ops-scaffold`, `ops-vercel`, `ops-yarba`, `ops-zenodo`).
   - 1 external pinned MCP plugin (`ops-rea`).
   - 5 guardrail, reviewer, and investigator plugins (`ops-core`, `ops-docs`, `ops-performance`, `ops-security`, `ops-standards`).
-- **Consolidated `litemcp serve` hub module (`hub.entry`):** In-process loopback Streamable HTTP routing mounting all 20 provider `read` tiers (`/mcp/<provider>`) on `127.0.0.1:47821`.
+- **Consolidated `litemcp serve` hub module (`hub.entry`):** In-process loopback Streamable HTTP routing mounting all 21 provider `read` tiers (`/mcp/<provider>`) on `127.0.0.1:47821`.
 - **Canonical fail-closed hooks & turn-end reviewers:** `CanonicalHookInput` / `CanonicalHookResult` hooks compiled and multiplexed via `litemcp compile --multiplex`.
 - **Integrated Copier project templates (`templates/`):** Python (`library`, `cli`, `backend`), TypeScript (`next`), and Java (`library`, `cli`, `backend`) profiles with built-in GitOps workflows and standards sync.
 
@@ -39,8 +39,8 @@
 
 | Metric | Target | Measured by |
 | --- | --- | --- |
-| Canonical format compliance | 26 of 26 plugins pass `.litemcp/` validation + `litemcp inspect` | `scripts/validate.ts` and `litemcp inspect` |
-| Shared read hub memory footprint | 1 shared HTTP process serving all 20 provider read tiers across all open harnesses | `litemcp doctor --probe-url` and process inspection |
+| Canonical format compliance | 27 of 27 plugins pass `.litemcp/` validation + `litemcp inspect` | `scripts/validate.ts` and `litemcp inspect` |
+| Shared read hub memory footprint | 1 shared HTTP process serving all 21 provider read tiers across all open harnesses | `litemcp doctor --probe-url` and process inspection |
 | Security & contract verification | 100% pass across Biome, `tsc`, Vitest, policy/contract evals, and Copier templates | `pnpm run ci` and `pnpm run templates:test` |
 | Cross-harness compile parity | Clean bundles emitted for all 7 harnesses with documented capability guarantees | Cross-harness `litemcp compile` verification in CI |
 
@@ -50,9 +50,9 @@
 
 | ID | Requirement | Actor | Priority |
 | --- | --- | --- | --- |
-| FR-01 | Declare the entire 26-plugin suite in `.litemcp/suite.json` and per-plugin `.litemcp/plugin.json` manifests with canonical `${PLUGIN_ROOT}` and `${env:VAR}` placeholders | Developer | Must |
+| FR-01 | Declare the entire 27-plugin suite in `.litemcp/suite.json` and per-plugin `.litemcp/plugin.json` manifests with canonical `${PLUGIN_ROOT}` and `${env:VAR}` placeholders | Developer | Must |
 | FR-02 | Compile `tickit` cleanly to all 7 `litemcp` target harnesses (`cursor`, `antigravity`, `claude-code`, `codex`, `gemini-cli`, `opencode`, `copilot`) with documented CLI workflows | Developer | Must |
-| FR-03 | Export an in-process hub handler module (`hub.entry`) exposing all 20 provider `read` tiers at `/mcp/<provider>` inside `litemcp serve` while keeping `write`/`privileged` tools on per-harness `stdio` | Coding Harness | Must |
+| FR-03 | Export an in-process hub handler module (`hub.entry`) exposing all 21 provider `read` tiers at `/mcp/<provider>` inside `litemcp serve` while keeping `write`/`privileged` tools on per-harness `stdio` | Coding Harness | Must |
 | FR-04 | Author all guardrail (`ops-core`) and reviewer (`ops-security`, `ops-performance`, `ops-standards`, `ops-docs`) hooks against `CanonicalHookInput` / `CanonicalHookResult` and document exact hook vs. guided capabilities per harness | Coding Harness | Must |
 | FR-05 | Rebrand repository, package metadata, Copier defaults (`copier.yml`, `DEFAULT_SOURCE`), `AGENTS.md`, templates, and `tickit-logo.svg` consistently under `mujakayadan/tickit` | Developer | Must |
 | FR-06 | Scaffold and test Python, TypeScript, and Java projects via `ops-scaffold` and Copier templates with synchronized shared GitOps workflows and standards | Developer | Must |
@@ -104,7 +104,7 @@ flowchart LR
 ```mermaid
 flowchart LR
   dev["Developer<br/>[Person]"]
-  tickit["tickit Canonical Suite<br/>[26 Plugins, Hub Module, Copier Templates]"]
+  tickit["tickit Canonical Suite<br/>[27 Plugins, Hub Module, Copier Templates]"]
   litemcp["litemcp Compiler & Runtime<br/>[CLI, dispatch, mcp-proxy, serve]"]
   harnesses["7 Coding Harnesses<br/>[Cursor, Antigravity, Claude, Codex, Gemini, OpenCode, Copilot]"]
   ext["External Cloud & SaaS APIs<br/>[GitHub, Vercel, AWS, DO, Google, M365, Git/Local]"]
