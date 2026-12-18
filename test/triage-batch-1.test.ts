@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
 import doProvider from "../plugins/ops-digitalocean/provider.ts";
 import { sliceTailLog } from "../plugins/ops-github/provider.ts";
@@ -43,7 +43,10 @@ describe("ops worktree repo & base detection (RPT-0008)", () => {
     execFileSync("git", ["add", "README.md"], { cwd: repo, windowsHide: true });
     execFileSync("git", ["commit", "-m", "init"], { cwd: repo, windowsHide: true });
 
-    assert.equal(resolveWorktreeRepo(undefined, repo).toLowerCase(), resolve(repo).toLowerCase());
+    assert.equal(
+      realpathSync(resolveWorktreeRepo(undefined, repo)).toLowerCase(),
+      realpathSync(repo).toLowerCase(),
+    );
     assert.equal(detectBaseRef(repo), "main");
     assert.equal(detectBaseRef(repo, "custom-ref"), "custom-ref");
   });
