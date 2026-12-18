@@ -18,7 +18,7 @@ Store API keys in environment variables or inject them blindly with `ops-bitward
 
 ## 2. Guided single-recording onboarding (2-minute calibration video)
 
-Record **one** ~2-minute front-facing 1080p video reading a phonetically varied script. `persona_enroll_voice` automatically extracts a clean 48 kHz mono `.wav` track via FFmpeg, so the same recording trains both your voice and avatar.
+Record **one** ~2-minute front-facing 1080p video reading a phonetically varied script. `persona_enroll_voice` automatically extracts a clean 192 kbps mono `.mp3` track via FFmpeg (staying well under ElevenLabs' 11 MB per-file cap), and `persona_enroll_avatar` auto-compresses videos above 45 MB to fit HeyGen's 50 MB `/v3/assets` limit, so the same recording trains both your voice and avatar.
 
 **Recording checklist:**
 
@@ -51,7 +51,7 @@ Always run `persona_check_sample` (`ops-persona-read`) on the recording before c
 
 Every enrollment or new profile requires `consentConfirmed: true` to record explicit subject consent:
 
-- **Single-recording enroll**: call `persona_enroll_voice` with the `.mp4`/`.mov` path (FFmpeg extracts a 48 kHz mono `.wav` automatically) and `persona_enroll_avatar` with the same video or portrait photo.
+- **Single-recording enroll**: call `persona_enroll_voice` with the `.mp4`/`.mov` path (FFmpeg extracts a 192 kbps mono `.mp3` automatically) and `persona_enroll_avatar` with the same video (auto-compressed if > 45 MB) or portrait photo.
 - **Bind pre-trained IDs**: call `persona_profile_set` with `name`, `consentConfirmed: true`, `voiceProvider`, `voiceId`, `avatarProvider`, `avatarId`, `avatarMode: "talking_head"`, `avatarType: "video"`, `framing: "pip"`, and `background: "chroma"`.
 
 ## 5. Optional: self-hosted `local-http` backend

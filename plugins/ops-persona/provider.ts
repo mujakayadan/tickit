@@ -1,8 +1,9 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
   composeVideo,
-  extractVoiceWav,
+  compressAvatarVideo,
+  extractVoiceAudio,
   hasFfmpeg,
   inspectSample,
   isVideoFile,
@@ -329,7 +330,7 @@ const tools = [
     title: "Enroll cloned voice from audio or video samples",
     tier: "write",
     description:
-      "Upload local reference audio or video sample(s) to the selected VoiceProvider (elevenlabs or local-http), create a cloned voice, and bind it to the persona profile. Video files (.mp4/.mov/.mkv/.webm) are automatically checked for silent audio and extracted to 48 kHz mono WAV via FFmpeg before upload. Requires explicit consentConfirmed=true and user approval.",
+      "Upload local reference audio or video sample(s) to the selected VoiceProvider (elevenlabs or local-http), create a cloned voice, and bind it to the persona profile. Video files (.mp4/.mov/.mkv/.webm) are automatically checked for silent audio and extracted to 192 kbps mono MP3 via FFmpeg before upload. Requires explicit consentConfirmed=true and user approval.",
     input: obj(
       {
         profile: PROFILE_NAME,
@@ -378,9 +379,9 @@ const tools = [
         }
         if (isVideoFile(p)) {
           const hash = fileSha256(p).slice(0, 12);
-          const wavPath = join(assetsDir(), `${assertProfileName(a.profile)}-${hash}.wav`);
-          await extractVoiceWav(p, wavPath);
-          uploadPaths.push(wavPath);
+          const mp3Path = join(assetsDir(), `${assertProfileName(a.profile)}-${hash}.mp3`);
+          await extractVoiceAudio(p, mp3Path);
+          uploadPaths.push(mp3Path);
         } else {
           uploadPaths.push(p);
         }
@@ -451,11 +452,25 @@ const tools = [
       const checked = a.mediaPaths.map((p) =>
         checkPath(p, ctx.provider.scope.allowedRoots, "persona"),
       );
+      const AVATAR_COMPRESS_THRESHOLD = 45 * 1024 * 1024;
+      const uploadMediaPaths: string[] = [];
+      for (const p of checked) {
+        if (isVideoFile(p) && hasFfmpeg() && statSync(p).size > AVATAR_COMPRESS_THRESHOLD) {
+          const compressed = join(
+            assetsDir(),
+            `${assertProfileName(a.profile)}-avatar-compressed.mp4`,
+          );
+          await compressAvatarVideo(p, compressed);
+          uploadMediaPaths.push(compressed);
+        } else {
+          uploadMediaPaths.push(p);
+        }
+      }
       const mode = (a.mode ?? "talking_head") as AvatarMode;
       const avatarProvider = getAvatarProvider(a.provider as AvatarProviderId);
       const enrolled = await avatarProvider.enrollLikeness({
         name: a.profile,
-        mediaPaths: checked,
+        mediaPaths: uploadMediaPaths,
         mode,
       });
       const existing = getProfile(a.profile);
