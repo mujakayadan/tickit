@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, extname } from "node:path";
+import { basename, dirname, extname } from "node:path";
 import { ToolError } from "../lib/core/schema-helpers.ts";
 import type {
   AvatarEnrollRequest,
@@ -9,11 +9,11 @@ import type {
   AvatarRenderRequest,
   JobStatus,
 } from "../types.ts";
-import { MAX_UPLOAD_BYTES } from "../vault.ts";
 
 const API_BASE = "https://api.heygen.com";
-const UPLOAD_BASE = "https://upload.heygen.com";
 const REQUEST_TIMEOUT_MS = 60_000;
+const HEYGEN_MAX_IMAGE_BYTES = 32 * 1024 * 1024;
+const HEYGEN_MAX_MEDIA_BYTES = 50 * 1024 * 1024;
 
 function apiKey(): string {
   const key = process.env.HEYGEN_API_KEY?.trim();
@@ -44,6 +44,8 @@ function contentTypeFor(filePath: string): string {
       return "video/mp4";
     case ".mov":
       return "video/quicktime";
+    case ".webm":
+      return "video/webm";
     default:
       return "application/octet-stream";
   }
@@ -69,23 +71,29 @@ async function uploadAsset(
   filePath: string,
   key: string,
   fetchImpl: typeof fetch,
-  uploadBase: string,
-): Promise<{ assetId: string; imageKey?: string | undefined }> {
+  apiBase: string,
+): Promise<{ assetId: string; url?: string | undefined; mimeType?: string | undefined }> {
   const st = statSync(filePath);
   if (!st.isFile()) {
     throw new ToolError(`asset path is not a file: ${filePath}`);
   }
-  if (st.size > MAX_UPLOAD_BYTES) {
-    throw new ToolError(`asset exceeds size limit: ${filePath}`);
+  const mime = contentTypeFor(filePath);
+  const limit = mime.startsWith("image/") ? HEYGEN_MAX_IMAGE_BYTES : HEYGEN_MAX_MEDIA_BYTES;
+  if (st.size > limit) {
+    throw new ToolError(
+      `asset exceeds HeyGen ${Math.round(limit / (1024 * 1024))} MB upload limit: ${filePath}`,
+    );
   }
-  const bytes = readFileSync(filePath);
-  const res = await fetchImpl(`${uploadBase}/v1/asset`, {
+
+  const form = new FormData();
+  form.append("file", new Blob([readFileSync(filePath)], { type: mime }), basename(filePath));
+
+  const res = await fetchImpl(`${apiBase}/v3/assets`, {
     method: "POST",
     headers: {
       "x-api-key": key,
-      "content-type": contentTypeFor(filePath),
     },
-    body: bytes,
+    body: form,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) {
@@ -93,19 +101,18 @@ async function uploadAsset(
     throw new ToolError(`HeyGen asset upload failed (${res.status}): ${body}`);
   }
   const json = (await res.json()) as {
-    data?: { id?: string; image_key?: string };
+    data?: { asset_id?: string; id?: string; url?: string; mime_type?: string };
   };
-  const assetId = json.data?.id;
+  const assetId = json.data?.asset_id ?? json.data?.id;
   if (!assetId) {
-    throw new ToolError("HeyGen asset upload did not return data.id");
+    throw new ToolError("HeyGen /v3/assets upload did not return data.asset_id");
   }
-  return { assetId, imageKey: json.data?.image_key };
+  return { assetId, url: json.data?.url, mimeType: json.data?.mime_type };
 }
 
 export function createHeyGenProvider(
   fetchImpl: typeof fetch = fetch,
   apiBase = API_BASE,
-  uploadBase = UPLOAD_BASE,
 ): AvatarProvider {
   return {
     id: "heygen",
@@ -128,39 +135,10 @@ export function createHeyGenProvider(
       if (!primary) {
         throw new ToolError("at least one portrait image or video file is required");
       }
-      const uploaded = await uploadAsset(primary, key, fetchImpl, uploadBase);
-      if (!uploaded.imageKey) {
-        return {
-          provider: "heygen",
-          avatarId: uploaded.assetId,
-          mode: req.mode,
-          name: req.name,
-        };
-      }
-
-      const res = await fetchImpl(`${apiBase}/v2/photo_avatar/avatar_group/create`, {
-        method: "POST",
-        headers: {
-          "x-api-key": key,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          name: req.name,
-          image_key: uploaded.imageKey,
-        }),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-      if (!res.ok) {
-        const body = (await res.text()).slice(0, 400);
-        throw new ToolError(`HeyGen avatar group create failed (${res.status}): ${body}`);
-      }
-      const data = (await res.json()) as {
-        data?: { group_id?: string; id?: string };
-      };
-      const avatarId = data.data?.id ?? data.data?.group_id ?? uploaded.assetId;
+      const uploaded = await uploadAsset(primary, key, fetchImpl, apiBase);
       return {
         provider: "heygen",
-        avatarId,
+        avatarId: uploaded.assetId,
         mode: req.mode,
         name: req.name,
       };
@@ -168,7 +146,7 @@ export function createHeyGenProvider(
 
     async submitRender(req: AvatarRenderRequest): Promise<{ jobId: string }> {
       const key = apiKey();
-      const audio = await uploadAsset(req.audioPath, key, fetchImpl, uploadBase);
+      const audio = await uploadAsset(req.audioPath, key, fetchImpl, apiBase);
 
       const character =
         req.avatarType === "photo"

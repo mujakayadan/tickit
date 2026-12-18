@@ -170,15 +170,15 @@ export async function inspectSample(filePath: string): Promise<SampleMetrics> {
   }
 }
 
-/** Extract a clean 48 kHz mono 16-bit PCM WAV track from a video file for voice cloning. */
-export async function extractVoiceWav(videoPath: string, outputWavPath: string): Promise<string> {
+/** Extract a clean 44.1 kHz mono 192 kbps MP3 track from a video file (stays well under ElevenLabs' 11 MB limit). */
+export async function extractVoiceAudio(videoPath: string, outputMp3Path: string): Promise<string> {
   let ffmpegBin: { command: string; prefixArgs: string[] };
   try {
     ffmpegBin = resolveBinary("ffmpeg");
   } catch {
     throw new ToolError("ffmpeg not found. Install it with `ops setup ops-persona`.");
   }
-  mkdirSync(dirname(outputWavPath), { recursive: true });
+  mkdirSync(dirname(outputMp3Path), { recursive: true });
   const args = [
     ...ffmpegBin.prefixArgs,
     "-y",
@@ -189,16 +189,61 @@ export async function extractVoiceWav(videoPath: string, outputWavPath: string):
     "-ac",
     "1",
     "-ar",
-    "48000",
+    "44100",
     "-c:a",
-    "pcm_s16le",
-    outputWavPath,
+    "libmp3lame",
+    "-b:a",
+    "192k",
+    outputMp3Path,
   ];
   await execFileAsync(ffmpegBin.command, args, {
     timeout: FFMPEG_TIMEOUT_MS,
     windowsHide: true,
   });
-  return outputWavPath;
+  return outputMp3Path;
+}
+
+/** Compress an oversized calibration video to <= 1080p H.264 CRF 23 + 128k AAC so it fits HeyGen's 50 MB /v3/assets cap. */
+export async function compressAvatarVideo(
+  videoPath: string,
+  outputMp4Path: string,
+): Promise<string> {
+  let ffmpegBin: { command: string; prefixArgs: string[] };
+  try {
+    ffmpegBin = resolveBinary("ffmpeg");
+  } catch {
+    throw new ToolError("ffmpeg not found. Install it with `ops setup ops-persona`.");
+  }
+  mkdirSync(dirname(outputMp4Path), { recursive: true });
+  const args = [
+    ...ffmpegBin.prefixArgs,
+    "-y",
+    "-hide_banner",
+    "-i",
+    videoPath,
+    "-vf",
+    "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "fast",
+    "-crf",
+    "23",
+    "-pix_fmt",
+    "yuv420p",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-movflags",
+    "+faststart",
+    outputMp4Path,
+  ];
+  await execFileAsync(ffmpegBin.command, args, {
+    timeout: FFMPEG_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return outputMp4Path;
 }
 
 export interface FfmpegSceneArgs {

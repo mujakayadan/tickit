@@ -164,8 +164,10 @@ describe("HeyGen & Tavus adapters", () => {
 
     const mockFetch: typeof fetch = async (input) => {
       const url = String(input);
-      if (url.endsWith("/v1/asset")) {
-        return new Response(JSON.stringify({ data: { id: "audio_99" } }), { status: 200 });
+      if (url.endsWith("/v3/assets")) {
+        return new Response(JSON.stringify({ data: { asset_id: "ast_audio_99" } }), {
+          status: 200,
+        });
       }
       if (url.endsWith("/v2/video/generate")) {
         return new Response(JSON.stringify({ data: { video_id: "vid_42" } }), { status: 200 });
