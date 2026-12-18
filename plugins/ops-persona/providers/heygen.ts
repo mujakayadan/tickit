@@ -136,9 +136,37 @@ export function createHeyGenProvider(
         throw new ToolError("at least one portrait image or video file is required");
       }
       const uploaded = await uploadAsset(primary, key, fetchImpl, apiBase);
+
+      const avatarRes = await fetchImpl(`${apiBase}/v3/avatars`, {
+        method: "POST",
+        headers: {
+          "x-api-key": key,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          type: "photo",
+          name: req.name,
+          file: {
+            type: "asset_id",
+            asset_id: uploaded.assetId,
+          },
+        }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!avatarRes.ok) {
+        const body = (await avatarRes.text()).slice(0, 400);
+        throw new ToolError(`HeyGen avatar create failed (${avatarRes.status}): ${body}`);
+      }
+      const avatarJson = (await avatarRes.json()) as {
+        data?: { avatar_item?: { id?: string }; id?: string };
+      };
+      const lookId = avatarJson.data?.avatar_item?.id ?? avatarJson.data?.id;
+      if (!lookId) {
+        throw new ToolError("HeyGen /v3/avatars did not return data.avatar_item.id");
+      }
       return {
         provider: "heygen",
-        avatarId: uploaded.assetId,
+        avatarId: lookId,
         mode: req.mode,
         name: req.name,
       };
@@ -149,7 +177,7 @@ export function createHeyGenProvider(
       const audio = await uploadAsset(req.audioPath, key, fetchImpl, apiBase);
 
       const body: Record<string, unknown> = {
-        type: req.avatarType === "photo" ? "image" : "avatar",
+        type: "avatar",
         avatar_id: req.avatarId,
         audio_asset_id: audio.assetId,
         aspect_ratio: req.framing === "pip" ? "1:1" : "16:9",
