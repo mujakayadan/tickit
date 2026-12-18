@@ -14,7 +14,8 @@ const PR_REF_RE = /^([A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100})#([1-9][0-9]*)$/;
 
 export const WAIT_USAGE = `ops wait — event-driven waiters for CI checks, deployments, and hub events
 
-  ops wait pr <owner/repo>#<n> [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
+  ops wait pr <owner/repo>#<n> [--run-id <id>] [--settle <sec>] [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
+  ops wait run <owner/repo> <run-id> [--settle <sec>] [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
   ops wait vercel <deployment-id-or-url> [--timeout <sec>] [--interval <sec>] [--json]
   ops wait do <app-id> [--deployment <id>] [--timeout <sec>] [--interval <sec>] [--json]
   ops wait event --topic <pattern> [--after-seq <n>] [--timeout <sec>] [--json]
@@ -47,6 +48,7 @@ export interface WaitDeps {
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
   fetchPrChecks?: (repo: string, number: number) => Promise<PrCheck[]>;
+  fetchRunChecks?: (repo: string, runId: string) => Promise<PrCheck[]>;
   fetchVercelDeployment?: (idOrUrl: string) => Promise<Record<string, unknown>>;
   fetchDoDeployments?: (appId: string) => Promise<Array<Record<string, unknown>>>;
 }
@@ -300,10 +302,73 @@ export function summarizeChecks(checks: PrCheck[]): {
   return { total: checks.length, pass, fail, pending, skipping, failed };
 }
 
+function mapJobToCheck(job: {
+  name?: string | undefined;
+  status?: string | undefined;
+  conclusion?: string | null | undefined;
+  html_url?: string | undefined;
+  url?: string | undefined;
+}): PrCheck {
+  const status = (job.status ?? "").toLowerCase();
+  const conclusion = (job.conclusion ?? "").toLowerCase();
+  let bucket = "pending";
+  let state = (job.conclusion || job.status || "PENDING").toUpperCase();
+  if (status === "completed") {
+    if (conclusion === "success") bucket = "pass";
+    else if (conclusion === "skipped" || conclusion === "neutral") bucket = "skipping";
+    else if (conclusion === "cancelled") bucket = "cancel";
+    else bucket = "fail";
+    state = (conclusion || "COMPLETED").toUpperCase();
+  }
+  const link = job.html_url ?? job.url;
+  return {
+    name: job.name ?? "job",
+    state,
+    bucket,
+    ...(link ? { link } : {}),
+  };
+}
+
+function fallbackGhRunChecks(repo: string, runId: string): PrCheck[] {
+  const gh = resolveBinary("gh");
+  const result = spawnSync(
+    gh.command,
+    [...gh.prefixArgs, "run", "view", runId, "-R", repo, "--json", "status,conclusion,jobs,url"],
+    { encoding: "utf8", windowsHide: true },
+  );
+  if (result.status !== 0) {
+    throw new Error(result.stderr?.trim() || `gh run view exited ${result.status}`);
+  }
+  const parsed = JSON.parse(result.stdout.trim() || "{}") as {
+    status?: string;
+    conclusion?: string | null;
+    url?: string;
+    jobs?: Array<{
+      name?: string;
+      status?: string;
+      conclusion?: string | null;
+      url?: string;
+    }>;
+  };
+  if (Array.isArray(parsed.jobs) && parsed.jobs.length > 0) {
+    return parsed.jobs.map(mapJobToCheck);
+  }
+  return [
+    mapJobToCheck({
+      name: `run ${runId}`,
+      status: parsed.status,
+      conclusion: parsed.conclusion,
+      url: parsed.url,
+    }),
+  ];
+}
+
 export async function waitForPrChecks(
   options: {
     repo: string;
     number: number;
+    runId?: string | undefined;
+    settleSec?: number | undefined;
     timeoutSec?: number | undefined;
     intervalSec?: number | undefined;
     failFast?: boolean | undefined;
@@ -313,20 +378,54 @@ export async function waitForPrChecks(
 ): Promise<{ exitCode: number; summary: PrWaitSummary }> {
   const timeoutSec = Math.max(1, options.timeoutSec ?? DEFAULT_WAIT_TIMEOUT_SEC);
   const baseIntervalSec = Math.max(1, options.intervalSec ?? DEFAULT_WAIT_INTERVAL_SEC);
+  const settleSec = Math.max(0, options.settleSec ?? 0);
   const failFast = options.failFast ?? true;
   const nowMs = deps.nowMs ?? (() => Date.now());
+  const sleepFn = deps.sleepMs ?? abortableSleep;
   const stdout = deps.stdout ?? ((line: string) => console.log(line));
   const stderr = deps.stderr ?? ((line: string) => console.error(line));
 
-  const fetchChecks =
-    deps.fetchPrChecks ??
-    (async (repo: string, number: number): Promise<PrCheck[]> => {
+  const fetchRunChecks =
+    deps.fetchRunChecks ??
+    (async (repo: string, runId: string): Promise<PrCheck[]> => {
       try {
-        return await callHubTool<PrCheck[]>("github", "github_pr_checks", { repo, number }, deps);
+        const res = await callHubTool<{
+          jobs?: Array<{
+            name?: string;
+            status?: string;
+            conclusion?: string | null;
+            html_url?: string;
+          }>;
+        }>("github", "github_api_get", { path: `repos/${repo}/actions/runs/${runId}/jobs` }, deps);
+        if (Array.isArray(res.jobs) && res.jobs.length > 0) {
+          return res.jobs.map(mapJobToCheck);
+        }
       } catch {
-        return fallbackGhPrChecks(repo, number);
+        // Fall through to gh CLI.
       }
+      return fallbackGhRunChecks(repo, runId);
     });
+
+  const fetchChecks =
+    options.runId !== undefined
+      ? (repo: string) => fetchRunChecks(repo, options.runId as string)
+      : (deps.fetchPrChecks ??
+        (async (repo: string, number: number): Promise<PrCheck[]> => {
+          try {
+            return await callHubTool<PrCheck[]>(
+              "github",
+              "github_pr_checks",
+              { repo, number },
+              deps,
+            );
+          } catch {
+            return fallbackGhPrChecks(repo, number);
+          }
+        }));
+
+  if (settleSec > 0) {
+    await sleepFn(settleSec * 1000);
+  }
 
   const startedAt = nowMs();
   const deadline = startedAt + timeoutSec * 1000;
@@ -671,6 +770,8 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
   let payloadRaw: string | undefined;
   let afterSeq: number | undefined;
   let deploymentId: string | undefined;
+  let runId: string | undefined;
+  let settleSec: number | undefined;
   const positional: string[] = [];
 
   for (let i = 0; i < rest.length; i += 1) {
@@ -717,6 +818,17 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
       const taken = takeFlag(rest, i, "--deployment");
       deploymentId = taken.value;
       i = taken.nextIndex;
+    } else if (arg === "--run-id") {
+      const taken = takeFlag(rest, i, "--run-id");
+      if (!/^[0-9]+$/.test(taken.value)) {
+        throw new Error(`--run-id must be a numeric workflow run id, got "${taken.value}"`);
+      }
+      runId = taken.value;
+      i = taken.nextIndex;
+    } else if (arg === "--settle") {
+      const taken = takeFlag(rest, i, "--settle");
+      settleSec = parsePositiveInt(taken.value, "--settle");
+      i = taken.nextIndex;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option "${arg}".\n\n${WAIT_USAGE}`);
     } else {
@@ -731,7 +843,31 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
       if (!ref) throw new Error(`Missing <owner/repo>#<n>.\n\n${WAIT_USAGE}`);
       const { repo, number } = parsePrRef(ref);
       const { exitCode } = await waitForPrChecks(
-        { repo, number, timeoutSec, intervalSec, failFast, json },
+        { repo, number, runId, settleSec, timeoutSec, intervalSec, failFast, json },
+        deps,
+      );
+      return exitCode;
+    }
+    case "run": {
+      const repo = positional[0];
+      const targetRunId = positional[1] ?? runId;
+      if (!repo || !targetRunId) {
+        throw new Error(`Missing <owner/repo> <run-id>.\n\n${WAIT_USAGE}`);
+      }
+      if (!/^[0-9]+$/.test(targetRunId)) {
+        throw new Error(`Invalid workflow run id "${targetRunId}".`);
+      }
+      const { exitCode } = await waitForPrChecks(
+        {
+          repo,
+          number: Number(targetRunId),
+          runId: targetRunId,
+          settleSec,
+          timeoutSec,
+          intervalSec,
+          failFast,
+          json,
+        },
         deps,
       );
       return exitCode;

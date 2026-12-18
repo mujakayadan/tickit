@@ -322,14 +322,22 @@ export async function doPaginate<T>(
 
 export async function fetchAppLogsText(
   appId: string,
-  options: { component?: string; type: "build" | "deploy" | "run"; tail: number },
+  options: {
+    component?: string;
+    deploymentId?: string;
+    type: "build" | "deploy" | "run";
+    tail: number;
+  },
   ctx?: Pick<ToolContext, "tier" | "cfg">,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
   const qs = new URLSearchParams({ type: options.type.toUpperCase() });
+  const deploySeg = options.deploymentId
+    ? `/deployments/${encodeURIComponent(options.deploymentId)}`
+    : "";
   const basePath = options.component
-    ? `/v2/apps/${appId}/components/${encodeURIComponent(options.component)}/logs`
-    : `/v2/apps/${appId}/logs`;
+    ? `/v2/apps/${appId}${deploySeg}/components/${encodeURIComponent(options.component)}/logs`
+    : `/v2/apps/${appId}${deploySeg}/logs`;
   const resp = await doApi<{
     url?: string;
     historic_urls?: string[];

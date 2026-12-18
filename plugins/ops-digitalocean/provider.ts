@@ -268,10 +268,14 @@ const tools = [
     name: "digitalocean_app_logs",
     title: "App logs",
     tier: "read",
-    description: "Recent build, deploy or runtime logs for an app component.",
+    description:
+      "Recent build, deploy or runtime logs for an app component (pass deploymentId to inspect failed or historical deployments such as PRE_DEPLOY jobs).",
     input: obj(
       {
         appId,
+        deploymentId: str("Deployment UUID to inspect (omit for active deployment).", {
+          pattern: PATTERNS.uuid,
+        }),
         component: slug("Component name (omit for all)."),
         type: oneOf(["build", "deploy", "run"], "Log type.", "run"),
         tail: int("Number of lines.", { minimum: 1, maximum: 2000, default: 200 }),
@@ -284,6 +288,7 @@ const tools = [
         {
           type: a.type,
           tail: a.tail,
+          ...(a.deploymentId ? { deploymentId: a.deploymentId } : {}),
           ...(a.component ? { component: a.component } : {}),
         },
         ctx,

@@ -457,6 +457,10 @@ const tools = [
         minLength: 1,
         maxLength: 120,
       }),
+      includeDiagnostics: bool(
+        "Include full embedded diagnostics & recentAudit blobs (default false to keep list output compact).",
+        false,
+      ),
       limit: int("Maximum reports to return.", { minimum: 1, maximum: MAX_REPORTS, default: 50 }),
     }),
     run: (a) => listReports(a),
