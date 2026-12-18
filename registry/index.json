@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "tickit",
-  "generatedAt": "2026-12-10T23:44:43.048Z",
+  "generatedAt": "2026-12-18T19:52:39.239Z",
   "packages": {
     "ops-architecture": [
       {
@@ -12,7 +12,7 @@
           "type": "local",
           "path": "../plugins/ops-architecture"
         },
-        "integrity": "sha256-9d6e2eed114d6c07fddf5f7434b174945088da929d8b5612da9ad402c493901a",
+        "integrity": "sha256-41e95986f7705b18d4dbd6471e08829bbb8d2e90ce59452f4a3ffc94b50163d4",
         "dependencies": {
           "ops-core": "^1.13.0",
           "ops-mermaid": "^1.13.0",
@@ -42,7 +42,7 @@
           "type": "local",
           "path": "../plugins/ops-aws"
         },
-        "integrity": "sha256-05dacea73d9ad7f1d6119dbad6e9000385fbf9269f8d8c7712bbfd5c43aa847a",
+        "integrity": "sha256-40a08ff575d8c3a1e66619acc49d37c306f835489dc777ab0dd07f0181e624e6",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -70,7 +70,7 @@
           "type": "local",
           "path": "../plugins/ops-bitwarden"
         },
-        "integrity": "sha256-195fc4d2b278ed3b9970767868c310a0f5b93b6bf0325c5b9f220e899740e55b",
+        "integrity": "sha256-322c32ca4e4fdd3cb15c09a1527c4c7e1887c02f54dad59431dee0833a749773",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -83,8 +83,8 @@
         "provides": {
           "mcpServers": ["ops-bitwarden-read", "ops-bitwarden-write"],
           "hookEvents": ["beforeMcp", "beforeShell"],
-          "skills": ["bitwarden-setup", "bitwarden-vault-ops"],
-          "rules": [],
+          "skills": ["account-onboarding", "bitwarden-setup", "bitwarden-vault-ops"],
+          "rules": ["account-onboarding"],
           "agents": []
         }
       }
@@ -98,21 +98,21 @@
           "type": "local",
           "path": "../plugins/ops-control"
         },
-        "integrity": "sha256-8f072ee5a0c634d651500dae59ae04b83f9c73fd505082f72cd7a4570329a2c2",
+        "integrity": "sha256-57791e9d64e9cf06387ddc08939ae2019b86cce31a9fd8026ce8e9913487e031",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
         "permissions": {
           "mcpTiers": ["read", "write"],
-          "hookEvents": ["beforeMcp"],
+          "hookEvents": ["afterMcp", "afterShell", "beforeMcp", "beforePrompt", "stop"],
           "mcpServers": ["ops-control-read", "ops-control-write"],
           "binaries": []
         },
         "provides": {
           "mcpServers": ["ops-control-read", "ops-control-write"],
-          "hookEvents": ["beforeMcp"],
+          "hookEvents": ["afterMcp", "afterShell", "beforeMcp", "beforePrompt", "stop"],
           "skills": ["suite-control", "suite-maintainer"],
-          "rules": [],
+          "rules": ["report-suite-gaps"],
           "agents": ["suite-maintainer"]
         }
       }
@@ -126,7 +126,7 @@
           "type": "local",
           "path": "../plugins/ops-core"
         },
-        "integrity": "sha256-234864291f53bd31ce298a65f582f8938fe732ad2a9adcfb80078e01974e1d63",
+        "integrity": "sha256-3823d6ff6a47f6d3b304bab4d449e693148786eb839a91c6b2c3415e2889b509",
         "permissions": {
           "mcpTiers": [],
           "hookEvents": [
@@ -170,7 +170,7 @@
           "type": "local",
           "path": "../plugins/ops-digitalocean"
         },
-        "integrity": "sha256-1f26d7bad1497f0ccb4d16babd7590c25e869beac48953d8e7d8026b00baab94",
+        "integrity": "sha256-e54c35f3378848e50da266e5e73cecf09f2d665e61e32b050ff9ec931b634084",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -198,7 +198,7 @@
           "type": "local",
           "path": "../plugins/ops-docs"
         },
-        "integrity": "sha256-9ec94e4d9e3fc4e0c55d2200216bfb5a9f7e81d244b359c9c680d47e4843b456",
+        "integrity": "sha256-c6485634266680ff94f95f043d8c5731a484c16e97ae1a871f45b8c45d2eafc3",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -226,7 +226,7 @@
           "type": "local",
           "path": "../plugins/ops-fs"
         },
-        "integrity": "sha256-7aaee98b0ba2e907625bd9ef1888f6f1e79842ebf91421d673a19144bb1608cd",
+        "integrity": "sha256-9e45d033ea7abd4dc8cb49c2e87360b082d57124803cdf8468fc4a39903bd1a5",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -240,7 +240,7 @@
           "mcpServers": ["ops-fs-read"],
           "hookEvents": ["beforeMcp"],
           "skills": ["fs"],
-          "rules": [],
+          "rules": ["project-placement"],
           "agents": []
         }
       }
@@ -254,7 +254,7 @@
           "type": "local",
           "path": "../plugins/ops-github"
         },
-        "integrity": "sha256-a81ae172de2ca9b3fb504ad4809094c9443a79e729a3eaad98284952b6273ba6",
+        "integrity": "sha256-746ae7db11f60304e138cb33c00aa81ccea8ffe81132db1f63c2a51b1d25d660",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -282,7 +282,7 @@
           "type": "local",
           "path": "../plugins/ops-google"
         },
-        "integrity": "sha256-c43a33f47004343c998b838172c4187fc600f68017cf4d18e30ab2dfc0fd3ce4",
+        "integrity": "sha256-a8e2b7b016bde9436fbfb49fb7696916d09e514de82336aed3caa96fa9fd501d",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -310,7 +310,7 @@
           "type": "local",
           "path": "../plugins/ops-inhouse"
         },
-        "integrity": "sha256-32b3e7d8eddde4675281cf077aaf0ea43ac1987761cdabac377808a6f424067b",
+        "integrity": "sha256-edb2185d5a0f9678f8d12bd449c28fa4ba2231288a6ce4eca25b413e3c7ff1d8",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -338,7 +338,7 @@
           "type": "local",
           "path": "../plugins/ops-latex"
         },
-        "integrity": "sha256-4fbd99588df90d79dac7cbe70f35c56753a3336a625a894bc4fc64247430b9ba",
+        "integrity": "sha256-1fca8878c140f0fc9ea46f51d4d72f5d8c7f3f74525b74b8080acaeb6114fc3a",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -366,7 +366,7 @@
           "type": "local",
           "path": "../plugins/ops-memory"
         },
-        "integrity": "sha256-fc9c551ae1bb56f23fd9d60f6fac637aadee6cba2af83b836d0df072a8d9f072",
+        "integrity": "sha256-e9d274292781d392ee7c366260fdc989f3c8dd0fe35864e070d07745d333dc48",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -394,7 +394,7 @@
           "type": "local",
           "path": "../plugins/ops-mermaid"
         },
-        "integrity": "sha256-9617d80c4c19bb4481fb4781ab7a3f7d214c899e0e44b90738fff91870eff89f",
+        "integrity": "sha256-c60f63196598ce598deb4da1e24ffc30d960746dcf1bdbe6e3ff428b9528ef9f",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -422,7 +422,7 @@
           "type": "local",
           "path": "../plugins/ops-models"
         },
-        "integrity": "sha256-72bfb8b22da55bd7252008d285b41279bb2a1bf20cf68c774621d0e0b59dfaa9",
+        "integrity": "sha256-b640fcc0f1bfb8f1cc6b383f173ce3e8cb0a1d391e81821bf19ac63fea453df0",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -450,7 +450,7 @@
           "type": "local",
           "path": "../plugins/ops-msgraph"
         },
-        "integrity": "sha256-2903542b7678418a9586ae7be134ab133f6634ac81f2df4b51ea514b4e95d452",
+        "integrity": "sha256-8328a67d12c38d3b7feb70e166b5b49c1f7d6794076c318de1b9ffc946efb5ef",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -478,7 +478,7 @@
           "type": "local",
           "path": "../plugins/ops-oss"
         },
-        "integrity": "sha256-4d2cf4e1db780fc895d49099b947d0a64e1e53fd581d6ec0d4874bc6ce02a9c5",
+        "integrity": "sha256-67fb8400e5d3ccf525baa5ede1de356d69dc3594e85f5ea28eb7536b074bff8f",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -506,7 +506,7 @@
           "type": "local",
           "path": "../plugins/ops-performance"
         },
-        "integrity": "sha256-eadb213b79bec10ecb454a2bd15bcfe1d997a9c412d5b26f53361666ca35e837",
+        "integrity": "sha256-3e4a51af1633990989bc584a60dc221031da3cfa3b58c9a715b0b46ae0004ea0",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -525,6 +525,34 @@
         }
       }
     ],
+    "ops-persona": [
+      {
+        "name": "ops-persona",
+        "version": "1.13.0",
+        "description": "Provider-agnostic voice cloning, audio-driven avatar rendering (ElevenLabs, HeyGen, Tavus, local-http), and FFmpeg demo video compositing with local biometric vault and consent gates.",
+        "source": {
+          "type": "local",
+          "path": "../plugins/ops-persona"
+        },
+        "integrity": "sha256-e54e7ac025e0c7b0e1e7d1b196ba7d56b76914526092a5df2d58c478029be027",
+        "dependencies": {
+          "ops-core": "^1.13.0"
+        },
+        "permissions": {
+          "mcpTiers": ["read", "write"],
+          "hookEvents": ["beforeMcp", "beforeShell"],
+          "mcpServers": ["ops-persona-read", "ops-persona-write"],
+          "binaries": []
+        },
+        "provides": {
+          "mcpServers": ["ops-persona-read", "ops-persona-write"],
+          "hookEvents": ["beforeMcp", "beforeShell"],
+          "skills": ["persona-demo", "persona-setup"],
+          "rules": [],
+          "agents": []
+        }
+      }
+    ],
     "ops-rea": [
       {
         "name": "ops-rea",
@@ -534,7 +562,7 @@
           "type": "local",
           "path": "../plugins/ops-rea"
         },
-        "integrity": "sha256-378d4aa477311bdb5a29f983283a054b57ed719c281cf39e6989e46348f4e667",
+        "integrity": "sha256-7a4297b83c3d69e3936ecb836e9b9657ffa35d8b385efe104b17068e7648e7a0",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -562,7 +590,7 @@
           "type": "local",
           "path": "../plugins/ops-research"
         },
-        "integrity": "sha256-67c085786794ef9329883c46ffac3b212bc8fbfd9d171f28ac9e2d7077e08cd4",
+        "integrity": "sha256-c7298b4b44b7ebb83fd337917a9f138e5229b228d039b96eb2f3211b84225aa4",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -575,7 +603,7 @@
         "provides": {
           "mcpServers": ["ops-research-read", "ops-research-write"],
           "hookEvents": ["beforeMcp"],
-          "skills": ["research-workflow"],
+          "skills": ["research-paper-publisher", "research-workflow"],
           "rules": [],
           "agents": []
         }
@@ -590,7 +618,7 @@
           "type": "local",
           "path": "../plugins/ops-scaffold"
         },
-        "integrity": "sha256-fc9c9ea57a629f5e3bbcfe4fb6190630cbd6678f9163198a9dcf861c70cb1fa7",
+        "integrity": "sha256-9a191f5dcbbbb690d47c91229804fac827f767f121e8d425de1d4b87ebefc423",
         "dependencies": {
           "ops-core": "^1.13.0",
           "ops-architecture": "^1.13.0",
@@ -620,7 +648,7 @@
           "type": "local",
           "path": "../plugins/ops-security"
         },
-        "integrity": "sha256-c77456306524496ca12852e4c160c764258eba6e02b8d6413faeeadee4e4491b",
+        "integrity": "sha256-901f116363bfc6de590e194bb250f9565c12f904c43fc1f390905a2f7154cc7a",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -648,7 +676,7 @@
           "type": "local",
           "path": "../plugins/ops-standards"
         },
-        "integrity": "sha256-b21eed74ac2b6d8316cbab41ab62ed2c57b32df4b48f9c5f722c5786c55c91b3",
+        "integrity": "sha256-cf9b8a959c99e145a3f7e8a9fd9d278b1d44b5724feecdae2226921e3a8a9893",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -676,7 +704,7 @@
           "type": "local",
           "path": "../plugins/ops-vercel"
         },
-        "integrity": "sha256-799edca9f36cf804ce37aff3b96cd6a4e8b4ef734656a6a7eceec1134faa4f83",
+        "integrity": "sha256-a0ce1ad2909383baeba311c0777f1ff8fd138c7dd07ba5d0f00252027e66ae50",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -704,7 +732,7 @@
           "type": "local",
           "path": "../plugins/ops-yarba"
         },
-        "integrity": "sha256-c5f43873e54b248c6e911a698b9a227b5601e47c91f43840d24a9c8c7877849f",
+        "integrity": "sha256-c78fe574a1354ce37522a396516bb28d1dd43b5c0257ed5591418212189a9b3d",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -732,7 +760,7 @@
           "type": "local",
           "path": "../plugins/ops-zenodo"
         },
-        "integrity": "sha256-d733cd82cbc0aca04810497d057ea384e6a3e68452aa5ac76a8e20eee132d644",
+        "integrity": "sha256-9f1c00916b0472a2da33a8b504a571c480de9a1a6664b7fab16cb7f3e7c024ae",
         "dependencies": {
           "ops-core": "^1.13.0"
         },

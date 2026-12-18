@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeMcp": [
+      {
+        "command": "node ./lib/core/run-guard.ts beforeMcp",
+        "timeoutSec": 10,
+        "failClosed": true
+      }
+    ],
+    "beforeShell": [
+      {
+        "command": "node ./lib/core/run-guard.ts beforeShell",
+        "commandMatcher": "(curl|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)",
+        "timeoutSec": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}
