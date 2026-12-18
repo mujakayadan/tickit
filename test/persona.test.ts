@@ -3,7 +3,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
-import { buildSceneFilterGraph, buildSrt } from "../plugins/ops-persona/compositor/ffmpeg.ts";
+import {
+  buildSceneFilterGraph,
+  buildSrt,
+  isVideoFile,
+  parseSampleMetrics,
+} from "../plugins/ops-persona/compositor/ffmpeg.ts";
 import {
   alignmentToWordTimings,
   createElevenLabsProvider,
@@ -261,5 +266,34 @@ describe("FFmpeg compositor helpers", () => {
     assert.equal(totalDurationMs, 8000);
     assert.match(srt, /00:00:00,000 --> 00:00:03,200\nWelcome to Yarba\./);
     assert.match(srt, /00:00:03,200 --> 00:00:08,000\nHere is the dashboard\./);
+  });
+
+  it("detects video extensions for auto-extraction", () => {
+    assert.equal(isVideoFile("/tmp/calib.mp4"), true);
+    assert.equal(isVideoFile("/tmp/calib.MOV"), true);
+    assert.equal(isVideoFile("/tmp/voice.wav"), false);
+  });
+
+  it("flags silent audio tracks and accepts healthy 1080p calibration samples", () => {
+    const silentStderr = [
+      "Duration: 00:01:47.54, start: 0.000000, bitrate: 17769 kb/s",
+      "  Stream #0:0[0x1](und): Video: h264 (Main), yuvj420p, 1920x1080, 29.50 fps",
+      "  Stream #0:1[0x2](und): Audio: aac (LC), 48000 Hz, stereo, fltp, 192 kb/s",
+      "[Parsed_volumedetect_0] mean_volume: -91.0 dB",
+      "[Parsed_volumedetect_0] max_volume: -91.0 dB",
+    ].join("\n");
+    const silent = parseSampleMetrics("/tmp/muted.mp4", silentStderr);
+    assert.equal(silent.ok, false);
+    assert.equal(silent.video?.width, 1920);
+    assert.equal(silent.video?.height, 1080);
+    assert.ok(silent.issues.some((i) => i.code === "silent_audio" && i.severity === "error"));
+
+    const healthyStderr = silentStderr
+      .replace("mean_volume: -91.0 dB", "mean_volume: -21.4 dB")
+      .replace("max_volume: -91.0 dB", "max_volume: -3.2 dB");
+    const healthy = parseSampleMetrics("/tmp/good.mp4", healthyStderr);
+    assert.equal(healthy.ok, true);
+    assert.equal(healthy.issues.length, 0);
+    assert.equal(healthy.audio?.sampleRateHz, 48000);
   });
 });

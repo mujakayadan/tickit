@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,197 @@ import type { ComposeRequest, ComposeResult, ComposeScene } from "../types.ts";
 
 const execFileAsync = promisify(execFile);
 const FFMPEG_TIMEOUT_MS = 10 * 60 * 1000;
+const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".mkv", ".webm", ".m4v"]);
+
+export interface SampleIssue {
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+}
+
+export interface SampleMetrics {
+  ok: boolean;
+  filePath: string;
+  durationSec: number;
+  video?: { width: number; height: number; fps?: number | undefined } | undefined;
+  audio?:
+    | {
+        sampleRateHz?: number | undefined;
+        channels?: string | undefined;
+        meanVolumeDb?: number | undefined;
+        maxVolumeDb?: number | undefined;
+      }
+    | undefined;
+  issues: SampleIssue[];
+}
+
+export function isVideoFile(filePath: string): boolean {
+  return VIDEO_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
+
+/** Parse duration, video dimensions, audio stream info, and volumedetect levels from FFmpeg stderr. */
+export function parseSampleMetrics(filePath: string, stderr: string): SampleMetrics {
+  const issues: SampleIssue[] = [];
+  let durationSec = 0;
+  const durMatch = stderr.match(/Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/);
+  if (durMatch) {
+    durationSec = Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]);
+  }
+
+  let video: SampleMetrics["video"];
+  const videoLine = stderr.match(/Stream\s+#\d+:\d+[^\n]*Video:[^\n]+/)?.[0];
+  if (videoLine) {
+    const dim = videoLine.match(/\b(\d{3,4})x(\d{3,4})\b/);
+    const fps = videoLine.match(/\b(\d+(?:\.\d+)?)\s+fps\b/);
+    if (dim) {
+      video = {
+        width: Number(dim[1]),
+        height: Number(dim[2]),
+        ...(fps ? { fps: Number(fps[1]) } : {}),
+      };
+    }
+  }
+
+  let audio: SampleMetrics["audio"];
+  const audioLine = stderr.match(/Stream\s+#\d+:\d+[^\n]*Audio:[^\n]+/)?.[0];
+  if (audioLine) {
+    const rate = audioLine.match(/\b(\d{4,6})\s+Hz\b/);
+    const ch = audioLine.match(/\b(mono|stereo|\d+\.\d+)\b/i);
+    const mean = stderr.match(/mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/);
+    const max = stderr.match(/max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/);
+    audio = {
+      ...(rate ? { sampleRateHz: Number(rate[1]) } : {}),
+      ...(ch?.[1] ? { channels: ch[1].toLowerCase() } : {}),
+      ...(mean ? { meanVolumeDb: Number(mean[1]) } : {}),
+      ...(max ? { maxVolumeDb: Number(max[1]) } : {}),
+    };
+  }
+
+  if (!audio) {
+    issues.push({
+      severity: "error",
+      code: "no_audio_stream",
+      message: "No audio stream detected in sample.",
+    });
+  } else {
+    if (audio.maxVolumeDb !== undefined && audio.maxVolumeDb <= -60) {
+      issues.push({
+        severity: "error",
+        code: "silent_audio",
+        message: `Audio track is silent (max_volume: ${audio.maxVolumeDb} dB). Check microphone input/mute and re-record before uploading.`,
+      });
+    } else {
+      if (audio.maxVolumeDb !== undefined && audio.maxVolumeDb >= -0.5) {
+        issues.push({
+          severity: "warning",
+          code: "audio_clipping",
+          message: `Audio is clipping (max_volume: ${audio.maxVolumeDb} dB). Lower mic gain slightly for cleaner cloning.`,
+        });
+      }
+      if (audio.meanVolumeDb !== undefined && audio.meanVolumeDb < -38) {
+        issues.push({
+          severity: "warning",
+          code: "quiet_audio",
+          message: `Audio is quiet (mean_volume: ${audio.meanVolumeDb} dB). Move closer to the microphone.`,
+        });
+      }
+    }
+  }
+
+  if (durationSec > 0 && durationSec < 30) {
+    issues.push({
+      severity: "warning",
+      code: "short_duration",
+      message: `Sample is ${Math.round(durationSec)}s; 90–150s is recommended for realistic voice and video cloning.`,
+    });
+  }
+  if (video && (video.width < 1280 || video.height < 720)) {
+    issues.push({
+      severity: "warning",
+      code: "low_resolution",
+      message: `Video is ${video.width}x${video.height}; 1080p is recommended for video-trained avatars.`,
+    });
+  }
+
+  return {
+    ok: !issues.some((i) => i.severity === "error"),
+    filePath,
+    durationSec: Math.round(durationSec * 100) / 100,
+    video,
+    audio,
+    issues,
+  };
+}
+
+/** Run FFmpeg volumedetect to inspect a calibration audio/video sample before uploading. */
+export async function inspectSample(filePath: string): Promise<SampleMetrics> {
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+    throw new ToolError(`sample file not found: ${filePath}`);
+  }
+  let ffmpegBin: { command: string; prefixArgs: string[] };
+  try {
+    ffmpegBin = resolveBinary("ffmpeg");
+  } catch {
+    throw new ToolError("ffmpeg not found. Install it with `ops setup ops-persona`.");
+  }
+  const nullSink = process.platform === "win32" ? "NUL" : "/dev/null";
+  const args = [
+    ...ffmpegBin.prefixArgs,
+    "-hide_banner",
+    "-i",
+    filePath,
+    "-vn",
+    "-af",
+    "volumedetect",
+    "-f",
+    "null",
+    nullSink,
+  ];
+  try {
+    const { stderr } = await execFileAsync(ffmpegBin.command, args, {
+      timeout: FFMPEG_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    return parseSampleMetrics(filePath, stderr);
+  } catch (err) {
+    const stderr = (err as { stderr?: string }).stderr ?? "";
+    if (stderr.includes("Input #0")) {
+      return parseSampleMetrics(filePath, stderr);
+    }
+    throw new ToolError(`ffmpeg sample inspection failed: ${(err as Error).message}`);
+  }
+}
+
+/** Extract a clean 48 kHz mono 16-bit PCM WAV track from a video file for voice cloning. */
+export async function extractVoiceWav(videoPath: string, outputWavPath: string): Promise<string> {
+  let ffmpegBin: { command: string; prefixArgs: string[] };
+  try {
+    ffmpegBin = resolveBinary("ffmpeg");
+  } catch {
+    throw new ToolError("ffmpeg not found. Install it with `ops setup ops-persona`.");
+  }
+  mkdirSync(dirname(outputWavPath), { recursive: true });
+  const args = [
+    ...ffmpegBin.prefixArgs,
+    "-y",
+    "-hide_banner",
+    "-i",
+    videoPath,
+    "-vn",
+    "-ac",
+    "1",
+    "-ar",
+    "48000",
+    "-c:a",
+    "pcm_s16le",
+    outputWavPath,
+  ];
+  await execFileAsync(ffmpegBin.command, args, {
+    timeout: FFMPEG_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return outputWavPath;
+}
 
 export interface FfmpegSceneArgs {
   inputs: string[];

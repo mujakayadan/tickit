@@ -16,21 +16,45 @@ Call `persona_status` (`ops-persona-read`). Verify:
 
 Store API keys in environment variables or inject them blindly with `ops-bitwarden` (`bitwarden_inject_env`). Never paste keys into chat or commit them.
 
-## 2. Record high-realism reference media
+## 2. Guided single-recording onboarding (2-minute calibration video)
 
-For maximum likeness and natural cadence:
+Record **one** ~2-minute front-facing 1080p video reading a phonetically varied script. `persona_enroll_voice` automatically extracts a clean 48 kHz mono `.wav` track via FFmpeg, so the same recording trains both your voice and avatar.
 
-- **Voice (ElevenLabs)**: Record 2–3 minutes of clean speech in a quiet room at a consistent mic distance for Instant Voice Cloning (`persona_enroll_voice`). For near-indistinguishable realism, train a Professional Voice Clone (30+ minutes) in ElevenLabs and bind its `voiceId` via `persona_profile_set`.
-- **Avatar (HeyGen / Tavus)**: Record a ~2-minute front-facing 1080p video with even lighting, a neutral background, and natural pauses. Video-trained avatars preserve head tilts, blinking, and gestures far better than single-image animation. Bind the trained `avatarId` via `persona_profile_set` (`avatarType: "video"`), or use `persona_enroll_avatar` with a portrait photo for quick tests.
+**Recording checklist:**
 
-## 3. Enroll or bind a profile
+- **Camera:** 1080p, eye-level, head & shoulders framed, even front lighting, neutral background.
+- **Audio:** Quiet room, active microphone verified, consistent mic distance.
+- **Idle frames:** Hold a 2-second silent smile with your mouth closed at the start and end, and pause 1 second between paragraphs so video-trained avatars learn clean listening frames.
+
+**Built-in calibration script (~2 minutes at natural pace):**
+
+> *[2-second silent pause, mouth closed, looking at the lens]*
+> Hi, I'm recording this calibration sample to build my personal voice and video presenter profile. Over the next two minutes, I'll speak at my normal pace—mixing conversational explanations, technical walkthroughs, and a few questions—so the model captures how I actually sound and move when I present a product.
+> `[pause]`
+> When we build developer tools, the hardest part is rarely writing the first prototype. It's keeping the architecture clean, verifiable, and fast as the system grows. Think about a typical release pipeline: you cut a feature branch, run automated linting, type-checking, and contract evaluations, open a pull request, and wait for every check to go green before promoting to production.
+> `[pause]`
+> Why does that matter in practice? Because small friction adds up quickly! If a workflow requires five manual steps, people skip it. When it runs end-to-end with clear guardrails, zero hidden state, and fast feedback, you can ship ten times faster with far more confidence.
+> `[pause]`
+> Let's walk through a quick product example. On the left side of the screen, you'll see the main dashboard with live metrics, active deployments, and recent activity. Clicking into any project opens its timeline—showing version 2.4.1 deployed in forty-two seconds, three hundred eighty-five passing tests, and zero regressions. From there, you can inspect logs, compare configurations, or trigger a rollback with a single confirmation.
+> `[pause]`
+> That's really the goal: practical engineering that stays out of your way and lets you focus on the problem that actually matters. Thanks for watching—let's dive in.
+> *[2-second silent pause, mouth closed, looking at the lens]*
+
+## 3. Pre-check sample quality before uploading
+
+Always run `persona_check_sample` (`ops-persona-read`) on the recording before calling enrollment tools:
+
+- Catches silent/muted microphones (`maxVolumeDb <= -60 dB`), clipping (`>= -0.5 dB`), quiet audio (`< -38 dB`), short duration (`< 30s`), and sub-720p video before spending provider credits.
+- Fix any `severity: "error"` issues (such as a muted mic) and re-record before proceeding.
+
+## 4. Enroll or bind a profile
 
 Every enrollment or new profile requires `consentConfirmed: true` to record explicit subject consent:
 
-- **Enroll from local files**: call `persona_enroll_voice` and `persona_enroll_avatar` (`ops-persona-write`).
+- **Single-recording enroll**: call `persona_enroll_voice` with the `.mp4`/`.mov` path (FFmpeg extracts a 48 kHz mono `.wav` automatically) and `persona_enroll_avatar` with the same video or portrait photo.
 - **Bind pre-trained IDs**: call `persona_profile_set` with `name`, `consentConfirmed: true`, `voiceProvider`, `voiceId`, `avatarProvider`, `avatarId`, `avatarMode: "talking_head"`, `avatarType: "video"`, `framing: "pip"`, and `background: "chroma"`.
 
-## 4. Optional: self-hosted `local-http` backend
+## 5. Optional: self-hosted `local-http` backend
 
 To avoid cloud billing or run 3D Gaussian Splatting (`mode: "3d"`), point `OPS_PERSONA_LOCAL_URL` to a local HTTP server (for example `http://127.0.0.1:8765`, backed by F5-TTS/Chatterbox for voice and LivePortrait/MuseTalk/GAGAvatar for video) implementing:
 
