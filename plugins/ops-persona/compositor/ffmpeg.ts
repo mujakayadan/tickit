@@ -250,6 +250,37 @@ export async function compressAvatarVideo(
   return outputMp4Path;
 }
 
+/** Extract a 1080p portrait keyframe PNG from a calibration video (for photo-avatar look registration). */
+export async function extractPortraitPng(
+  videoPath: string,
+  outputPngPath: string,
+): Promise<string> {
+  let ffmpegBin: { command: string; prefixArgs: string[] };
+  try {
+    ffmpegBin = resolveBinary("ffmpeg");
+  } catch {
+    throw new ToolError("ffmpeg not found. Install it with `ops setup ops-persona`.");
+  }
+  mkdirSync(dirname(outputPngPath), { recursive: true });
+  const args = [
+    ...ffmpegBin.prefixArgs,
+    "-y",
+    "-hide_banner",
+    "-ss",
+    "00:00:01",
+    "-i",
+    videoPath,
+    "-frames:v",
+    "1",
+    outputPngPath,
+  ];
+  await execFileAsync(ffmpegBin.command, args, {
+    timeout: FFMPEG_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return outputPngPath;
+}
+
 export interface FfmpegSceneArgs {
   inputs: string[];
   filterComplex: string;
