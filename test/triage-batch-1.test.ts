@@ -44,8 +44,8 @@ describe("ops worktree repo & base detection (RPT-0008)", () => {
     execFileSync("git", ["commit", "-m", "init"], { cwd: repo, windowsHide: true });
 
     assert.equal(
-      realpathSync(resolveWorktreeRepo(undefined, repo)).toLowerCase(),
-      realpathSync(repo).toLowerCase(),
+      realpathSync.native(resolveWorktreeRepo(undefined, repo)).toLowerCase(),
+      realpathSync.native(repo).toLowerCase(),
     );
     assert.equal(detectBaseRef(repo), "main");
     assert.equal(detectBaseRef(repo, "custom-ref"), "custom-ref");
