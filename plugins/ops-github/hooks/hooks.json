@@ -1,6 +1,12 @@
 {
   "version": 1,
   "hooks": {
+    "beforePrompt": [
+      {
+        "command": "node ./hooks/ci-watch.ts beforePrompt",
+        "timeout": 10
+      }
+    ],
     "beforeMcp": [
       {
         "command": "node ./lib/core/run-guard.ts beforeMcp",
@@ -14,6 +20,25 @@
         "matcher": "\\bgh(\\.exe)?\\s",
         "timeout": 10,
         "failClosed": true
+      }
+    ],
+    "afterMcp": [
+      {
+        "command": "node ./hooks/ci-watch.ts afterMcp",
+        "timeout": 10
+      }
+    ],
+    "afterShell": [
+      {
+        "command": "node ./hooks/ci-watch.ts afterShell",
+        "timeout": 10
+      }
+    ],
+    "stop": [
+      {
+        "command": "node ./hooks/ci-watch.ts stop",
+        "timeout": 10,
+        "loopLimit": 2
       }
     ]
   }
