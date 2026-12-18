@@ -641,11 +641,13 @@ export async function submitReport(
   };
 }
 
-export function listReports(filter: ListReportsFilter = {}): {
+export function listReports(
+  filter: ListReportsFilter & { includeDiagnostics?: boolean | undefined } = {},
+): {
   path: string;
   total: number;
   count: number;
-  reports: FeedbackReport[];
+  reports: Array<FeedbackReport | Omit<FeedbackReport, "diagnostics">>;
   notice: string;
 } {
   const store = loadReportStore();
@@ -671,7 +673,10 @@ export function listReports(filter: ListReportsFilter = {}): {
       return b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
     });
 
-  const reports = matching.slice(0, limit);
+  const sliced = matching.slice(0, limit);
+  const reports = filter.includeDiagnostics
+    ? sliced
+    : sliced.map(({ diagnostics: _diagnostics, ...summary }) => summary);
   return {
     path: scrubHomePaths(reportsPath()),
     total: matching.length,
