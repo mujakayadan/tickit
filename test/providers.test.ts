@@ -997,6 +997,7 @@ describe("github PR edit, default branch, and merged branch delete", () => {
         url: "https://github.com/acme/app/pull/11",
         action: "created",
       },
+      watchCommand: "ops github pr-wait acme/app#11",
     });
     const createCall = calls.find((c) => c[0] === "pr" && c[1] === "create");
     assert.ok(createCall);
@@ -1024,6 +1025,7 @@ describe("github PR edit, default branch, and merged branch delete", () => {
         url: "https://github.com/acme/app/pull/11",
         action: "updated",
       },
+      watchCommand: "ops github pr-wait acme/app#11",
     });
     assert.equal(
       calls.some((c) => c[0] === "pr" && c[1] === "create"),
@@ -1047,6 +1049,7 @@ describe("github PR edit, default branch, and merged branch delete", () => {
         url: "https://github.com/acme/app/pull/11",
         action: "unchanged",
       },
+      watchCommand: "ops github pr-wait acme/app#11",
     });
     assert.equal(
       calls.some((c) => c[0] === "pr" && c[1] === "edit"),

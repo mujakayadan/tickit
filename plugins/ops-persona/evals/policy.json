@@ -24,6 +24,18 @@
     }
   },
   {
+    "name": "check sample read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-read",
+      "mcpTool": "persona_check_sample",
+      "toolInput": "{\"filePath\":\"${TMP}/calibration.mp4\"}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
     "name": "job status read tool allowed",
     "event": "beforeMcp",
     "input": {

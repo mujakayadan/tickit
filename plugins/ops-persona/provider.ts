@@ -1,6 +1,12 @@
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
-import { composeVideo, hasFfmpeg } from "./compositor/ffmpeg.ts";
+import {
+  composeVideo,
+  extractVoiceWav,
+  hasFfmpeg,
+  inspectSample,
+  isVideoFile,
+} from "./compositor/ffmpeg.ts";
 import { absPath, checkPath } from "./lib/core/paths.ts";
 import {
   bool,
@@ -30,6 +36,7 @@ import type {
 } from "./types.ts";
 import {
   assertProfileName,
+  assetsDir,
   cacheEntryDir,
   computeCacheKey,
   deleteProfile,
@@ -158,6 +165,24 @@ const tools = [
       const profile = getProfile(a.name);
       if (!profile) throw new ToolError(`persona profile "${a.name}" not found`);
       return profile;
+    },
+  }),
+  tool({
+    name: "persona_check_sample",
+    title: "Inspect calibration audio or video sample",
+    tier: "read",
+    description:
+      "Run FFmpeg volumedetect and stream inspection on a local calibration recording (.mp4/.mov/.wav/.mp3) to verify resolution, duration, and audio levels (catching silent/muted mics or clipping) before uploading to voice or avatar providers.",
+    input: obj(
+      {
+        filePath: absPath("Absolute path to a local calibration audio or video file."),
+      },
+      ["filePath"],
+    ),
+    scope: (a, pcfg) => scopePaths([a.filePath], pcfg),
+    run: (a, ctx) => {
+      const checked = checkPath(a.filePath, ctx.provider.scope.allowedRoots, "persona");
+      return inspectSample(checked);
     },
   }),
   tool({
@@ -301,17 +326,19 @@ const tools = [
   }),
   tool({
     name: "persona_enroll_voice",
-    title: "Enroll cloned voice from audio samples",
+    title: "Enroll cloned voice from audio or video samples",
     tier: "write",
     description:
-      "Upload local reference audio sample(s) to the selected VoiceProvider (elevenlabs or local-http), create a cloned voice, and bind it to the persona profile. Requires explicit consentConfirmed=true and user approval.",
+      "Upload local reference audio or video sample(s) to the selected VoiceProvider (elevenlabs or local-http), create a cloned voice, and bind it to the persona profile. Video files (.mp4/.mov/.mkv/.webm) are automatically checked for silent audio and extracted to 48 kHz mono WAV via FFmpeg before upload. Requires explicit consentConfirmed=true and user approval.",
     input: obj(
       {
         profile: PROFILE_NAME,
         provider: oneOf(VOICE_PROVIDERS, "Voice provider (elevenlabs or local-http)."),
         samplePaths: list(
-          absPath("Absolute path to a local reference audio file (.wav/.mp3/.m4a)."),
-          "Reference audio sample files.",
+          absPath(
+            "Absolute path to a local reference audio (.wav/.mp3/.m4a) or video (.mp4/.mov) file.",
+          ),
+          "Reference audio or video sample files.",
           {
             minItems: 1,
             maxItems: 10,
@@ -337,10 +364,31 @@ const tools = [
       const checked = a.samplePaths.map((p) =>
         checkPath(p, ctx.provider.scope.allowedRoots, "persona"),
       );
+      const uploadPaths: string[] = [];
+      for (const p of checked) {
+        if (hasFfmpeg()) {
+          const check = await inspectSample(p);
+          if (!check.ok) {
+            const detail = check.issues
+              .filter((i) => i.severity === "error")
+              .map((i) => i.message)
+              .join("; ");
+            throw new ToolError(`sample failed quality pre-check (${p}): ${detail}`);
+          }
+        }
+        if (isVideoFile(p)) {
+          const hash = fileSha256(p).slice(0, 12);
+          const wavPath = join(assetsDir(), `${assertProfileName(a.profile)}-${hash}.wav`);
+          await extractVoiceWav(p, wavPath);
+          uploadPaths.push(wavPath);
+        } else {
+          uploadPaths.push(p);
+        }
+      }
       const voiceProvider = getVoiceProvider(a.provider as VoiceProviderId);
       const enrolled = await voiceProvider.enrollVoice({
         name: a.profile,
-        samplePaths: checked,
+        samplePaths: uploadPaths,
         description: a.description,
       });
       const existing = getProfile(a.profile);
@@ -353,11 +401,11 @@ const tools = [
         voice: {
           provider: enrolled.provider,
           voiceId: enrolled.voiceId,
-          samplePaths: checked,
+          samplePaths: uploadPaths,
         },
         avatar: existing?.avatar,
       });
-      return { enrolled, profile: updated };
+      return { enrolled, extractedAudioPaths: uploadPaths, profile: updated };
     },
   }),
   tool({

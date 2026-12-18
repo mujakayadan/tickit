@@ -680,7 +680,9 @@ function execGit(
 async function runGit(args: string[], cwd: string, timeout = 60000): Promise<string> {
   const res = await execGit(args, cwd, timeout);
   if (!res.ok) {
-    const detail = redact((res.stderr || res.stdout || "").trim()).slice(0, 1000);
+    const parts = [res.stderr.trim(), res.stdout.trim()].filter(Boolean);
+    const raw = redact(parts.join("\n"));
+    const detail = raw.length > 4000 ? `...${raw.slice(-4000)}` : raw;
     throw new ToolError(`git ${args.join(" ")} failed: ${detail}`);
   }
   return res.stdout.trim();
@@ -738,10 +740,38 @@ export async function prepareSeedSource(repoSlug: string, source: string): Promi
   await ensureMatchingOrigin(repoSlug, source);
 }
 
+/** Preserve the failing tail of verbose CI logs within `tailLines` and `maxChars`. */
+export function sliceTailLog(raw: string, tailLines = 400, maxChars = 45_000): string {
+  const lines = raw.split(/\r?\n/);
+  let omittedLines = 0;
+  let kept = lines;
+  if (lines.length > tailLines) {
+    omittedLines = lines.length - tailLines;
+    kept = lines.slice(-tailLines);
+  }
+  let text = kept.join("\n");
+  let omittedChars = 0;
+  if (text.length > maxChars) {
+    omittedChars = text.length - maxChars;
+    text = text.slice(-maxChars);
+  }
+  if (omittedLines === 0 && omittedChars === 0) return text;
+  const parts: string[] = [];
+  if (omittedLines > 0) parts.push(`${omittedLines} leading lines`);
+  if (omittedChars > 0) parts.push(`${omittedChars} leading chars`);
+  return `[... omitted ${parts.join(" and ")} — showing tail ...]\n${text}`;
+}
+
 /** Validates `source` is a local git repo root with `main` matching `repoSlug`, then pushes initial `main`. */
 export async function seedEmptyMain(repoSlug: string, source: string): Promise<void> {
   await prepareSeedSource(repoSlug, source);
-  await runGit(["push", "-u", "origin", "refs/heads/main:refs/heads/main"], source, 120000);
+  // Skip local pre-push hooks when seeding an empty remote repo so freshly scaffolded repos
+  // without installed local toolchains do not fail before CI runs on GitHub Actions.
+  await runGit(
+    ["push", "--no-verify", "-u", "origin", "refs/heads/main:refs/heads/main"],
+    source,
+    120000,
+  );
 }
 
 const tools = [
@@ -918,14 +948,32 @@ const tools = [
     name: "github_run_failed_logs",
     title: "Failed job logs",
     tier: "read",
-    description: "Logs of the failed steps of a workflow run (truncated). Use for CI triage.",
-    input: obj({ repo, runId: str("Workflow run id.", { pattern: PATTERNS.numericId }) }, [
-      "repo",
-      "runId",
-    ]),
+    description:
+      "Logs of the failed steps of a workflow run, preserving the failing tail so errors at the end of verbose CI logs stay visible. Use for CI triage.",
+    input: obj(
+      {
+        repo,
+        runId: str("Workflow run id.", { pattern: PATTERNS.numericId }),
+        tailLines: int("Keep the last N lines of the failed log output.", {
+          minimum: 1,
+          maximum: 5000,
+          default: 400,
+        }),
+        maxChars: int("Maximum characters to return from the tail of the log.", {
+          minimum: 1000,
+          maximum: 55000,
+          default: 45000,
+        }),
+      },
+      ["repo", "runId"],
+    ),
     scope: ownerScope,
-    run: (a, { cli }) =>
-      cli(["run", "view", a.runId, "-R", a.repo, "--log-failed"], { parse: "text" }),
+    run: async (a, { cli }) => {
+      const raw = await cli(["run", "view", a.runId, "-R", a.repo, "--log-failed"], {
+        parse: "text",
+      });
+      return sliceTailLog(raw, a.tailLines, a.maxChars);
+    },
   }),
   tool({
     name: "github_search_code",
@@ -1207,10 +1255,20 @@ const tools = [
     ),
     scope: ownerScope,
     summarize: (a) => `${a.repo} run ${a.runId}${a.failedOnly ? " (failed jobs)" : " (all jobs)"}`,
-    run: (a, { cli }) =>
-      cli(["run", "rerun", a.runId, "-R", a.repo, ...(a.failedOnly ? ["--failed"] : [])], {
-        parse: "text",
-      }),
+    run: async (a, { cli }) => {
+      const output = (
+        await cli(["run", "rerun", a.runId, "-R", a.repo, ...(a.failedOnly ? ["--failed"] : [])], {
+          parse: "text",
+        })
+      ).trim();
+      return {
+        repo: a.repo,
+        runId: a.runId,
+        failedOnly: Boolean(a.failedOnly),
+        output,
+        watchCommand: `ops wait run ${a.repo} ${a.runId} --settle 5`,
+      };
+    },
   }),
 
   tool({
@@ -1298,7 +1356,13 @@ const tools = [
       if (pr.baseRefName !== "dev") return merged;
       try {
         const promotePr = await ensurePromotePr(cli, a.repo);
-        return promotePr ? { merged, promotePr } : merged;
+        return promotePr
+          ? {
+              merged,
+              promotePr,
+              watchCommand: `ops github pr-wait ${a.repo}#${promotePr.number}`,
+            }
+          : merged;
       } catch (err) {
         return { merged, promotePrError: redact(errorMessage(err)) };
       }
