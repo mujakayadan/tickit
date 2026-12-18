@@ -31,24 +31,36 @@ describe("github_run_failed_logs tail slicing (RPT-0005 / RPT-0015)", () => {
 
 describe("ops worktree repo & base detection (RPT-0008)", () => {
   it("resolves the git repo at CWD and falls back to local main without origin", () => {
-    const repo = mkdtempSync(join(tmpdir(), "ops-wt-repo-"));
-    tempDirs.push(repo);
-    execFileSync("git", ["init", "-b", "main"], { cwd: repo, windowsHide: true });
-    execFileSync("git", ["config", "user.email", "ci@example.com"], {
-      cwd: repo,
-      windowsHide: true,
-    });
-    execFileSync("git", ["config", "user.name", "CI"], { cwd: repo, windowsHide: true });
-    writeFileSync(join(repo, "README.md"), "# demo\n");
-    execFileSync("git", ["add", "README.md"], { cwd: repo, windowsHide: true });
-    execFileSync("git", ["commit", "-m", "init"], { cwd: repo, windowsHide: true });
+    const savedGitEnv: Record<string, string | undefined> = {};
+    for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) {
+      savedGitEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    try {
+      const repo = mkdtempSync(join(tmpdir(), "ops-wt-repo-"));
+      tempDirs.push(repo);
+      execFileSync("git", ["init", "-b", "main"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["config", "user.email", "ci@example.com"], {
+        cwd: repo,
+        windowsHide: true,
+      });
+      execFileSync("git", ["config", "user.name", "CI"], { cwd: repo, windowsHide: true });
+      writeFileSync(join(repo, "README.md"), "# demo\n");
+      execFileSync("git", ["add", "README.md"], { cwd: repo, windowsHide: true });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repo, windowsHide: true });
 
-    assert.equal(
-      realpathSync.native(resolveWorktreeRepo(undefined, repo)).toLowerCase(),
-      realpathSync.native(repo).toLowerCase(),
-    );
-    assert.equal(detectBaseRef(repo), "main");
-    assert.equal(detectBaseRef(repo, "custom-ref"), "custom-ref");
+      assert.equal(
+        realpathSync.native(resolveWorktreeRepo(undefined, repo)).toLowerCase(),
+        realpathSync.native(repo).toLowerCase(),
+      );
+      assert.equal(detectBaseRef(repo), "main");
+      assert.equal(detectBaseRef(repo, "custom-ref"), "custom-ref");
+    } finally {
+      for (const [key, val] of Object.entries(savedGitEnv)) {
+        if (val === undefined) delete process.env[key];
+        else process.env[key] = val;
+      }
+    }
   });
 });
 
