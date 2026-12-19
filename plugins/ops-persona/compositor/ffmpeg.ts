@@ -7,6 +7,7 @@ import { resolveBinary } from "../lib/core/cli.ts";
 import { ToolError } from "../lib/core/schema-helpers.ts";
 import type { ComposeRequest, ComposeResult, ComposeScene } from "../types.ts";
 import { personaDir } from "../vault.ts";
+import { chooseEncoder, codecArgs, preflight } from "./local.ts";
 import { applyEdits, captionGroups, chapterMetadata } from "./timeline.ts";
 
 const execFileAsync = promisify(execFile);
@@ -453,6 +454,8 @@ export async function composeVideo(req: ComposeRequest): Promise<ComposeResult> 
     throw new ToolError("ffmpeg not found on PATH. Install it with `ops setup ops-persona`.");
   }
 
+  await preflight(req.scenes);
+  const encoder = await chooseEncoder(req.encoder ?? "auto");
   const width = req.width ?? 1920;
   const height = req.height ?? 1080;
   const fps = req.fps ?? 30;
@@ -521,12 +524,7 @@ export async function composeVideo(req: ComposeRequest): Promise<ComposeResult> 
         graph.mapAudio,
         "-t",
         String(duration),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "17",
+        ...codecArgs(encoder),
         "-pix_fmt",
         "yuv420p",
         "-c:a",
@@ -612,6 +610,7 @@ export async function composeVideo(req: ComposeRequest): Promise<ComposeResult> 
       outputPath: req.outputPath,
       srtPath,
       chapters,
+      encoder,
       sceneCount: encoded.length,
       totalDurationMs,
     };
