@@ -104,6 +104,13 @@ describe("ElevenLabs adapter", () => {
       assert.match(String(input), /\/text-to-speech\/voice_abc\/with-timestamps$/);
       const headers = (init?.headers ?? {}) as Record<string, string>;
       assert.equal(headers["xi-api-key"], "test-eleven-key");
+      const parsedBody = JSON.parse(String(init?.body ?? "{}")) as {
+        voice_settings?: Record<string, unknown>;
+      };
+      assert.equal(parsedBody.voice_settings?.stability, 0.4);
+      assert.equal(parsedBody.voice_settings?.similarity_boost, 0.92);
+      assert.equal(parsedBody.voice_settings?.style, 0.2);
+      assert.equal(parsedBody.voice_settings?.use_speaker_boost, true);
       return new Response(
         JSON.stringify({
           audio_base64: audioBytes.toString("base64"),
@@ -122,6 +129,10 @@ describe("ElevenLabs adapter", () => {
     const res = await provider.synthesize({
       voiceId: "voice_abc",
       text: "Ok",
+      stability: 0.4,
+      similarityBoost: 0.92,
+      style: 0.2,
+      useSpeakerBoost: true,
       outputPath: out,
     });
     assert.equal(res.durationMs, 250);

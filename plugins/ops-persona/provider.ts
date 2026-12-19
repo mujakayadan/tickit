@@ -513,6 +513,22 @@ const tools = [
           minimum: 0.7,
           maximum: 1.3,
         }),
+        stability: num("Optional ElevenLabs voice stability (0 to 1; lower = more expressive).", {
+          minimum: 0,
+          maximum: 1,
+        }),
+        similarityBoost: num(
+          "Optional ElevenLabs similarity_boost (0 to 1; higher = closer to original voice/accent).",
+          {
+            minimum: 0,
+            maximum: 1,
+          },
+        ),
+        style: num("Optional ElevenLabs style exaggeration (0 to 1).", {
+          minimum: 0,
+          maximum: 1,
+        }),
+        useSpeakerBoost: bool("Optional ElevenLabs speaker boost for clarity.", true),
         modelId: str("Optional TTS model override.", { minLength: 1, maxLength: 120 }),
         bypassCache: bool("Force fresh synthesis instead of reading the content cache.", false),
       },
@@ -533,6 +549,10 @@ const tools = [
         voiceId: profile.voice.voiceId,
         modelId,
         speed: a.speed ?? 1,
+        stability: a.stability ?? null,
+        similarityBoost: a.similarityBoost ?? null,
+        style: a.style ?? null,
+        useSpeakerBoost: a.useSpeakerBoost ?? null,
         text: a.text,
       });
 
@@ -550,6 +570,10 @@ const tools = [
         text: a.text,
         modelId,
         speed: a.speed,
+        stability: a.stability,
+        similarityBoost: a.similarityBoost,
+        style: a.style,
+        useSpeakerBoost: a.useSpeakerBoost,
         outputPath: audioPath,
       });
       writeCacheMeta(cacheKey, synth);
