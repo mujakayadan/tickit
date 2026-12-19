@@ -10,6 +10,11 @@ import {
   parseSampleMetrics,
 } from "../plugins/ops-persona/compositor/ffmpeg.ts";
 import {
+  applyEdits,
+  captionGroups,
+  chapterMetadata,
+} from "../plugins/ops-persona/compositor/timeline.ts";
+import {
   alignmentToWordTimings,
   createElevenLabsProvider,
 } from "../plugins/ops-persona/providers/elevenlabs.ts";
@@ -20,6 +25,7 @@ import {
   resolveLocalBaseUrl,
 } from "../plugins/ops-persona/providers/local-http.ts";
 import { mapTavusStatus } from "../plugins/ops-persona/providers/tavus.ts";
+import type { ComposeScene, SceneCue } from "../plugins/ops-persona/types.ts";
 import {
   assertProfileName,
   computeCacheKey,
@@ -267,7 +273,7 @@ describe("FFmpeg compositor helpers", () => {
     );
     assert.equal(graph.inputs.length, 3);
     assert.match(graph.filterComplex, /chromakey=0x00FF00/);
-    assert.match(graph.filterComplex, /overlay=W-w-32:H-h-32/);
+    assert.match(graph.filterComplex, /overlay=W-w-32:H-h/);
     assert.equal(graph.mapAudio, "2:a");
   });
 
@@ -322,5 +328,88 @@ describe("FFmpeg compositor helpers", () => {
     assert.equal(healthy.ok, true);
     assert.equal(healthy.issues.length, 0);
     assert.equal(healthy.audio?.sampleRateHz, 48000);
+  });
+});
+
+describe("presentation timeline", () => {
+  const scene: ComposeScene = {
+    id: "capture",
+    layout: "screen-only",
+    audioPath: "voice.wav",
+    screenVideoPath: "screen.mp4",
+    durationMs: 3000,
+  };
+  const graph = buildSceneFilterGraph(scene, { width: 1280, height: 720, fps: 30, pipWidth: 250 });
+  const edit = (...cues: SceneCue[]) => applyEdits(graph, { ...scene, cues }, 1280, 720, 30, 3);
+  const focus: SceneCue = {
+    kind: "focus",
+    atMs: 250,
+    durationMs: 1400,
+    x: 0.2,
+    y: 0.3,
+    width: 0.4,
+    height: 0.25,
+  };
+  const reaction: SceneCue = {
+    kind: "reaction",
+    path: "reaction.mp4",
+    atMs: 1700,
+    durationMs: 1100,
+  };
+  it("uses the same frame boundaries for captions and metadata", () => {
+    const scenes = [
+      { ...scene, durationMs: 1000 / 30 },
+      {
+        ...scene,
+        chapter: "Setup #1; ready",
+        wordTimings: [
+          { word: "Hello", startMs: 55, endMs: 420 },
+          { word: "world.", startMs: 430, endMs: 840 },
+        ],
+      },
+    ];
+    const { chapters, metadata, totalDurationMs } = chapterMetadata(scenes, 30);
+    assert.equal(chapters[0]?.title, "Introduction");
+    assert.equal(chapters[1]?.startMs, 33);
+    assert.match(metadata, /END=3033/);
+    assert.ok(metadata.includes("Setup \\#1\\; ready"));
+    const captions = buildSrt(scenes);
+    assert.equal(captions.totalDurationMs, totalDurationMs);
+    assert.match(captions.srt, /00:00:00,088 --> 00:00:00,873\nHello world\./);
+  });
+  it("bounds caption groups and rejects reversed timings", () => {
+    assert.equal(
+      captionGroups(
+        { ...scene, captionText: "one two three four five six seven eight nine ten" },
+        3000,
+      ).length,
+      2,
+    );
+    assert.throws(
+      () =>
+        captionGroups({ ...scene, wordTimings: [{ word: "word", startMs: 8, endMs: 1 }] }, 3000),
+      /alignment/,
+    );
+  });
+  it("mutes reactions and mixes an independently delayed accent", () => {
+    const g = edit(focus, reaction, {
+      kind: "sound",
+      atMs: 1740,
+      durationMs: 100,
+      path: "tick.wav",
+    });
+    assert.deepEqual(g.inputs, ["screen.mp4", "voice.wav", "reaction.mp4", "tick.wav"]);
+    assert.match(g.filterComplex, /zoompan/);
+    assert.match(g.filterComplex, /drawbox/);
+    assert.match(g.filterComplex, /adelay=1740/);
+    assert.doesNotMatch(g.filterComplex, /\[2:a\]/);
+    assert.equal(g.mapAudio, "[a2]");
+  });
+  it("keeps inserts short and visual decisions unambiguous", () => {
+    assert.throws(() => edit({ ...focus, x: 0.9 }), /rectangle/);
+    assert.throws(() => edit(focus, { ...reaction, atMs: 900 }), /overlap/);
+    assert.throws(() => edit({ ...reaction, atMs: 0, durationMs: 2001 }), /two seconds/);
+    assert.throws(() => edit({ ...reaction, atMs: 2200 }), /duration/);
+    assert.throws(() => edit({ kind: "animation", atMs: 0, durationMs: 200 }), /local path/);
   });
 });

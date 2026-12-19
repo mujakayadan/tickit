@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 import { resolveBinary } from "../lib/core/cli.ts";
 import { ToolError } from "../lib/core/schema-helpers.ts";
 import type { ComposeRequest, ComposeResult, ComposeScene } from "../types.ts";
+import { personaDir } from "../vault.ts";
+import { applyEdits, captionGroups, chapterMetadata } from "./timeline.ts";
 
 const execFileAsync = promisify(execFile);
 const FFMPEG_TIMEOUT_MS = 10 * 60 * 1000;
@@ -304,17 +306,19 @@ export function buildSrt(scenes: ComposeScene[]): { srt: string; totalDurationMs
   let index = 1;
 
   for (const scene of scenes) {
-    const dur = Math.max(500, scene.durationMs ?? 5000);
-    const text = scene.captionText?.trim();
-    if (text) {
+    const dur = scene.durationMs;
+    if (!dur) throw new ToolError("Caption timing requires a measured duration");
+    for (const cue of captionGroups(scene, dur)) {
       blocks.push(
-        `${index}\n${formatSrtTime(cursorMs)} --> ${formatSrtTime(cursorMs + dur)}\n${text}`,
+        `${index++}\n${formatSrtTime(cursorMs + cue.startMs)} --> ${formatSrtTime(cursorMs + cue.endMs)}\n${cue.word}`,
       );
-      index++;
     }
     cursorMs += dur;
   }
-  return { srt: blocks.length ? `${blocks.join("\n\n")}\n` : "", totalDurationMs: cursorMs };
+  return {
+    srt: blocks.length ? `${blocks.join("\n\n")}\n` : "",
+    totalDurationMs: Math.round(cursorMs),
+  };
 }
 
 /** Build deterministic FFmpeg inputs and filter_complex for one storyboard scene. */
@@ -345,7 +349,7 @@ export function buildSceneFilterGraph(
     }
     return {
       inputs: [scene.screenVideoPath, scene.audioPath],
-      filterComplex: `[0:v]${scaleCanvas},tpad=stop_mode=clone:stop_duration=30[vout]`,
+      filterComplex: `[0:v]${scaleCanvas},tpad=stop_mode=clone:stop=-1[vout]`,
       mapVideo: "[vout]",
       mapAudio: "1:a",
     };
@@ -357,16 +361,21 @@ export function buildSceneFilterGraph(
     );
   }
   const margin = 32;
-  const overlayPos =
-    scene.layout === "pip-bottom-left" ? `${margin}:H-h-${margin}` : `W-w-${margin}:H-h-${margin}`;
-  const chromaFilter = scene.chromaKey ? "chromakey=0x00FF00:0.18:0.08," : "";
+  const left = scene.layout === "pip-bottom-left" ? margin : `W-w-${margin}`;
+  const bottom = scene.removeBackground || scene.chromaKey ? "H-h" : `H-h-${margin}`;
+  const position = `${left}:${bottom}`;
+  const chromaFilter = scene.removeBackground
+    ? "[3:v]alphamerge,"
+    : scene.chromaKey
+      ? "chromakey=0x00FF00:0.18:0.08,"
+      : "";
 
   return {
     inputs: [scene.screenVideoPath, scene.avatarVideoPath, scene.audioPath],
     filterComplex: [
-      `[0:v]${scaleCanvas},tpad=stop_mode=clone:stop_duration=30[base]`,
+      `[0:v]${scaleCanvas},tpad=stop_mode=clone:stop=-1[base]`,
       `[1:v]${chromaFilter}scale=${pipWidth}:-2,fps=${fps}[pip]`,
-      `[base][pip]overlay=${overlayPos}:shortest=0,format=yuv420p[vout]`,
+      `[base][pip]overlay=${position}:shortest=0,format=yuv420p[vout]`,
     ].join(";"),
     mapVideo: "[vout]",
     mapAudio: "2:a",
@@ -380,6 +389,50 @@ export function hasFfmpeg(): boolean {
   } catch {
     return false;
   }
+}
+
+async function mattePresenter(
+  scene: ComposeScene,
+  dir: string,
+  duration: number,
+  fps: number,
+  run: (args: string[]) => Promise<unknown>,
+) {
+  if (!scene.avatarVideoPath || !scene.layout.startsWith("pip-"))
+    throw new ToolError("Local matting requires a PiP presenter");
+  const python = join(
+    personaDir(),
+    "matting",
+    process.platform === "win32" ? "Scripts/python.exe" : "bin/python",
+  );
+  if (!existsSync(python))
+    throw new ToolError("Install the optional matting environment in persona-setup");
+  const source = join(dir, "presenter.mp4");
+  const mask = join(dir, "mask.mkv");
+  await run([
+    "-protocol_whitelist",
+    "file",
+    "-i",
+    scene.avatarVideoPath,
+    "-an",
+    "-t",
+    String(duration),
+    "-vf",
+    `scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=${fps}`,
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "15",
+    source,
+  ]);
+  await execFileAsync(python, ["-I", join(import.meta.dirname, "matte.py"), source, mask], {
+    cwd: dir,
+    timeout: FFMPEG_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  return { source, mask };
 }
 
 export async function composeVideo(req: ComposeRequest): Promise<ComposeResult> {
@@ -407,72 +460,159 @@ export async function composeVideo(req: ComposeRequest): Promise<ComposeResult> 
 
   const workDir = mkdtempSync(join(tmpdir(), "ops-persona-compose-"));
   try {
-    const segmentPaths: string[] = [];
-    for (let i = 0; i < req.scenes.length; i++) {
-      const scene = req.scenes[i];
-      if (!scene) continue;
-      const graph = buildSceneFilterGraph(scene, { width, height, fps, pipWidth });
-      const segPath = join(workDir, `scene-${String(i).padStart(3, "0")}.mp4`);
-      const args: string[] = [...ffmpegBin.prefixArgs, "-y"];
-      for (const inp of graph.inputs) {
-        args.push("-i", inp);
-      }
-      args.push(
+    const srtPath = req.outputPath.replace(/\.mp4$/i, ".srt");
+    if (!req.overwrite && existsSync(srtPath)) throw new ToolError("Subtitle file already exists");
+    if (width % 2 || height % 2) throw new ToolError("Output dimensions must be even");
+    const encoded: ComposeScene[] = [];
+    const lines: string[] = [];
+    const run = async (args: string[]) =>
+      execFileAsync(
+        ffmpegBin.command,
+        [...ffmpegBin.prefixArgs, "-v", "error", "-nostdin", "-y", ...args],
+        { cwd: workDir, timeout: FFMPEG_TIMEOUT_MS, windowsHide: true },
+      );
+    for (const [i, scene] of req.scenes.entries()) {
+      // Decode once to count real samples, discarding container timestamp gaps and encoder delay.
+      const pcm = join(workDir, "voice.pcm");
+      const raw = ["-f", "s16le", "-ar", "48000", "-ac", "2"];
+      await run([
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        scene.audioPath,
+        "-map",
+        "0:a:0",
+        "-t",
+        "601",
+        ...raw,
+        pcm,
+      ]);
+      const samples = statSync(pcm).size / 4;
+      if (!samples || samples > 48000 * 600)
+        throw new ToolError("Narration must be nonempty and at most ten minutes");
+      const frames = Math.ceil(
+        (scene.durationMs === undefined ? samples / 48000 : scene.durationMs / 1000) * fps,
+      );
+      const duration = frames / fps;
+      const matte = scene.removeBackground
+        ? await mattePresenter(scene, workDir, duration, fps, run)
+        : undefined;
+      const baseGraph = buildSceneFilterGraph(
+        { ...scene, audioPath: pcm, avatarVideoPath: matte?.source ?? scene.avatarVideoPath },
+        { width, height, fps, pipWidth },
+      );
+      if (matte) baseGraph.inputs.push(matte.mask);
+      const graph = applyEdits(baseGraph, scene, width, height, fps, duration);
+      const segment = `scene-${i}.mov`;
+      const inputs = graph.inputs.flatMap((path) => [
+        ...(path === pcm ? raw : []),
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        path,
+      ]);
+      await run([
+        ...inputs,
         "-filter_complex",
         graph.filterComplex,
         "-map",
         graph.mapVideo,
         "-map",
         graph.mapAudio,
+        "-t",
+        String(duration),
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        "veryfast",
+        "-crf",
+        "17",
+        "-pix_fmt",
+        "yuv420p",
         "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-shortest",
-        segPath,
-      );
-      await execFileAsync(ffmpegBin.command, args, {
-        timeout: FFMPEG_TIMEOUT_MS,
-        windowsHide: true,
-      });
-      segmentPaths.push(segPath);
+        "pcm_s16le",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        segment,
+      ]);
+      encoded.push({ ...scene, durationMs: duration * 1000 });
+      lines.push(`file '${segment}'`, `duration ${duration}`);
     }
-
+    const { metadata, chapters, totalDurationMs } = chapterMetadata(encoded, fps);
+    const { srt } = buildSrt(encoded);
+    writeFileSync(join(workDir, "concat.txt"), `${lines.join("\n")}\n`);
+    writeFileSync(join(workDir, "chapters.txt"), metadata);
     mkdirSync(dirname(req.outputPath), { recursive: true });
-    const srtPath = req.outputPath.replace(/\.mp4$/i, ".srt");
-    const { srt, totalDurationMs } = buildSrt(req.scenes);
-    writeFileSync(srtPath, srt, "utf8");
-
-    const concatList = join(workDir, "concat.txt");
-    const lines = segmentPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`);
-    writeFileSync(concatList, `${lines.join("\n")}\n`, "utf8");
-
-    const concatArgs = [
-      ...ffmpegBin.prefixArgs,
-      "-y",
+    let mastering = "asetpts=N/SR/TB";
+    if (req.masterAudio !== false) {
+      const target = "loudnorm=I=-15:TP=-1.5:LRA=7";
+      const { stderr } = await run([
+        "-v",
+        "info",
+        "-nostats",
+        "-f",
+        "concat",
+        "-i",
+        "concat.txt",
+        "-vn",
+        "-af",
+        `${target}:print_format=json`,
+        "-f",
+        "null",
+        "-",
+      ]);
+      const report = stderr.match(/\{[^{}]*"input_i"[^{}]*\}/)?.[0];
+      if (!report) throw new ToolError("Missing loudness measurement");
+      const stats = JSON.parse(report);
+      const values = [
+        stats.input_i,
+        stats.input_tp,
+        stats.input_lra,
+        stats.input_thresh,
+        stats.target_offset,
+      ].map(Number);
+      if (values.every(Number.isFinite)) {
+        const [i, tp, lra, threshold, offset] = values;
+        mastering = `${target}:measured_I=${i}:measured_TP=${tp}:measured_LRA=${lra}:measured_thresh=${threshold}:offset=${offset}:linear=true,aresample=48000,asetpts=N/SR/TB`;
+      }
+    }
+    await run([
       "-f",
       "concat",
-      "-safe",
-      "0",
       "-i",
-      concatList,
-      "-c",
+      "concat.txt",
+      "-f",
+      "ffmetadata",
+      "-i",
+      "chapters.txt",
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a:0",
+      "-map_chapters",
+      "1",
+      "-c:v",
       "copy",
+      "-af",
+      mastering,
+      "-c:a",
+      "aac",
+      "-ar",
+      "48000",
+      "-b:a",
+      "192k",
+      "-movflags",
+      "+faststart",
       req.outputPath,
-    ];
-    await execFileAsync(ffmpegBin.command, concatArgs, {
-      timeout: FFMPEG_TIMEOUT_MS,
-      windowsHide: true,
-    });
-
+    ]);
+    writeFileSync(srtPath, srt, "utf8");
     return {
       outputPath: req.outputPath,
       srtPath,
-      sceneCount: segmentPaths.length,
+      chapters,
+      sceneCount: encoded.length,
       totalDurationMs,
     };
   } finally {
