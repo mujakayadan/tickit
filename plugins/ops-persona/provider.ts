@@ -254,6 +254,12 @@ const tools = [
     input: obj(
       {
         name: PROFILE_NAME,
+        introPath: absPath("Signature video with audio for this profile."),
+        outroPath: absPath("End card with audio for this profile."),
+        direction: str("Preferred audience, tone, pace, humor and editing style.", {
+          maxLength: 1000,
+        }),
+        clearBranding: bool("Clear stored intro and outro before applying new paths.", false),
         consentConfirmed: bool(
           "Must be true to record that the speaker/subject explicitly consented to voice/likeness cloning.",
           false,
@@ -282,6 +288,11 @@ const tools = [
       },
       ["name"],
     ),
+    scope: (a, pcfg) =>
+      scopePaths(
+        [a.introPath, a.outroPath].filter((p): p is string => !!p),
+        pcfg,
+      ),
     summarize: (a) => `save persona profile "${a.name}" in local vault`,
     run: (a) => {
       const existing = getProfile(a.name);
@@ -317,6 +328,9 @@ const tools = [
 
       const profile: PersonaProfile = {
         name: assertProfileName(a.name),
+        introPath: a.introPath ?? (a.clearBranding ? undefined : existing?.introPath),
+        outroPath: a.outroPath ?? (a.clearBranding ? undefined : existing?.outroPath),
+        direction: a.direction ?? existing?.direction,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
         consentRecordedAt: a.consentConfirmed ? now : (existing?.consentRecordedAt ?? now),
@@ -687,9 +701,15 @@ const tools = [
     title: "Composite scenes into presenter video",
     tier: "write",
     description:
-      "Composite ordered storyboard scenes (screen capture clips, avatar clips, narration audio, layouts, and captions) into a final MP4 and sidecar SRT via FFmpeg.",
+      "Render a chaptered MP4 and aligned SRT from narration and screen or presenter clips. Supports profile branding, local presenter matting, focus, animation, reaction and sound cues, and two-pass audio mastering.",
     input: obj(
       {
+        profile: PROFILE_NAME,
+        branding: bool("Apply this profile's intro and outro.", true),
+        masterAudio: bool(
+          "Normalize the complete program to -15 LUFS with a -1.5 dBTP ceiling.",
+          true,
+        ),
         outputPath: absPath("Absolute output path ending in .mp4."),
         scenes: list(
           obj(
@@ -702,12 +722,62 @@ const tools = [
               audioPath: absPath("Absolute path to narration audio for this scene."),
               screenVideoPath: absPath("Absolute path to screen recording clip for this scene."),
               avatarVideoPath: absPath("Absolute path to avatar video clip for this scene."),
-              captionText: str("Optional subtitle text for this scene.", { maxLength: 2000 }),
-              durationMs: int("Optional scene duration in ms (used for SRT timing).", {
-                minimum: 200,
-                maximum: 600_000,
+              chapter: str("Start an embedded chapter.", {
+                minLength: 1,
+                maxLength: 100,
+                pattern: "^[^\\x00-\\x1f]+$",
               }),
-              chromaKey: bool("Key out #00FF00 green-screen background on avatar PiP.", false),
+              wordTimings: list(
+                obj(
+                  {
+                    word: str("Spoken word.", { minLength: 1, maxLength: 128 }),
+                    startMs: int("Start.", { minimum: 0 }),
+                    endMs: int("End.", { minimum: 1 }),
+                  },
+                  ["word", "startMs", "endMs"],
+                ),
+                "Scene-relative alignment from persona_speak.",
+                { maxItems: 2000 },
+              ),
+              cues: list(
+                obj(
+                  {
+                    kind: oneOf(
+                      ["focus", "reaction", "animation", "sound"],
+                      "Zoom to a box, cut to a muted clip, or mix an accent.",
+                    ),
+                    atMs: int("Offset from scene start in milliseconds.", {
+                      minimum: 0,
+                      maximum: 600000,
+                    }),
+                    durationMs: int("Length in milliseconds.", { minimum: 80, maximum: 30000 }),
+                    path: absPath("Local clip or sound file. Omit for focus."),
+                    x: num("Left fraction.", { minimum: 0, maximum: 1 }),
+                    y: num("Top fraction.", { minimum: 0, maximum: 1 }),
+                    width: num("Box width fraction.", { minimum: 0.01, maximum: 1 }),
+                    height: num("Box height fraction.", { minimum: 0.01, maximum: 1 }),
+                    zoom: num("Magnification.", { minimum: 1, maximum: 2 }),
+                  },
+                  ["kind", "atMs", "durationMs"],
+                ),
+                "Timed edit decisions.",
+                { maxItems: 12 },
+              ),
+              captionText: str("Optional subtitle text for this scene.", { maxLength: 2000 }),
+              durationMs: int(
+                "Optional duration in ms. Trims or pads narration and visuals. Defaults to decoded audio length.",
+                {
+                  minimum: 200,
+                  maximum: 600_000,
+                },
+              ),
+              removeBackground: bool(
+                "Segment an ordinary presenter background locally for PiP. Requires the optional matting environment.",
+                false,
+              ),
+              chromaKey: bool(
+                "Key out green-screen PiP. Defaults to the profile background setting.",
+              ),
             },
             ["id", "layout", "audioPath"],
           ),
@@ -739,9 +809,10 @@ const tools = [
       ["outputPath", "scenes"],
     ),
     scope: (a, pcfg) => {
-      const paths = [a.outputPath];
+      const paths = [a.outputPath, a.outputPath.replace(/\.mp4$/i, ".srt")];
       for (const s of a.scenes) {
         paths.push(s.audioPath);
+        for (const cue of s.cues ?? []) if (cue.path) paths.push(cue.path);
         if (s.screenVideoPath) paths.push(s.screenVideoPath);
         if (s.avatarVideoPath) paths.push(s.avatarVideoPath);
       }
@@ -751,21 +822,33 @@ const tools = [
       `composite ${a.scenes.length} scene(s) into ${basename(a.outputPath)} via FFmpeg`,
     run: (a, ctx) => {
       const outputPath = checkPath(a.outputPath, ctx.provider.scope.allowedRoots, "persona");
+      const profile = a.profile ? getProfile(a.profile) : null;
+      if (a.profile && !profile) throw new ToolError("Unknown presenter profile");
+      const checked = (path: string) => checkPath(path, ctx.provider.scope.allowedRoots, "persona");
       const scenes: ComposeScene[] = a.scenes.map((s) => ({
         id: s.id,
         layout: s.layout as SceneLayout,
-        audioPath: checkPath(s.audioPath, ctx.provider.scope.allowedRoots, "persona"),
-        screenVideoPath: s.screenVideoPath
-          ? checkPath(s.screenVideoPath, ctx.provider.scope.allowedRoots, "persona")
-          : undefined,
-        avatarVideoPath: s.avatarVideoPath
-          ? checkPath(s.avatarVideoPath, ctx.provider.scope.allowedRoots, "persona")
-          : undefined,
+        audioPath: checked(s.audioPath),
+        screenVideoPath: s.screenVideoPath ? checked(s.screenVideoPath) : undefined,
+        avatarVideoPath: s.avatarVideoPath ? checked(s.avatarVideoPath) : undefined,
         captionText: s.captionText,
         durationMs: s.durationMs,
-        chromaKey: s.chromaKey,
+        removeBackground: s.removeBackground,
+        chromaKey: s.chromaKey ?? profile?.avatar?.background === "chroma",
+        chapter: s.chapter,
+        wordTimings: s.wordTimings,
+        cues: s.cues?.map((cue) => (cue.path ? { ...cue, path: checked(cue.path) } : cue)),
       }));
+      const card = (id: string, path: string): ComposeScene => ({
+        id,
+        layout: "screen-only",
+        screenVideoPath: checked(path),
+        audioPath: checked(path),
+      });
+      if (a.branding && profile?.introPath) scenes.unshift(card("intro", profile.introPath));
+      if (a.branding && profile?.outroPath) scenes.push(card("outro", profile.outroPath));
       return composeVideo({
+        masterAudio: a.masterAudio,
         outputPath,
         scenes,
         width: a.width,

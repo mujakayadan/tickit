@@ -126,6 +126,9 @@ export interface PersonaAvatarBinding {
 }
 
 export interface PersonaProfile {
+  introPath?: string | undefined;
+  outroPath?: string | undefined;
+  direction?: string | undefined;
   name: string;
   createdAt: string;
   updatedAt: string;
@@ -148,7 +151,21 @@ export interface JobRecord {
   error?: string | undefined;
 }
 
+export interface SceneCue {
+  kind: "focus" | "reaction" | "animation" | "sound";
+  atMs: number;
+  durationMs: number;
+  path?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  zoom?: number;
+}
+
 export interface ComposeScene {
+  chapter?: string | undefined;
+  cues?: SceneCue[] | undefined;
   id: string;
   screenVideoPath?: string | undefined;
   avatarVideoPath?: string | undefined;
@@ -157,6 +174,7 @@ export interface ComposeScene {
   captionText?: string | undefined;
   wordTimings?: WordTiming[] | undefined;
   durationMs?: number | undefined;
+  removeBackground?: boolean | undefined;
   chromaKey?: boolean | undefined;
 }
 
@@ -167,13 +185,14 @@ export interface ComposeRequest {
   height?: number | undefined;
   fps?: number | undefined;
   pipWidth?: number | undefined;
-  burnCaptions?: boolean | undefined;
+  masterAudio?: boolean | undefined;
   overwrite?: boolean | undefined;
 }
 
 export interface ComposeResult {
   outputPath: string;
   srtPath: string;
+  chapters: { title: string; startMs: number }[];
   sceneCount: number;
   totalDurationMs: number;
 }
