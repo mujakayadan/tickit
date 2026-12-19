@@ -48,6 +48,10 @@ export interface WaitDeps {
   stdout?: (line: string) => void;
   stderr?: (line: string) => void;
   fetchPrChecks?: (repo: string, number: number) => Promise<PrCheck[]>;
+  fetchPrMergeState?: (
+    repo: string,
+    number: number,
+  ) => Promise<{ mergeable?: string | undefined; mergeStateStatus?: string | undefined } | null>;
   fetchRunChecks?: (repo: string, runId: string) => Promise<PrCheck[]>;
   fetchVercelDeployment?: (idOrUrl: string) => Promise<Record<string, unknown>>;
   fetchDoDeployments?: (appId: string) => Promise<Array<Record<string, unknown>>>;
@@ -265,10 +269,12 @@ function fallbackGhPrChecks(repo: string, number: number): PrCheck[] {
 }
 
 export interface PrWaitSummary {
-  status: "pass" | "fail" | "timeout";
+  status: "pass" | "fail" | "conflicting" | "timeout";
   repo: string;
   number: number;
   elapsedSec: number;
+  mergeable?: string | undefined;
+  mergeStateStatus?: string | undefined;
   counts: { total: number; pass: number; fail: number; pending: number; skipping: number };
   failed: PrCheck[];
   checks: PrCheck[];
@@ -363,6 +369,50 @@ function fallbackGhRunChecks(repo: string, runId: string): PrCheck[] {
   ];
 }
 
+function fallbackGhPrMergeState(
+  repo: string,
+  number: number,
+): { mergeable?: string | undefined; mergeStateStatus?: string | undefined } | null {
+  const gh = resolveBinary("gh");
+  const result = spawnSync(
+    gh.command,
+    [
+      ...gh.prefixArgs,
+      "pr",
+      "view",
+      String(number),
+      "-R",
+      repo,
+      "--json",
+      "mergeable,mergeStateStatus",
+    ],
+    { encoding: "utf8", windowsHide: true },
+  );
+  if (result.status !== 0) return null;
+  try {
+    const parsed = JSON.parse(result.stdout.trim() || "{}") as {
+      mergeable?: string;
+      mergeStateStatus?: string;
+    };
+    return {
+      mergeable: parsed.mergeable,
+      mergeStateStatus: parsed.mergeStateStatus,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isConflictingMergeState(
+  state: { mergeable?: string | undefined; mergeStateStatus?: string | undefined } | null,
+): boolean {
+  if (!state) return false;
+  return (
+    (state.mergeable ?? "").toUpperCase() === "CONFLICTING" ||
+    (state.mergeStateStatus ?? "").toUpperCase() === "DIRTY"
+  );
+}
+
 export async function waitForPrChecks(
   options: {
     repo: string;
@@ -423,6 +473,25 @@ export async function waitForPrChecks(
           }
         }));
 
+  const fetchPrMergeState =
+    deps.fetchPrMergeState ??
+    (deps.fetchPrChecks
+      ? async () => null
+      : async (repo: string, number: number) => {
+          try {
+            const view = await callHubTool<{
+              mergeable?: string;
+              mergeStateStatus?: string;
+            }>("github", "github_pr_view", { repo, number }, deps);
+            return {
+              mergeable: view.mergeable,
+              mergeStateStatus: view.mergeStateStatus,
+            };
+          } catch {
+            return fallbackGhPrMergeState(repo, number);
+          }
+        });
+
   if (settleSec > 0) {
     await sleepFn(settleSec * 1000);
   }
@@ -432,6 +501,10 @@ export async function waitForPrChecks(
   const sse = startSseWakeSubscription("github.*", deps);
   let currentIntervalSec = baseIntervalSec;
   let lastChecks: PrCheck[] = [];
+  let lastMergeState: {
+    mergeable?: string | undefined;
+    mergeStateStatus?: string | undefined;
+  } | null = null;
   let lastProgressKey = "";
 
   const emit = async (status: PrWaitSummary["status"], exitCode: number) => {
@@ -441,6 +514,10 @@ export async function waitForPrChecks(
       repo: options.repo,
       number: options.number,
       elapsedSec: Math.max(0, Math.round((nowMs() - startedAt) / 1000)),
+      ...(lastMergeState?.mergeable ? { mergeable: lastMergeState.mergeable } : {}),
+      ...(lastMergeState?.mergeStateStatus
+        ? { mergeStateStatus: lastMergeState.mergeStateStatus }
+        : {}),
       counts: {
         total: counts.total,
         pass: counts.pass,
@@ -455,9 +532,11 @@ export async function waitForPrChecks(
     const topic =
       status === "pass"
         ? "github.pr.checks.passed"
-        : status === "fail"
-          ? "github.pr.checks.failed"
-          : "github.pr.checks.timeout";
+        : status === "conflicting"
+          ? "github.pr.checks.conflicting"
+          : status === "fail"
+            ? "github.pr.checks.failed"
+            : "github.pr.checks.timeout";
     await publishHubEvent(
       topic,
       {
@@ -475,6 +554,10 @@ export async function waitForPrChecks(
     } else if (status === "pass") {
       stdout(
         `PASS ${options.repo}#${options.number}: ${counts.pass}/${counts.total} checks passed (${summary.elapsedSec}s)`,
+      );
+    } else if (status === "conflicting") {
+      stdout(
+        `CONFLICT ${options.repo}#${options.number}: mergeable=${lastMergeState?.mergeable ?? "UNKNOWN"} mergeStateStatus=${lastMergeState?.mergeStateStatus ?? "UNKNOWN"} (${summary.elapsedSec}s) — resolve merge conflicts so pull_request workflows can run.`,
       );
     } else if (status === "fail") {
       stdout(
@@ -501,6 +584,13 @@ export async function waitForPrChecks(
         stderr(
           `[ops-wait] ${options.repo}#${options.number}: ${counts.pass} pass, ${counts.fail} fail, ${counts.pending} pending (${counts.total} total)`,
         );
+      }
+
+      if (options.runId === undefined) {
+        lastMergeState = await fetchPrMergeState(options.repo, options.number);
+        if (isConflictingMergeState(lastMergeState)) {
+          return await emit("conflicting", 1);
+        }
       }
 
       if (counts.fail > 0 && (failFast || counts.pending === 0)) {

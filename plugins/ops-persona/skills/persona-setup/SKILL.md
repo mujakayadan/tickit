@@ -63,3 +63,14 @@ To avoid cloud billing or run 3D Gaussian Splatting (`mode: "3d"`), point `OPS_P
 - `POST /avatar/enroll` (multipart `name`, `mode`, `files`) → `{ "avatarId": "..." }`
 - `POST /avatar/render` (multipart `avatarId`, `framing`, `background`, `audio`) → `{ "jobId": "..." }`
 - `GET /avatar/jobs/:id` → `{ "status": "queued|running|done|failed", "videoBase64": "...", "durationMs": 4200 }`
+
+## 6. Optional local background removal
+
+For ordinary PiP footage, install the isolated CPU matting environment from the suite root with Python 3.12 and uv. Use the profile vault root instead of `~/.ops/persona` when `OPS_PERSONA_DIR` is set.
+
+```sh
+uv venv --python 3.12 ~/.ops/persona/matting
+uv pip sync --python ~/.ops/persona/matting plugins/ops-persona/compositor/requirements.txt
+```
+
+Set `removeBackground: true` on PiP scenes. MediaPipe generates a soft mask locally from a scaled presenter clip. Review fast hand movements, hair and glasses. Native transparency and green-screen compositing need only FFmpeg.
