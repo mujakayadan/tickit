@@ -256,6 +256,24 @@ for (const [fragment, copy] of Object.entries(SHARED_GITHUB)) {
   }
 }
 
+const readmePath = join(REPO_ROOT, "README.md");
+if (!existsSync(readmePath)) {
+  fail("README.md", "missing repository README.md");
+} else {
+  const readme = readFileSync(readmePath, "utf8");
+  const readmeLines = readme.trim().split(/\r?\n/).length;
+  if (
+    readmeLines < 20 ||
+    !readme.includes("docs/plugins.md") ||
+    !readme.includes("docs/setup.md")
+  ) {
+    fail(
+      "README.md",
+      "appears truncated or overwritten (expected >= 20 lines linking docs/plugins.md and docs/setup.md)",
+    );
+  }
+}
+
 for (const name of listed.keys()) {
   if (!listPlugins().includes(name)) {
     fail(".litemcp/suite.json", `lists unknown plugin ${name}`);
