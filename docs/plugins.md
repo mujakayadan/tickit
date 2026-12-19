@@ -27,11 +27,12 @@ Every supported harness keeps local sessions tied to the workspace folder opened
 
 ### Google (`ops-google`)
 
-`ops-google` acts on Gmail, Google Calendar, contacts (People), Meet, and Drive via [gog](https://gogcli.sh/) (`gog`).
+`ops-google` acts on Gmail, Google Calendar, contacts (People), Meet, and Drive via [gog](https://gogcli.sh/) (`gog`). Optional YouTube releases use a dedicated Google Cloud CLI authorization and the YouTube Data API.
 - **Read:** identity and auth list, Gmail search/get/labels, contacts search, calendars, events, free/busy, Meet space get/history/participants, Drive list/search/get/tree.
 - **Write (always approved):** send, draft, reply, forward, trash, archive, and mark mail; create, update, respond to, and delete events; create/update/end Meet spaces; create Drive folders, share, and trash files.
 - **Accounts:** `gog auth credentials`, then `gog auth add you@example.com --services gmail,calendar,drive,contacts,people,meet`. `providers.google.account` or the `account` parameter selects a mailbox.
 - **Guards:** `providers.google.scope.allowedRecipientDomains` fences Gmail, invitations, and Drive shares. See `google-setup` and `google-assistant`.
+- **YouTube:** `google_youtube_channel` identifies the authorized channel. `google_youtube_upload` stages a private MP4. `google_youtube_caption` attaches a timed SRT per language. `google_youtube_status` checks processing and caption readiness. The privileged `google_youtube_publish` requires separate typed approval bound to the channel, video, visibility and required languages. `providers.google.scope.allowedRoots` limits upload paths.
 
 ### Bitwarden (`ops-bitwarden`)
 
