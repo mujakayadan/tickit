@@ -20,6 +20,11 @@
         "matcher": "\\bgh(\\.exe)?\\s",
         "timeout": 10,
         "failClosed": true
+      },
+      {
+        "command": "node ./hooks/ci-watch.ts beforeShell",
+        "matcher": "\\bops(\\.cmd|\\.exe)?\\s+(github\\s+pr-wait|wait\\s+(pr|pr-wait|run))\\b",
+        "timeout": 10
       }
     ],
     "afterMcp": [
