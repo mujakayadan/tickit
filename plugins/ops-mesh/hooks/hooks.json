@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "node ./hooks/session.ts sessionStart",
+        "timeout": 10
+      }
+    ],
+    "beforeMcp": [
+      {
+        "command": "node ./lib/core/run-guard.ts beforeMcp",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}

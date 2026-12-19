@@ -1,0 +1,22 @@
+[
+  {
+    "name": "read mesh_status is allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-mesh-read",
+      "mcpTool": "mesh_status",
+      "toolInput": "{}"
+    },
+    "expect": { "decision": "allow" }
+  },
+  {
+    "name": "write mesh_handoff_send asks approval",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-mesh-write",
+      "mcpTool": "mesh_handoff_send",
+      "toolInput": "{\"target\":\"demo-api\",\"title\":\"Fix API\",\"prompt\":\"GET /api/v1/items returns empty array.\"}"
+    },
+    "expect": { "decision": "ask" }
+  }
+]

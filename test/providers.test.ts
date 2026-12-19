@@ -44,6 +44,7 @@ import inhouse from "../plugins/ops-inhouse/provider.ts";
 import latex from "../plugins/ops-latex/provider.ts";
 import memory from "../plugins/ops-memory/provider.ts";
 import mermaid from "../plugins/ops-mermaid/provider.ts";
+import mesh from "../plugins/ops-mesh/provider.ts";
 import models from "../plugins/ops-models/provider.ts";
 import { buildGraphUrl } from "../plugins/ops-msgraph/client.ts";
 import msgraph, {
@@ -88,6 +89,7 @@ const providers = [
   bitwarden,
   zenodo,
   persona,
+  mesh,
 ];
 
 describe("provider list", () => {
