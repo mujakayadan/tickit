@@ -1032,6 +1032,33 @@ const tools = [
     },
   }),
   tool({
+    name: "github_deploy_key_list",
+    title: "List repository deploy keys",
+    tier: "read",
+    description:
+      "List SSH deploy keys registered on a repository (id, title, readOnly, verified, createdAt).",
+    input: obj({ repo, limit: limit(30, 100) }, ["repo"]),
+    scope: ownerScope,
+    run: async (a, { cli }) => {
+      const keys = await cli<
+        Array<{
+          id?: number;
+          title?: string;
+          read_only?: boolean;
+          verified?: boolean;
+          created_at?: string;
+        }>
+      >(["api", `repos/${a.repo}/keys?per_page=${a.limit}`], { parse: "json" });
+      return (Array.isArray(keys) ? keys : []).map((k) => ({
+        id: k.id,
+        title: k.title,
+        readOnly: Boolean(k.read_only),
+        verified: Boolean(k.verified),
+        createdAt: k.created_at ?? null,
+      }));
+    },
+  }),
+  tool({
     name: "github_release_list",
     title: "List releases",
     tier: "read",
@@ -1897,6 +1924,62 @@ const tools = [
         deleted: target,
         comparedTo: info.default_branch,
         status: compare.status,
+      };
+    },
+  }),
+
+  tool({
+    name: "github_deploy_key_add",
+    title: "Add repository deploy key",
+    tier: "write",
+    description:
+      "Register an SSH public deploy key on a repository (defaults to read-only for safe VPS/CI cloning). Rejects private keys.",
+    input: obj(
+      {
+        repo,
+        title: str("Deploy key label (e.g. prod-vps-readonly).", { minLength: 1, maxLength: 128 }),
+        key: str("OpenSSH public key string (e.g. 'ssh-ed25519 AAAA...').", {
+          minLength: 20,
+          maxLength: 8192,
+        }),
+        readOnly: bool("Restrict deploy key to read-only clone/fetch access.", true),
+      },
+      ["repo", "title", "key"],
+    ),
+    scope: ownerScope,
+    summarize: (a) =>
+      `${a.repo}: add ${a.readOnly === false ? "read-write" : "read-only"} deploy key "${a.title}"`,
+    run: async (a, { cli }) => {
+      const material = a.key.trim();
+      if (/PRIVATE KEY/i.test(material)) {
+        throw new ToolError("Refusing to register a private key; provide an OpenSSH public key.");
+      }
+      if (
+        !/^(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-)\s+\S+/.test(material)
+      ) {
+        throw new ToolError("Invalid OpenSSH public key format.");
+      }
+      const created = await cli<{
+        id?: number;
+        title?: string;
+        read_only?: boolean;
+        verified?: boolean;
+        created_at?: string;
+      }>(["api", "-X", "POST", `repos/${a.repo}/keys`, "--input", "-"], {
+        input: JSON.stringify({
+          title: a.title,
+          key: material,
+          read_only: a.readOnly !== false,
+        }),
+        parse: "json",
+      });
+      return {
+        repo: a.repo,
+        id: created.id,
+        title: created.title ?? a.title,
+        readOnly: Boolean(created.read_only),
+        verified: Boolean(created.verified),
+        createdAt: created.created_at ?? null,
       };
     },
   }),

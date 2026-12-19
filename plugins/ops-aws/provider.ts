@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import {
   freeform,
   int,
@@ -586,6 +588,162 @@ const tools = [
     },
   }),
   tool({
+    name: "aws_ec2_key_pair_import",
+    title: "Import EC2 SSH public key pair",
+    tier: "write",
+    description:
+      "Import an OpenSSH public key (inline `publicKey` or local `.pub` file via `publicKeyPath`) into EC2 as a key pair. Rejects private keys.",
+    input: obj(
+      {
+        keyName: str("EC2 key pair name.", { pattern: "^[A-Za-z0-9._-]{1,128}$" }),
+        publicKey: str("OpenSSH public key string (e.g. 'ssh-ed25519 AAAA...').", {
+          minLength: 20,
+          maxLength: 8192,
+        }),
+        publicKeyPath: str("Absolute path to a local OpenSSH `.pub` file.", {
+          minLength: 5,
+          maxLength: 1024,
+        }),
+        region,
+      },
+      ["keyName"],
+    ),
+    scope,
+    summarize: (a) => `import EC2 key pair ${a.keyName}`,
+    run: (a, ctx) => {
+      if (!a.publicKey && !a.publicKeyPath) {
+        throw new ToolError("Provide either `publicKey` or `publicKeyPath`.");
+      }
+      let material = a.publicKey?.trim() ?? "";
+      if (!material && a.publicKeyPath) {
+        if (!isAbsolute(a.publicKeyPath) || !a.publicKeyPath.endsWith(".pub")) {
+          throw new ToolError("`publicKeyPath` must be an absolute path ending in `.pub`.");
+        }
+        material = readFileSync(a.publicKeyPath, "utf8").trim();
+      }
+      if (/PRIVATE KEY/i.test(material)) {
+        throw new ToolError("Refusing to import a private key; provide an OpenSSH public key.");
+      }
+      if (
+        !/^(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-)\s+\S+/.test(material)
+      ) {
+        throw new ToolError("Invalid OpenSSH public key format.");
+      }
+      const b64 = Buffer.from(material, "utf8").toString("base64");
+      return ctx.cli(
+        [
+          "ec2",
+          "import-key-pair",
+          "--key-name",
+          a.keyName,
+          "--public-key-material",
+          b64,
+          ...regionArgs(a, ctx.provider),
+        ],
+        { parse: "json" },
+      );
+    },
+  }),
+  tool({
+    name: "aws_ec2_run_instances",
+    title: "Launch EC2 instance(s)",
+    tier: "write",
+    description:
+      "Launch 1 to 4 EC2 instances (supports GPU/CPU types, SSH key pair, security groups, subnet, root EBS size, and tags).",
+    input: obj(
+      {
+        imageId: str("AMI id (e.g. ami-0123456789abcdef0).", {
+          pattern: "^ami-[0-9a-f]{8,17}$",
+        }),
+        instanceType: str("EC2 instance type (e.g. t3.small, g5.xlarge).", {
+          pattern: "^[a-z0-9][a-z0-9.-]{1,40}$",
+        }),
+        keyName: str("EC2 SSH key pair name.", { pattern: "^[A-Za-z0-9._-]{1,128}$" }),
+        securityGroupIds: list(
+          str("Security group id.", { pattern: "^sg-[0-9a-f]{8,17}$" }),
+          "Security group ids.",
+          { minItems: 1, maxItems: 10 },
+        ),
+        subnetId: str("VPC subnet id.", { pattern: "^subnet-[0-9a-f]{8,17}$" }),
+        volumeSizeGb: int("Root EBS volume size in GiB.", { minimum: 8, maximum: 2048 }),
+        name: str("Optional Name tag for the launched instance(s).", {
+          minLength: 1,
+          maxLength: 128,
+        }),
+        tags: freeform("Optional additional EC2 tags as {Key: Value}."),
+        count: int("Number of instances to launch (1 to 4).", {
+          minimum: 1,
+          maximum: 4,
+          default: 1,
+        }),
+        region,
+      },
+      ["imageId", "instanceType"],
+    ),
+    scope,
+    summarize: (a) =>
+      `launch ${a.count ?? 1}x ${a.instanceType} (${a.imageId})${a.name ? ` "${a.name}"` : ""}${a.region ? ` in ${a.region}` : ""}`,
+    run: async (a, ctx) => {
+      const args = [
+        "ec2",
+        "run-instances",
+        "--image-id",
+        a.imageId,
+        "--instance-type",
+        a.instanceType,
+        "--count",
+        String(a.count ?? 1),
+      ];
+      if (a.keyName) args.push("--key-name", a.keyName);
+      if (a.securityGroupIds?.length) args.push("--security-group-ids", ...a.securityGroupIds);
+      if (a.subnetId) args.push("--subnet-id", a.subnetId);
+      if (a.volumeSizeGb !== undefined) {
+        args.push(
+          "--block-device-mappings",
+          JSON.stringify([
+            {
+              DeviceName: "/dev/sda1",
+              Ebs: { VolumeSize: a.volumeSizeGb, VolumeType: "gp3", DeleteOnTermination: true },
+            },
+          ]),
+        );
+      }
+      const tagMap: Record<string, string> = {};
+      if (a.tags) {
+        for (const [k, v] of Object.entries(a.tags)) tagMap[k] = String(v);
+      }
+      if (a.name) tagMap.Name = a.name;
+      const tagEntries = Object.entries(tagMap).map(([Key, Value]) => ({ Key, Value }));
+      if (tagEntries.length > 0) {
+        args.push(
+          "--tag-specifications",
+          JSON.stringify([{ ResourceType: "instance", Tags: tagEntries }]),
+        );
+      }
+      args.push(...regionArgs(a, ctx.provider));
+      const res = await ctx.cli<{
+        Instances?: Array<{
+          InstanceId?: string;
+          InstanceType?: string;
+          State?: { Name?: string };
+          Placement?: { AvailabilityZone?: string };
+          PrivateIpAddress?: string;
+          PublicIpAddress?: string;
+          KeyName?: string;
+        }>;
+      }>(args, { parse: "json" });
+      return (res.Instances ?? []).map((inst) => ({
+        id: inst.InstanceId,
+        type: inst.InstanceType,
+        state: inst.State?.Name,
+        az: inst.Placement?.AvailabilityZone,
+        privateIp: inst.PrivateIpAddress ?? null,
+        publicIp: inst.PublicIpAddress ?? null,
+        keyName: inst.KeyName ?? null,
+      }));
+    },
+  }),
+  tool({
     name: "aws_ec2_start_instances",
     title: "Start EC2 instances",
     tier: "write",
@@ -657,8 +815,7 @@ const tools = [
     name: "aws_ec2_stop_instances",
     title: "Stop EC2 instances",
     tier: "privileged",
-    description:
-      "Stop running EC2 instances (outage for anything they serve). Termination is intentionally not exposed.",
+    description: "Stop running EC2 instances (outage for anything they serve).",
     input: obj({ instanceIds, region }, ["instanceIds"]),
     confirmHint: '"stop:<comma-separated instance ids in the given order>"',
     confirm: (a) => `stop:${a.instanceIds.join(",")}`,
@@ -669,6 +826,29 @@ const tools = [
         [
           "ec2",
           "stop-instances",
+          "--instance-ids",
+          ...a.instanceIds,
+          ...regionArgs(a, ctx.provider),
+        ],
+        { parse: "json" },
+      ),
+  }),
+  tool({
+    name: "aws_ec2_terminate_instances",
+    title: "Terminate EC2 instances",
+    tier: "privileged",
+    description:
+      "Permanently terminate EC2 instances and stop compute billing. Unattached snapshots/data on ephemeral volumes are lost.",
+    input: obj({ instanceIds, region }, ["instanceIds"]),
+    confirmHint: '"terminate:<comma-separated instance ids in the given order>"',
+    confirm: (a) => `terminate:${a.instanceIds.join(",")}`,
+    scope,
+    summarize: (a) => `TERMINATE ${a.instanceIds.join(", ")}`,
+    run: (a, ctx) =>
+      ctx.cli(
+        [
+          "ec2",
+          "terminate-instances",
           "--instance-ids",
           ...a.instanceIds,
           ...regionArgs(a, ctx.provider),
