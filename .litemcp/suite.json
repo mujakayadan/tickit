@@ -113,6 +113,10 @@
     {
       "name": "ops-persona",
       "source": "./plugins/ops-persona"
+    },
+    {
+      "name": "ops-mesh",
+      "source": "./plugins/ops-mesh"
     }
   ],
   "hub": {

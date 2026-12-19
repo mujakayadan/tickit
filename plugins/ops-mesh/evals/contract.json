@@ -1,0 +1,28 @@
+[
+  {
+    "name": "mesh_handoff_get rejects malformed handoff id",
+    "server": "read",
+    "tool": "mesh_handoff_get",
+    "arguments": { "id": "bad-id" },
+    "expectError": "Invalid arguments"
+  },
+  {
+    "name": "mesh_handoff_send rejects too-short prompt",
+    "server": "write",
+    "tool": "mesh_handoff_send",
+    "arguments": { "target": "demo-api", "title": "Fix API", "prompt": "short" },
+    "expectError": "Invalid arguments"
+  },
+  {
+    "name": "mesh_handoff_reply rejects non-https prUrl",
+    "server": "write",
+    "tool": "mesh_handoff_reply",
+    "arguments": {
+      "id": "HND-0001",
+      "outcome": "completed",
+      "summary": "Fixed endpoint",
+      "prUrl": "http://example.com/pr/1"
+    },
+    "expectError": "Invalid arguments"
+  }
+]

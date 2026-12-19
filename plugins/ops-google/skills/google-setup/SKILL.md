@@ -1,6 +1,6 @@
 ---
 name: google-setup
-description: Set up, sign in to or troubleshoot the ops-google tools (Gmail, Calendar, People/contacts, Meet and Drive through the gog CLI). Use when google_whoami reports that gog is not authorized, a Google call fails with 401/403 or consent errors, or the user wants to add another Google account.
+description: Set up dedicated YouTube authorization or troubleshoot the ops-google tools (Gmail, Calendar, People/contacts, Meet and Drive through the gog CLI). Use when google_whoami reports that gog is not authorized, a Google call fails with 401/403 or consent errors, or the user wants to add another Google account.
 ---
 
 # Google setup
@@ -45,6 +45,25 @@ Then call `google_whoami` to confirm. Add another mailbox the same way (`gog aut
 - `timeZone`: default zone for calendar create when the tool call omits one.
 - `account`: preferred Google account when several are authorized (optional; otherwise first by email).
 - `scope.allowedRecipientDomains`: mail, forwards, invitations and Drive shares may only reach these domains (and their subdomains).
+
+## 5. Optional YouTube release access
+
+Install the [Google Cloud CLI](https://cloud.google.com/sdk/docs/install) and enable YouTube Data API v3 for a project you control. Use a Desktop OAuth client for that project. Keep the downloaded client JSON outside repositories. The channel owner runs the following in a fresh terminal, selecting the intended YouTube identity in the browser. Replace the example file path. Use the configured `OPS_HOME` in place of `~/.ops` when applicable.
+
+PowerShell
+
+```powershell
+$env:CLOUDSDK_CONFIG = Join-Path $HOME '.ops/google/youtube'
+gcloud auth application-default login --client-id-file="C:/private/youtube-client.json" --scopes=https://www.googleapis.com/auth/youtube.force-ssl --disable-quota-project
+```
+
+macOS or Linux
+
+```sh
+CLOUDSDK_CONFIG="$HOME/.ops/google/youtube" gcloud auth application-default login --client-id-file="$HOME/private/youtube-client.json" --scopes=https://www.googleapis.com/auth/youtube.force-ssl --disable-quota-project
+```
+
+This dedicated connection is independent of the gog mailbox. Close the setup terminal afterwards. The plugin obtains a short-lived access token through gcloud. Never paste credentials or authorization codes in chat. Verify the exact channel with `google_youtube_channel`. If the channel differs, repeat consent under the intended identity. The owner may enable `providers.google.allowPrivileged` in their own settings to expose the publication tool. Keep `providers.google.scope.allowedRoots` restricted to release assets. Google can [restrict API uploads to private visibility](https://developers.google.com/youtube/v3/docs/videos#status.privacyStatus) until the project passes an audit.
 
 ## Troubleshooting
 - `gog is not authorized` / missing refresh token: step 3; if the Cloud app is still in Testing, publish it or re-run `gog auth add … --force-consent` weekly.

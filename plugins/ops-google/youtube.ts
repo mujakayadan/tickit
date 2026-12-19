@@ -1,0 +1,101 @@
+import { basename } from "node:path";
+import { absPath, checkPath } from "./lib/core/paths.ts";
+import { bool, list, obj, oneOf, str, tool } from "./lib/core/schema-helpers.ts";
+import { youtubeClient } from "./youtube-api.ts";
+
+const channelId = str("Exact channel ID returned by google_youtube_channel.", {
+  pattern: "^UC[A-Za-z0-9_-]{22}$",
+});
+const videoId = str("Video ID on the selected channel.", { pattern: "^[A-Za-z0-9_-]{11}$" });
+const language = str("ISO 639-1 language.", { pattern: "^[a-z]{2}$" });
+export const youtubeTools = [
+  tool({
+    name: "google_youtube_channel",
+    title: "Identify YouTube channel",
+    tier: "read",
+    description:
+      "Verify the dedicated YouTube OAuth identity and return its channel ID and title. Independent of the gog mailbox.",
+    run: async () => (await youtubeClient()).channel(),
+  }),
+  tool({
+    name: "google_youtube_status",
+    title: "Review a YouTube release",
+    tier: "read",
+    description:
+      "Check channel ownership, video visibility, processing, audience declarations and caption readiness.",
+    input: obj({ channelId, videoId }, ["channelId", "videoId"]),
+    run: async (a) => (await youtubeClient()).inspect(a.channelId, a.videoId),
+  }),
+  tool({
+    name: "google_youtube_upload",
+    title: "Upload a private YouTube video",
+    tier: "write",
+    description:
+      "After upload approval, stage an MP4 privately with subscriber notifications off. Verify the channel, metadata, audience and synthetic media declaration first. Never publishes.",
+    input: obj(
+      {
+        channelId,
+        path: absPath("Local MP4."),
+        title: str("Approved title.", { minLength: 1, maxLength: 100, pattern: "^[^<>]+$" }),
+        description: str("Approved description including optional chapter timestamps.", {
+          maxLength: 5000,
+          pattern: "^[^<>]*$",
+        }),
+        language,
+        madeForKids: bool("Owner's audience designation."),
+        syntheticMedia: bool("Contains realistic altered or synthetic media."),
+      },
+      ["channelId", "path", "title", "description", "language", "madeForKids", "syntheticMedia"],
+    ),
+    summarize: (a) => `upload ${basename(a.path)} privately to ${a.channelId} as ${a.title}`,
+    run: async (a, ctx) => {
+      const path = checkPath(a.path, ctx.provider.scope.allowedRoots, "google");
+      return (await youtubeClient()).stage(a.channelId, path, a);
+    },
+  }),
+  tool({
+    name: "google_youtube_caption",
+    title: "Attach YouTube subtitles",
+    tier: "write",
+    description:
+      "After approval, attach one UTF-8 SRT as a non-draft language track on an unscheduled private video. Does not replace existing manual tracks.",
+    input: obj({ channelId, videoId, language, path: absPath("Local SRT.") }, [
+      "channelId",
+      "videoId",
+      "language",
+      "path",
+    ]),
+    summarize: (a) => `attach ${basename(a.path)} (${a.language}) to ${a.channelId}/${a.videoId}`,
+    run: async (a, ctx) => {
+      const path = checkPath(a.path, ctx.provider.scope.allowedRoots, "google");
+      return (await youtubeClient()).caption(a.channelId, a.videoId, a.language, path);
+    },
+  }),
+  tool({
+    name: "google_youtube_publish",
+    title: "Release an approved YouTube video",
+    tier: "privileged",
+    description:
+      "Only on separate explicit publication approval, change a processed private video to public or unlisted. Every requested manual caption must be serving.",
+    input: obj(
+      {
+        channelId,
+        videoId,
+        visibility: oneOf(["public", "unlisted"], "Approved visibility."),
+        languages: list(
+          language,
+          "Required manual captions. Use [] only for an explicitly caption-free release.",
+          { maxItems: 12 },
+        ),
+      },
+      ["channelId", "videoId", "visibility", "languages"],
+    ),
+    confirmHint: "publish:<channelId>:<videoId>:<visibility>:<comma-separated-languages-or-none>",
+    confirm: (a) =>
+      `publish:${a.channelId}:${a.videoId}:${a.visibility}:${a.languages.join(",") || "none"}`,
+    summarize: (a) =>
+      `release ${a.channelId}/${a.videoId} as ${a.visibility} with ${a.languages.join(",") || "no required captions"}`,
+    run: async (a) =>
+      (await youtubeClient()).release(a.channelId, a.videoId, a.visibility, a.languages),
+  }),
+];

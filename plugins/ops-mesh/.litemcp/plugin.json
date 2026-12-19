@@ -1,0 +1,20 @@
+{
+  "name": "ops-mesh",
+  "displayName": "Ops: Agent Mesh",
+  "version": "1.13.0",
+  "description": "Cross-session and cross-repository agent-to-agent handoffs: invoke peer agents natively in Antigravity or queue durable handoffs over the local litemcp EventBus with event-driven reply wakeups.",
+  "author": {
+    "name": "Muja Kayadan"
+  },
+  "license": "MIT",
+  "keywords": [
+    "mesh",
+    "handoff",
+    "multi-agent",
+    "event-bus"
+  ],
+  "category": "developer-tools",
+  "dependencies": {
+    "ops-core": "^1.13.0"
+  }
+}
