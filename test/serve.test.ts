@@ -18,10 +18,10 @@ describe("litemcp unified read hub", () => {
     assert.equal(defaultHubBuilder, buildHubHandlers);
   });
 
-  it("mounts all 21 provider read tiers and refuses write/privileged tools", async () => {
+  it("mounts all 22 provider read tiers and refuses write/privileged tools", async () => {
     const handlers = await buildHubHandlers({ suiteRoot: REPO_ROOT });
     const pluginNames = providerPlugins();
-    assert.equal(pluginNames.length, 21);
+    assert.equal(pluginNames.length, 22);
 
     const expectedProviders = await Promise.all(
       pluginNames.map(async (dir) => {
