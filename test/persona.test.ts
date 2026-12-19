@@ -157,15 +157,22 @@ describe("HeyGen & Tavus adapters", () => {
     );
   });
 
-  it("submits audio-driven render and downloads finished clip via mocked fetch", async () => {
+  it("enrolls a photo avatar look via /v3/assets + /v3/avatars and renders via /v3/videos", async () => {
     setEnv("HEYGEN_API_KEY", "test-heygen-key");
+    const portraitFile = join(workDir, "portrait.png");
+    writeFileSync(portraitFile, "FAKE_PNG");
     const audioFile = join(workDir, "narration.mp3");
     writeFileSync(audioFile, "FAKE_AUDIO");
 
     const mockFetch: typeof fetch = async (input) => {
       const url = String(input);
       if (url.endsWith("/v3/assets")) {
-        return new Response(JSON.stringify({ data: { asset_id: "ast_audio_99" } }), {
+        return new Response(JSON.stringify({ data: { asset_id: "ast_99" } }), {
+          status: 200,
+        });
+      }
+      if (url.endsWith("/v3/avatars")) {
+        return new Response(JSON.stringify({ data: { avatar_item: { id: "look_123" } } }), {
           status: 200,
         });
       }
@@ -191,8 +198,15 @@ describe("HeyGen & Tavus adapters", () => {
     };
 
     const provider = createHeyGenProvider(mockFetch);
+    const enrolled = await provider.enrollLikeness({
+      name: "default",
+      mediaPaths: [portraitFile],
+      mode: "talking_head",
+    });
+    assert.equal(enrolled.avatarId, "look_123");
+
     const { jobId } = await provider.submitRender({
-      avatarId: "avatar_1",
+      avatarId: enrolled.avatarId,
       audioPath: audioFile,
       framing: "pip",
       background: "chroma",

@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import {
   composeVideo,
   compressAvatarVideo,
+  extractPortraitPng,
   extractVoiceAudio,
   hasFfmpeg,
   inspectSample,
@@ -455,7 +456,11 @@ const tools = [
       const AVATAR_COMPRESS_THRESHOLD = 45 * 1024 * 1024;
       const uploadMediaPaths: string[] = [];
       for (const p of checked) {
-        if (isVideoFile(p) && hasFfmpeg() && statSync(p).size > AVATAR_COMPRESS_THRESHOLD) {
+        if (a.provider === "heygen" && isVideoFile(p) && hasFfmpeg()) {
+          const portrait = join(assetsDir(), `${assertProfileName(a.profile)}-portrait.png`);
+          await extractPortraitPng(p, portrait);
+          uploadMediaPaths.push(portrait);
+        } else if (isVideoFile(p) && hasFfmpeg() && statSync(p).size > AVATAR_COMPRESS_THRESHOLD) {
           const compressed = join(
             assetsDir(),
             `${assertProfileName(a.profile)}-avatar-compressed.mp4`,
