@@ -34,6 +34,10 @@ export interface SynthesizeRequest {
   text: string;
   modelId?: string | undefined;
   speed?: number | undefined;
+  stability?: number | undefined;
+  similarityBoost?: number | undefined;
+  style?: number | undefined;
+  useSpeakerBoost?: boolean | undefined;
   outputPath: string;
 }
 

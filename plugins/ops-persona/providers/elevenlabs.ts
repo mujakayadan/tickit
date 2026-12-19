@@ -145,8 +145,14 @@ export function createElevenLabsProvider(
         text: req.text,
         model_id: modelId,
       };
-      if (req.speed !== undefined) {
-        payload.voice_settings = { speed: req.speed };
+      const voiceSettings: Record<string, unknown> = {};
+      if (req.speed !== undefined) voiceSettings.speed = req.speed;
+      if (req.stability !== undefined) voiceSettings.stability = req.stability;
+      if (req.similarityBoost !== undefined) voiceSettings.similarity_boost = req.similarityBoost;
+      if (req.style !== undefined) voiceSettings.style = req.style;
+      if (req.useSpeakerBoost !== undefined) voiceSettings.use_speaker_boost = req.useSpeakerBoost;
+      if (Object.keys(voiceSettings).length > 0) {
+        payload.voice_settings = voiceSettings;
       }
 
       const res = await fetchImpl(url, {
