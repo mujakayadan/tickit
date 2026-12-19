@@ -194,6 +194,15 @@ export function githubCiWatchHooks(
       return {};
     },
 
+    beforeShell: (payload) => {
+      const conv = payload.conversationId;
+      if (!conv) return {};
+      if (WATCH_CMD_RE.test(payload.command ?? "")) {
+        append(conv, { t: "watched", at: now() });
+      }
+      return {};
+    },
+
     afterShell: (payload) => {
       const conv = payload.conversationId;
       if (!conv) return {};
