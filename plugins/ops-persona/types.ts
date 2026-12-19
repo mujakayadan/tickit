@@ -179,6 +179,7 @@ export interface ComposeScene {
 }
 
 export interface ComposeRequest {
+  encoder?: "auto" | "cpu" | "nvenc" | undefined;
   scenes: ComposeScene[];
   outputPath: string;
   width?: number | undefined;
@@ -190,6 +191,7 @@ export interface ComposeRequest {
 }
 
 export interface ComposeResult {
+  encoder: "cpu" | "nvenc";
   outputPath: string;
   srtPath: string;
   chapters: { title: string; startMs: number }[];

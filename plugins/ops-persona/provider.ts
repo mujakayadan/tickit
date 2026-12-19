@@ -9,6 +9,8 @@ import {
   inspectSample,
   isVideoFile,
 } from "./compositor/ffmpeg.ts";
+import { chooseEncoder, encoderOption, motionCard } from "./compositor/local.ts";
+import { subtitleTools } from "./compositor/subtitles.ts";
 import { absPath, checkPath } from "./lib/core/paths.ts";
 import {
   bool,
@@ -137,13 +139,16 @@ async function refreshJob(jobId: string): Promise<AvatarJobResult> {
 }
 
 const tools = [
+  motionCard,
+  ...subtitleTools,
   tool({
     name: "persona_status",
     title: "Persona provider and vault readiness",
     tier: "read",
     description:
       "Report local biometric vault path and counts, configured voice and avatar provider readiness (env var presence only, never secret values), and FFmpeg availability.",
-    run: () => ({
+    run: async () => ({
+      encoder: hasFfmpeg() ? await chooseEncoder("auto") : null,
       vault: vaultStats(),
       ffmpeg: { available: hasFfmpeg() },
       providers: providerReadiness(),
@@ -705,6 +710,7 @@ const tools = [
     input: obj(
       {
         profile: PROFILE_NAME,
+        encoder: encoderOption,
         branding: bool("Apply this profile's intro and outro.", true),
         masterAudio: bool(
           "Normalize the complete program to -15 LUFS with a -1.5 dBTP ceiling.",
@@ -848,6 +854,7 @@ const tools = [
       if (a.branding && profile?.introPath) scenes.unshift(card("intro", profile.introPath));
       if (a.branding && profile?.outroPath) scenes.push(card("outro", profile.outroPath));
       return composeVideo({
+        encoder: a.encoder,
         masterAudio: a.masterAudio,
         outputPath,
         scenes,
