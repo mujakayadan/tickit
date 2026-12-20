@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
-import { measureStaticCorpus, scorePluginSelection } from "../scripts/bench.ts";
+import {
+  measureStaticCorpus,
+  normalizeExpertToPlugin,
+  scorePluginSelection,
+} from "../scripts/bench.ts";
 import { serveCommandArgs } from "../scripts/serve-client.ts";
 
 describe("serveCommandArgs router forwarding", () => {
@@ -34,6 +38,15 @@ describe("ops bench helpers", () => {
     assert.equal(partial.precision, 0.5);
     assert.equal(partial.recall, 0.5);
     assert.equal(partial.f1, 0.5);
+  });
+
+  it("normalizes suffixed and bare hub route names against the plugin corpus", () => {
+    const known = new Set(["ops-github", "ops-vercel", "ops-aws"]);
+    assert.equal(normalizeExpertToPlugin("ops-github-read", known), "ops-github");
+    assert.equal(normalizeExpertToPlugin("ops-github-write", known), "ops-github");
+    assert.equal(normalizeExpertToPlugin("github", known), "ops-github");
+    const scored = scorePluginSelection(["ops-github", "ops-vercel"], ["github", "vercel"], known);
+    assert.equal(scored.f1, 1);
   });
 
   it("measures the real tickit plugin corpus without throwing", () => {
