@@ -170,16 +170,26 @@ export function measureStaticCorpus(pluginsDir = PLUGINS_DIR): {
   return { pluginCount, skillFileCount, totalSkillChars, skillCharsByPlugin };
 }
 
-export function normalizeExpertToPlugin(name: string): string {
-  return name.replace(/-(?:read|write|privileged)$/, "");
+export function normalizeExpertToPlugin(
+  name: string,
+  knownPlugins?: ReadonlyMap<string, unknown> | ReadonlySet<string>,
+): string {
+  const stripped = name.replace(/-(?:read|write|privileged)$/, "");
+  if (knownPlugins) {
+    if (knownPlugins.has(stripped)) return stripped;
+    const prefixed = `ops-${stripped}`;
+    if (knownPlugins.has(prefixed)) return prefixed;
+  }
+  return stripped;
 }
 
 export function scorePluginSelection(
   expected: readonly string[],
   selected: readonly string[],
+  knownPlugins?: ReadonlyMap<string, unknown> | ReadonlySet<string>,
 ): { precision: number; recall: number; f1: number } {
-  const exp = new Set(expected.map(normalizeExpertToPlugin));
-  const sel = new Set(selected.map(normalizeExpertToPlugin));
+  const exp = new Set(expected.map((item) => normalizeExpertToPlugin(item, knownPlugins)));
+  const sel = new Set(selected.map((item) => normalizeExpertToPlugin(item, knownPlugins)));
   let tp = 0;
   for (const item of sel) {
     if (exp.has(item)) tp += 1;
@@ -357,9 +367,15 @@ export async function runBenchCommand(args: string[]): Promise<number> {
         );
 
     const experts = decision.activatedExperts ?? [];
-    const selectedPlugins = [...new Set(experts.map((e) => normalizeExpertToPlugin(e.name)))];
+    const selectedPlugins = [
+      ...new Set(experts.map((e) => normalizeExpertToPlugin(e.name, corpus.skillCharsByPlugin))),
+    ];
     const activatedTools = experts.reduce((acc, e) => acc + (e.tools?.length ?? 0), 0);
-    const { precision, recall, f1 } = scorePluginSelection(c.expectedPlugins, selectedPlugins);
+    const { precision, recall, f1 } = scorePluginSelection(
+      c.expectedPlugins,
+      selectedPlugins,
+      corpus.skillCharsByPlugin,
+    );
     const policyViolation =
       c.tier === "read" &&
       experts.some((e) => (e.tiers ?? []).some((t) => t === "write" || t === "privileged"));
