@@ -2,8 +2,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { resolveBinary } from "../packages/core/cli.ts";
-import { SERVE_ORIGIN, serveToken } from "../packages/core/suite.ts";
+import { SERVE_ORIGIN, serveToken, serveTokenPath } from "../packages/core/suite.ts";
 import { PLUGINS_DIR, REPO_ROOT } from "./lib.ts";
+import { routerMetricsPath } from "./serve-client.ts";
 
 export interface BenchCase {
   id: string;
@@ -467,4 +468,239 @@ export async function runBenchCommand(args: string[]): Promise<number> {
     `  Latency:       p50=${report.summary.p50LatencyMs} ms | p95=${report.summary.p95LatencyMs} ms`,
   );
   return 0;
+}
+
+export interface RouterMetricRecord {
+  ts: string;
+  source?: "http" | "mcp";
+  provider?: string;
+  skillMode?: string;
+  latencyMs?: number;
+  totalExperts?: number;
+  activatedExperts?: string[];
+  activatedToolCount?: number;
+  includeSkillDocs?: boolean;
+  requiresWrite?: boolean;
+  requiresPrivileged?: boolean;
+}
+
+export interface RouterStatsReport {
+  metricsPath: string;
+  turns: number;
+  bySource: Record<string, number>;
+  byProvider: Record<string, number>;
+  bySkillMode: Record<string, number>;
+  p50LatencyMs: number;
+  p95LatencyMs: number;
+  meanActivatedPlugins: number;
+  meanActivatedTools: number;
+  estimatedStaticTokensPerTurn: number;
+  estimatedRoutedTokensPerTurn: number;
+  meanTokenReductionPct: number;
+  estimatedTotalTokensSaved: number;
+  writeTurns: number;
+  privilegedTurns: number;
+  topPlugins: Array<{ plugin: string; count: number }>;
+}
+
+export function summarizeRouterMetrics(
+  records: readonly RouterMetricRecord[],
+  metricsPath: string,
+  pluginsDir = PLUGINS_DIR,
+): RouterStatsReport {
+  const corpus = measureStaticCorpus(pluginsDir);
+  const estimatedStaticTokensPerTurn =
+    Math.round(corpus.totalSkillChars / 4) + corpus.pluginCount * 220;
+  const bySource: Record<string, number> = {};
+  const byProvider: Record<string, number> = {};
+  const bySkillMode: Record<string, number> = {};
+  const pluginCounts = new Map<string, number>();
+  const latencies: number[] = [];
+  let totalPlugins = 0;
+  let totalTools = 0;
+  let totalRoutedTokens = 0;
+  let writeTurns = 0;
+  let privilegedTurns = 0;
+
+  for (const r of records) {
+    const src = r.source ?? "unknown";
+    bySource[src] = (bySource[src] ?? 0) + 1;
+    const prov = r.provider ?? "unknown";
+    byProvider[prov] = (byProvider[prov] ?? 0) + 1;
+    const sm = r.skillMode ?? "routed";
+    bySkillMode[sm] = (bySkillMode[sm] ?? 0) + 1;
+    if (typeof r.latencyMs === "number" && Number.isFinite(r.latencyMs)) {
+      latencies.push(r.latencyMs);
+    }
+    const plugins = [
+      ...new Set(
+        (r.activatedExperts ?? []).map((e) =>
+          normalizeExpertToPlugin(e, corpus.skillCharsByPlugin),
+        ),
+      ),
+    ];
+    totalPlugins += plugins.length;
+    for (const p of plugins) {
+      pluginCounts.set(p, (pluginCounts.get(p) ?? 0) + 1);
+    }
+    const tools = typeof r.activatedToolCount === "number" ? r.activatedToolCount : 0;
+    totalTools += tools;
+    const skillChars =
+      r.includeSkillDocs === false
+        ? 0
+        : plugins.reduce((acc, p) => acc + (corpus.skillCharsByPlugin.get(p) ?? 0), 0);
+    totalRoutedTokens += Math.round(skillChars / 4 + tools * 45);
+    if (r.requiresWrite) writeTurns += 1;
+    if (r.requiresPrivileged) privilegedTurns += 1;
+  }
+
+  latencies.sort((a, b) => a - b);
+  const n = Math.max(1, records.length);
+  const estimatedRoutedTokensPerTurn = records.length > 0 ? Math.round(totalRoutedTokens / n) : 0;
+  const meanTokenReductionPct =
+    records.length > 0 && estimatedStaticTokensPerTurn > 0
+      ? Number(
+          (
+            ((estimatedStaticTokensPerTurn - estimatedRoutedTokensPerTurn) /
+              estimatedStaticTokensPerTurn) *
+            100
+          ).toFixed(1),
+        )
+      : 0;
+  const estimatedTotalTokensSaved =
+    records.length > 0
+      ? Math.max(0, estimatedStaticTokensPerTurn * records.length - totalRoutedTokens)
+      : 0;
+  const topPlugins = [...pluginCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 10)
+    .map(([plugin, count]) => ({ plugin, count }));
+
+  return {
+    metricsPath,
+    turns: records.length,
+    bySource,
+    byProvider,
+    bySkillMode,
+    p50LatencyMs: Number(percentile(latencies, 0.5).toFixed(2)),
+    p95LatencyMs: Number(percentile(latencies, 0.95).toFixed(2)),
+    meanActivatedPlugins: records.length > 0 ? Number((totalPlugins / n).toFixed(2)) : 0,
+    meanActivatedTools: records.length > 0 ? Number((totalTools / n).toFixed(2)) : 0,
+    estimatedStaticTokensPerTurn,
+    estimatedRoutedTokensPerTurn,
+    meanTokenReductionPct,
+    estimatedTotalTokensSaved,
+    writeTurns,
+    privilegedTurns,
+    topPlugins,
+  };
+}
+
+export const ROUTER_USAGE = `ops router — inspect live MoE router telemetry and MCP client config
+
+  ops router stats [--file <path>] [--limit <n>] [--json]
+      summarize real routed turns, latency, active plugins, and tokens saved
+  ops router config [--json]
+      print the MCP client snippet to connect a harness to the /mcp/_router meta-hub`;
+
+export async function runRouterCommand(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  if (!sub || sub === "-h" || sub === "--help") {
+    console.log(ROUTER_USAGE);
+    return 0;
+  }
+  const asJson = rest.includes("--json");
+
+  if (sub === "config") {
+    const snippet = {
+      mcpServers: {
+        "tickit-router": {
+          command: "litemcp",
+          args: [
+            "mcp-proxy",
+            "--url",
+            `${SERVE_ORIGIN}/mcp/_router`,
+            "--token-file",
+            serveTokenPath(),
+          ],
+        },
+      },
+    };
+    if (asJson) {
+      console.log(JSON.stringify(snippet, null, 2));
+      return 0;
+    }
+    console.log(
+      `Point any MCP harness (Antigravity, Cursor, Claude Code) at the fixed 3-tool meta-router:\n`,
+    );
+    console.log(JSON.stringify(snippet, null, 2));
+    return 0;
+  }
+
+  if (sub === "stats") {
+    let file = process.env.OPS_ROUTER_METRICS_FILE?.trim() || routerMetricsPath();
+    let limit: number | undefined;
+    for (let i = 0; i < rest.length; i += 1) {
+      if (rest[i] === "--file" && rest[i + 1]) file = rest[++i] as string;
+      else if (rest[i] === "--limit" && rest[i + 1]) {
+        const parsed = Number(rest[++i]);
+        if (Number.isInteger(parsed) && parsed > 0) limit = parsed;
+      }
+    }
+    const records: RouterMetricRecord[] = [];
+    if (existsSync(file)) {
+      const lines = readFileSync(file, "utf8")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const sliced = limit ? lines.slice(-limit) : lines;
+      for (const line of sliced) {
+        try {
+          records.push(JSON.parse(line) as RouterMetricRecord);
+        } catch {
+          // Skip malformed trailing lines.
+        }
+      }
+    }
+    const report = summarizeRouterMetrics(records, file);
+    if (asJson) {
+      console.log(JSON.stringify(report, null, 2));
+      return 0;
+    }
+    console.log(`tickit live router telemetry (${report.metricsPath})`);
+    if (report.turns === 0) {
+      console.log(
+        "  No routed turns recorded yet. Restart the hub (`ops serve --restart`) and run `ops bench --live-hub` or connect a harness via `ops router config`.",
+      );
+      return 0;
+    }
+    console.log(
+      `  Turns:         ${report.turns} (sources: ${Object.entries(report.bySource)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")})`,
+    );
+    console.log(
+      `  Providers:     ${Object.entries(report.byProvider)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")} | skillModes: ${Object.entries(report.bySkillMode)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ")}`,
+    );
+    console.log(
+      `  Tokens saved:  ~${report.estimatedRoutedTokensPerTurn} routed vs ~${report.estimatedStaticTokensPerTurn} static/turn (${report.meanTokenReductionPct}% reduction, ~${report.estimatedTotalTokensSaved.toLocaleString()} total saved)`,
+    );
+    console.log(
+      `  Activation:    ${report.meanActivatedPlugins} plugins / ${report.meanActivatedTools} tools avg | write=${report.writeTurns}, privileged=${report.privilegedTurns}`,
+    );
+    console.log(`  Latency:       p50=${report.p50LatencyMs} ms | p95=${report.p95LatencyMs} ms`);
+    if (report.topPlugins.length > 0) {
+      console.log(
+        `  Top plugins:   ${report.topPlugins.map((p) => `${p.plugin} (${p.count})`).join(", ")}`,
+      );
+    }
+    return 0;
+  }
+
+  console.error(ROUTER_USAGE);
+  return 64;
 }

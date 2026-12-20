@@ -4,6 +4,7 @@ import {
   measureStaticCorpus,
   normalizeExpertToPlugin,
   scorePluginSelection,
+  summarizeRouterMetrics,
 } from "../scripts/bench.ts";
 import { serveCommandArgs } from "../scripts/serve-client.ts";
 
@@ -24,6 +25,7 @@ describe("serveCommandArgs router forwarding", () => {
     assert.equal(args[args.indexOf("--cascade-margin") + 1], "0.18");
     assert.equal(args[args.indexOf("--skill-mode") + 1], "lora-hybrid");
     assert.equal(args[args.indexOf("--adapter-hint") + 1], "skill-lora-rl");
+    assert.ok(args.includes("--metrics-file"));
   });
 });
 
@@ -47,6 +49,46 @@ describe("ops bench helpers", () => {
     assert.equal(normalizeExpertToPlugin("github", known), "ops-github");
     const scored = scorePluginSelection(["ops-github", "ops-vercel"], ["github", "vercel"], known);
     assert.equal(scored.f1, 1);
+  });
+
+  it("summarizes live JSONL router telemetry records into token savings and top plugins", () => {
+    const report = summarizeRouterMetrics(
+      [
+        {
+          ts: "2026-12-20T22:00:00Z",
+          source: "http",
+          provider: "cascade",
+          skillMode: "routed",
+          latencyMs: 120,
+          activatedExperts: ["github", "vercel"],
+          activatedToolCount: 8,
+          includeSkillDocs: true,
+          requiresWrite: false,
+          requiresPrivileged: false,
+        },
+        {
+          ts: "2026-12-20T22:01:00Z",
+          source: "mcp",
+          provider: "cascade",
+          skillMode: "lora-hybrid",
+          latencyMs: 40,
+          activatedExperts: ["ops-github-write"],
+          activatedToolCount: 3,
+          includeSkillDocs: false,
+          requiresWrite: true,
+          requiresPrivileged: false,
+        },
+      ],
+      "/tmp/router-metrics.jsonl",
+    );
+    assert.equal(report.turns, 2);
+    assert.equal(report.bySource.http, 1);
+    assert.equal(report.bySource.mcp, 1);
+    assert.equal(report.writeTurns, 1);
+    assert.equal(report.topPlugins[0]?.plugin, "ops-github");
+    assert.equal(report.topPlugins[0]?.count, 2);
+    assert.ok(report.meanTokenReductionPct > 80);
+    assert.ok(report.estimatedTotalTokensSaved > 50_000);
   });
 
   it("measures the real tickit plugin corpus without throwing", () => {
