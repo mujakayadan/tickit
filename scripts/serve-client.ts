@@ -46,6 +46,22 @@ export function serveCommandArgs(
   ];
   if (idleMs !== "0") args.push("--idle-timeout-ms", idleMs);
   if (backendIdleMs !== "0") args.push("--backend-idle-ms", backendIdleMs);
+  const provider = env.OPS_ROUTER_PROVIDER?.trim();
+  if (provider) args.push("--provider", provider);
+  const fallbackProvider = env.OPS_ROUTER_FALLBACK_PROVIDER?.trim();
+  if (fallbackProvider) args.push("--fallback-provider", fallbackProvider);
+  const cascadeThreshold = env.OPS_ROUTER_CASCADE_THRESHOLD?.trim();
+  if (cascadeThreshold) args.push("--cascade-threshold", cascadeThreshold);
+  const cascadeMargin = env.OPS_ROUTER_CASCADE_MARGIN?.trim();
+  if (cascadeMargin) args.push("--cascade-margin", cascadeMargin);
+  const baseUrl = env.OPS_ROUTER_BASE_URL?.trim();
+  if (baseUrl) args.push("--base-url", baseUrl);
+  const model = env.OPS_ROUTER_MODEL?.trim();
+  if (model) args.push("--model", model);
+  const skillMode = env.OPS_SKILL_MODE?.trim();
+  if (skillMode) args.push("--skill-mode", skillMode);
+  const adapterHint = env.OPS_ADAPTER_HINT?.trim();
+  if (adapterHint) args.push("--adapter-hint", adapterHint);
   return args;
 }
 

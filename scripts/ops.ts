@@ -24,6 +24,7 @@ import {
 import { inhouseStatus, resolveInhouseToken } from "../plugins/ops-inhouse/client.ts";
 import { formatDuration } from "../plugins/ops-inhouse/login.ts";
 import { msgraphStatus } from "../plugins/ops-msgraph/client.ts";
+import { runBenchCommand } from "./bench.ts";
 import { fsCmd } from "./fs.ts";
 import { REPO_ROOT } from "./lib.ts";
 import {
@@ -44,6 +45,8 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
                           check runtime, litemcp, read hub, config, and sign-in per tier
   ops serve [--background|--stop|--restart]
                           the shared read-tier MCP hub via litemcp serve (foreground by default)
+  ops bench [--provider <id>] [--fallback-provider <id>] [--skill-mode <mode>] [--live-hub] [--json]
+                          benchmark static tickit context vs litemcp routed meta-hub on this checkout
   ops worktree add|list|remove …
                           linked checkouts for concurrent agents (ops worktree --help)
   ops fs status|refresh [options]
@@ -107,6 +110,7 @@ type Command =
   | keyof typeof SCRIPTS
   | "status"
   | "serve"
+  | "bench"
   | "worktree"
   | "bitwarden"
   | "inhouse"
@@ -121,6 +125,7 @@ const COMMANDS: readonly string[] = [
   ...Object.keys(SCRIPTS),
   "status",
   "serve",
+  "bench",
   "worktree",
   "bitwarden",
   "inhouse",
@@ -573,6 +578,8 @@ async function main(command: Command, args: string[]): Promise<number> {
       return status();
     case "serve":
       return serve(args);
+    case "bench":
+      return runBenchCommand(args);
     case "worktree":
       return worktree(args);
     case "bitwarden":
