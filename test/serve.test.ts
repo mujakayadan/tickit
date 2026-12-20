@@ -6,7 +6,12 @@ import { SERVE_TOKEN_ENV, serveHealth, serveToken } from "../packages/core/suite
 import type { Provider } from "../packages/core/types.ts";
 import defaultHubBuilder, { buildHubHandlers } from "../scripts/hub.ts";
 import { PLUGINS_DIR, providerPlugins, REPO_ROOT } from "../scripts/lib.ts";
-import { hubListenerPid, serveCommandArgs, stopServer } from "../scripts/serve-client.ts";
+import {
+  hubListenerPid,
+  routerMetricsPath,
+  serveCommandArgs,
+  stopServer,
+} from "../scripts/serve-client.ts";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -120,11 +125,14 @@ describe("litemcp unified read hub", () => {
       "900000",
       "--backend-idle-ms",
       "900000",
+      "--metrics-file",
+      routerMetricsPath(),
     ]);
     assert.deepEqual(
       serveCommandArgs("/suite/root", "/ops/serve.token", {
         OPS_HUB_IDLE_TIMEOUT_MS: "0",
         OPS_BACKEND_IDLE_MS: "0",
+        OPS_ROUTER_METRICS_FILE: "0",
       }),
       [
         "serve",
