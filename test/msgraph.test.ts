@@ -32,7 +32,12 @@ import {
 } from "../plugins/ops-msgraph/client.ts";
 import { ToolError } from "../plugins/ops-msgraph/lib/core/schema-helpers.ts";
 import { CliUsageError, parseLoginArgs, runLogin } from "../plugins/ops-msgraph/login.ts";
-import msgraph from "../plugins/ops-msgraph/provider.ts";
+import msgraph, {
+  fileAttachments,
+  resolveMailAttachments,
+  simpleFileAttachment,
+  validateContentId,
+} from "../plugins/ops-msgraph/provider.ts";
 import { REPO_ROOT } from "../scripts/lib.ts";
 import { formatMsgraphStatusReport } from "../scripts/ops.ts";
 
@@ -1020,6 +1025,225 @@ describe("ops-msgraph tools over fetch(): multi-account, whoami, mail, and chunk
       );
       assert.equal(putCalls[0]?.headers.get("Authorization"), null);
       assert.ok(calls.some((c) => c.url.endsWith("/me/messages/draft-99/send")));
+    });
+  });
+
+  it("supports inline cid: attachments on draft create and attach, and rejects invalid contentId values", async () => {
+    const home = makeTempDir();
+    const attachDir = makeTempDir("ops-msgraph-inline-");
+    const logoPath = join(attachDir, "logo.png");
+    const docPath = join(attachDir, "report.pdf");
+    const largeInlinePath = join(attachDir, "banner.png");
+    const largeInlineSize = ATTACHMENT_CHUNK_BYTES + 128;
+    writeFileSync(logoPath, Buffer.from("png-bytes"));
+    writeFileSync(docPath, Buffer.from("pdf-bytes"));
+    writeFileSync(largeInlinePath, Buffer.alloc(largeInlineSize, 0x55));
+
+    // Direct helper tests: regular, explicit inline, implicit inline via contentId, explicit isInline:false
+    const [regularAtt, explicitInlineAtt, implicitInlineAtt, explicitFalseAtt] = fileAttachments([
+      { path: docPath },
+      { path: logoPath, isInline: true, contentId: "hero_logo@example.com" },
+      { path: logoPath, name: "badge.png", contentId: "badge-1.0" },
+      { path: logoPath, isInline: false, contentId: "explicit-non-inline" },
+    ]);
+    assert.ok(regularAtt && explicitInlineAtt && implicitInlineAtt && explicitFalseAtt);
+    assert.equal(regularAtt.isInline, undefined);
+    assert.equal(regularAtt.contentId, undefined);
+    assert.equal(explicitInlineAtt["@odata.type"], "#microsoft.graph.fileAttachment");
+    assert.equal(explicitInlineAtt.isInline, true);
+    assert.equal(explicitInlineAtt.contentId, "hero_logo@example.com");
+    assert.equal(explicitInlineAtt.contentType, "image/png");
+    assert.equal(implicitInlineAtt.isInline, true);
+    assert.equal(implicitInlineAtt.contentId, "badge-1.0");
+    assert.equal(implicitInlineAtt.name, "badge.png");
+    assert.equal(explicitFalseAtt.isInline, false);
+    assert.equal(explicitFalseAtt.contentId, "explicit-non-inline");
+
+    // Direct simpleFileAttachment also defaults isInline when contentId is provided
+    const directInline = simpleFileAttachment({
+      path: logoPath,
+      name: "logo.png",
+      size: 9,
+      contentId: "direct-cid",
+    });
+    assert.equal(directInline.isInline, true);
+    assert.equal(directInline.contentId, "direct-cid");
+
+    // Validation of invalid contentId values
+    const invalidContentIds = [
+      "",
+      "<logo@example.com>",
+      "bad cid",
+      "line\nbreak",
+      "ctrl\x00char",
+      'quote"cid',
+      "a".repeat(129),
+    ];
+    for (const bad of invalidContentIds) {
+      assert.throws(() => validateContentId(bad), ToolError);
+      assert.throws(() => resolveMailAttachments([{ path: logoPath, contentId: bad }]), ToolError);
+      assert.throws(
+        () => simpleFileAttachment({ path: logoPath, name: "logo.png", size: 9, contentId: bad }),
+        ToolError,
+      );
+    }
+
+    // End-to-end tool calls for msgraph_mail_draft_create and msgraph_mail_attach
+    await withEnvOpsHome(home, async () => {
+      seedStore(process.env, [makeConnection({ accessToken: "at-inline-secret" })]);
+      const cfg = deepMerge(loadConfig(), {
+        providers: { msgraph: { scope: { allowedRoots: [attachDir] } } },
+      }) as Config;
+      const writeTools = toolsForTier(msgraph, "write", cfg);
+
+      const draftTool = msgraph.tools.find((t) => t.name === "msgraph_mail_draft_create");
+      const attachTool = msgraph.tools.find((t) => t.name === "msgraph_mail_attach");
+      assert.ok(draftTool?.summarize && attachTool?.summarize);
+      assert.match(
+        draftTool.summarize({
+          subject: "Newsletter",
+          to: ["bob@contoso.com"],
+          body: '<img src="cid:hero-logo">',
+          bodyType: "html",
+          attachments: [
+            { path: logoPath, isInline: true, contentId: "hero-logo" },
+            { path: docPath },
+          ],
+        } as never),
+        /logo\.png \[inline cid:hero-logo\], report\.pdf/,
+      );
+
+      // Schema rejects invalid contentId on both tools before any network call
+      await assert.rejects(
+        () =>
+          callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_draft_create",
+            {
+              body: '<img src="cid:bad">',
+              bodyType: "html",
+              attachments: [{ path: logoPath, isInline: true, contentId: "<bad@id>" }],
+            },
+            cfg,
+          ),
+        /Invalid arguments/,
+      );
+      await assert.rejects(
+        () =>
+          callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_attach",
+            {
+              id: "draft-inline-1",
+              attachments: [{ path: logoPath, contentId: "has space" }],
+            },
+            cfg,
+          ),
+        /Invalid arguments/,
+      );
+
+      const postedBodies: { url: string; body: Record<string, unknown> }[] = [];
+      await withMockGlobalFetch(
+        (url, init) => {
+          const method = init?.method ?? "GET";
+          if (method === "POST" && typeof init?.body === "string") {
+            postedBodies.push({ url, body: JSON.parse(init.body) as Record<string, unknown> });
+          }
+          if (method === "POST" && url.endsWith("/me/messages")) {
+            return new Response(
+              JSON.stringify({ id: "draft-inline-1", webLink: "https://outlook.office.com/d1" }),
+              { status: 201 },
+            );
+          }
+          if (method === "POST" && url.endsWith("/me/messages/draft-inline-1/attachments")) {
+            return new Response(JSON.stringify({ id: "att-1" }), { status: 201 });
+          }
+          if (
+            method === "POST" &&
+            url.endsWith("/me/messages/draft-inline-1/attachments/createUploadSession")
+          ) {
+            return new Response(
+              JSON.stringify({
+                uploadUrl:
+                  "https://outlook.office.com/api/v1.0/Users('u')/Messages('draft-inline-1')/AttachmentSessions('s-inline')?authtoken=x",
+              }),
+              { status: 200 },
+            );
+          }
+          if (method === "PUT" && url.startsWith("https://outlook.office.com/")) {
+            return new Response(null, { status: 200 });
+          }
+          return new Response("unexpected", { status: 404 });
+        },
+        async () => {
+          const draft = (await callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_draft_create",
+            {
+              to: ["bob@contoso.com"],
+              subject: "Inline test",
+              body: '<p><img src="cid:hero-logo"></p>',
+              bodyType: "html",
+              attachments: [
+                { path: logoPath, isInline: true, contentId: "hero-logo" },
+                { path: docPath },
+              ],
+            },
+            cfg,
+          )) as { id: string; attachments: string[] };
+          assert.equal(draft.id, "draft-inline-1");
+          assert.deepEqual(draft.attachments, ["logo.png", "report.pdf"]);
+
+          const attached = (await callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_attach",
+            {
+              id: "draft-inline-1",
+              attachments: [
+                { path: logoPath, name: "footer.png", contentId: "footer-icon" },
+                { path: largeInlinePath, isInline: true, contentId: "hero-banner" },
+              ],
+            },
+            cfg,
+          )) as { id: string; attachments: string[] };
+          assert.equal(attached.id, "draft-inline-1");
+          assert.deepEqual(attached.attachments, ["footer.png", "banner.png"]);
+        },
+      );
+
+      const draftReq = postedBodies.find((r) => r.url.endsWith("/me/messages"));
+      assert.ok(draftReq);
+      const draftAtts = draftReq.body.attachments as Record<string, unknown>[];
+      assert.equal(draftAtts.length, 2);
+      assert.equal(draftAtts[0]?.["@odata.type"], "#microsoft.graph.fileAttachment");
+      assert.equal(draftAtts[0]?.isInline, true);
+      assert.equal(draftAtts[0]?.contentId, "hero-logo");
+      assert.equal(draftAtts[1]?.name, "report.pdf");
+      assert.equal(draftAtts[1]?.isInline, undefined);
+      assert.equal(draftAtts[1]?.contentId, undefined);
+
+      const smallAttachReq = postedBodies.find((r) =>
+        r.url.endsWith("/me/messages/draft-inline-1/attachments"),
+      );
+      assert.ok(smallAttachReq);
+      assert.equal(smallAttachReq.body["@odata.type"], "#microsoft.graph.fileAttachment");
+      assert.equal(smallAttachReq.body.name, "footer.png");
+      assert.equal(smallAttachReq.body.isInline, true);
+      assert.equal(smallAttachReq.body.contentId, "footer-icon");
+
+      const sessionReq = postedBodies.find((r) =>
+        r.url.endsWith("/me/messages/draft-inline-1/attachments/createUploadSession"),
+      );
+      assert.ok(sessionReq);
+      const sessionItem = sessionReq.body.AttachmentItem as Record<string, unknown>;
+      assert.equal(sessionItem.attachmentType, "file");
+      assert.equal(sessionItem.name, "banner.png");
+      assert.equal(sessionItem.isInline, true);
+      assert.equal(sessionItem.contentId, "hero-banner");
     });
   });
 });

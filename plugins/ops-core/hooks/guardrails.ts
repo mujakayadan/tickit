@@ -246,20 +246,230 @@ function lookupEnv(name: string, env: NodeJS.ProcessEnv = process.env): string |
   return undefined;
 }
 
+function lookupLocalVar(name: string, localVars?: ReadonlyMap<string, string>): string | undefined {
+  if (!localVars) return undefined;
+  const directLocal = localVars.get(name);
+  if (directLocal?.trim()) return directLocal;
+  const upper = name.toUpperCase();
+  for (const [key, value] of localVars) {
+    if (key.toUpperCase() === upper && value.trim()) return value;
+  }
+  return undefined;
+}
+
 function lookupVar(
   name: string,
   localVars?: ReadonlyMap<string, string>,
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-  if (localVars) {
-    const directLocal = localVars.get(name);
-    if (directLocal?.trim()) return directLocal;
-    const upper = name.toUpperCase();
-    for (const [key, value] of localVars) {
-      if (key.toUpperCase() === upper && value.trim()) return value;
+  return lookupLocalVar(name, localVars) ?? lookupEnv(name, env);
+}
+
+/** Expand only same-command literal variables (`$var`, `${var}`); never reads process.env or `~`. */
+function expandLocalBranchVar(
+  raw: string,
+  localVars: ReadonlyMap<string, string>,
+): string | undefined {
+  if (/`|\$\(/.test(raw)) return undefined;
+  let missing = false;
+  const subLocal = (_match: string, name: string): string => {
+    const value = lookupLocalVar(name, localVars);
+    if (!value) {
+      missing = true;
+      return "";
+    }
+    return value;
+  };
+  const expanded = raw
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, subLocal)
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, subLocal);
+  if (missing || /[$%]/.test(expanded)) return undefined;
+  return expanded;
+}
+
+function trackLocalBranchVarAssignment(segment: string, localVars: Map<string, string>): boolean {
+  const psMatch = segment.match(/^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
+  const shMatch = psMatch
+    ? null
+    : segment.match(/^(?:(?:export|local|readonly)\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
+  const match = psMatch ?? shMatch;
+  if (!match?.[1] || match[2] === undefined) return false;
+  const name = match[1];
+  const rawVal = match[2].trim();
+  const isSingleQuoted =
+    rawVal.startsWith("'") && rawVal.endsWith("'") && !rawVal.slice(1, -1).includes("'");
+  const isDoubleQuoted =
+    rawVal.startsWith('"') && rawVal.endsWith('"') && !rawVal.slice(1, -1).includes('"');
+  const isBareToken = /^\S+$/.test(rawVal);
+
+  let resolved: string | undefined;
+  if (isSingleQuoted) {
+    resolved = rawVal.slice(1, -1).trim() || undefined;
+  } else if (isDoubleQuoted || isBareToken) {
+    const inner = isDoubleQuoted ? rawVal.slice(1, -1) : rawVal;
+    resolved = expandLocalBranchVar(inner, localVars)?.trim() || undefined;
+  }
+
+  for (const existing of [...localVars.keys()]) {
+    if (existing.toUpperCase() === name.toUpperCase()) localVars.delete(existing);
+  }
+  if (resolved) localVars.set(name, resolved);
+  return true;
+}
+
+interface Span {
+  text: string;
+  start: number;
+  end: number;
+}
+
+function splitShellSegmentSpans(command: string): Span[] {
+  const spans: Span[] = [];
+  let start = 0;
+  let quote: '"' | "'" | null = null;
+  const push = (end: number): void => {
+    const raw = command.slice(start, end);
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const lead = raw.length - raw.trimStart().length;
+    spans.push({ text: trimmed, start: start + lead, end: start + lead + trimmed.length });
+  };
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i] ?? "";
+    const next = command[i + 1] ?? "";
+    if (quote) {
+      if (ch === quote && command[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+      push(i);
+      i += 1;
+      start = i + 1;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "\n") {
+      push(i);
+      start = i + 1;
     }
   }
-  return lookupEnv(name, env);
+  push(command.length);
+  return spans;
+}
+
+function tokenizeArgSpans(segment: string, baseOffset: number): Span[] {
+  const spans: Span[] = [];
+  const reTok = /"[^"]*"|'[^']*'|\S+/g;
+  let match: RegExpExecArray | null = reTok.exec(segment);
+  while (match) {
+    spans.push({
+      text: match[0],
+      start: baseOffset + match.index,
+      end: baseOffset + match.index + match[0].length,
+    });
+    match = reTok.exec(segment);
+  }
+  return spans;
+}
+
+function findGitBranchCreateArgSpan(tokens: readonly Span[]): Span | undefined {
+  const gitIdx = tokens.findIndex((t) => /^git(?:\.exe)?$/i.test(t.text));
+  if (gitIdx === -1) return undefined;
+  let i = gitIdx + 1;
+  while (i < tokens.length) {
+    const tok = tokens[i]?.text ?? "";
+    if (!tok.startsWith("-")) break;
+    if (tok === "-C" || tok === "-c" || tok === "--git-dir" || tok === "--work-tree") {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  const sub = tokens[i]?.text;
+  if (!sub) return undefined;
+
+  if (sub === "checkout" || sub === "switch") {
+    for (let j = i + 1; j < tokens.length; j += 1) {
+      const tok = tokens[j]?.text ?? "";
+      if (
+        (sub === "checkout" && (tok === "-b" || tok === "-B")) ||
+        (sub === "switch" &&
+          (tok === "-c" || tok === "-C" || tok === "--create" || tok === "--force-create"))
+      ) {
+        return tokens[j + 1];
+      }
+    }
+    return undefined;
+  }
+
+  if (sub === "worktree" && tokens[i + 1]?.text === "add") {
+    for (let j = i + 2; j < tokens.length; j += 1) {
+      const tok = tokens[j]?.text ?? "";
+      if (tok === "-b" || tok === "-B") {
+        return tokens[j + 1];
+      }
+    }
+    return undefined;
+  }
+
+  if (sub === "branch") {
+    const target = tokens[i + 1];
+    if (target && !target.text.startsWith("-")) return target;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve same-command literal variable assignments referenced in git branch-creation arguments
+ * (e.g. `$branch = 'user/feat/x'; git worktree add -B $branch ...`). Unresolvable variables are
+ * left intact so `git-branch-name-unresolved` reports a clear error.
+ */
+function resolveGitBranchVars(normalized: string): string {
+  const localVars = new Map<string, string>();
+  const replacements: Array<{ start: number; end: number; value: string }> = [];
+
+  for (const seg of splitShellSegmentSpans(normalized)) {
+    const leadMatch = seg.text.match(/^(?:try|finally)\s*\{\s*/i);
+    const leadLen = leadMatch ? leadMatch[0].length : 0;
+    const stripped = seg.text.slice(leadLen).replace(/\}$/, "").trim();
+    if (!stripped) continue;
+
+    if (trackLocalBranchVarAssignment(stripped, localVars)) {
+      continue;
+    }
+
+    const strippedOffset =
+      seg.start +
+      leadLen +
+      (seg.text.slice(leadLen).length - seg.text.slice(leadLen).trimStart().length);
+    const branchSpan = findGitBranchCreateArgSpan(tokenizeArgSpans(stripped, strippedOffset));
+    if (!branchSpan) continue;
+
+    const raw = branchSpan.text;
+    const isSingleQuoted = raw.startsWith("'") && raw.endsWith("'");
+    if (isSingleQuoted) continue;
+    const isDoubleQuoted = raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2;
+    const inner = isDoubleQuoted ? raw.slice(1, -1) : raw;
+    if (!inner.includes("$")) continue;
+
+    const resolved = expandLocalBranchVar(inner, localVars);
+    if (!resolved) continue;
+
+    const safe = /["';&|\s]/.test(resolved) ? "__invalid_branch__" : resolved;
+    replacements.push({ start: branchSpan.start, end: branchSpan.end, value: `"${safe}"` });
+  }
+
+  if (replacements.length === 0) return normalized;
+  let out = normalized;
+  for (let i = replacements.length - 1; i >= 0; i -= 1) {
+    const rep = replacements[i];
+    if (!rep) continue;
+    out = `${out.slice(0, rep.start)}${rep.value}${out.slice(rep.end)}`;
+  }
+  return out;
 }
 
 function expandKnownPathVars(
@@ -485,6 +695,8 @@ export function assertWorkBranch(branch: string): void {
 
 const BRANCH_BODY = String.raw`(?:${ENV_BRANCHES}|[A-Za-z0-9][A-Za-z0-9-]*\/(?:${BRANCH_TYPES.join("|")})\/[a-z0-9][a-z0-9._-]*)`;
 const BRANCH_NAME = `(?:"${BRANCH_BODY}"|'${BRANCH_BODY}'|${BRANCH_BODY})${END}`;
+const BRANCH_CREATE_PREFIX = `${GIT}(?:(?:checkout|switch)\\b${A}\\s(?:-[bBcC]|--(?:force-)?create)\\s+|branch\\s+(?!-)|worktree\\s+add\\b${A}\\s-[bB]\\s+)`;
+const DYNAMIC_BRANCH_ARG = String.raw`(?:"[^"]*[$%\x60][^"]*"|\$\([^;&|]*\)|[^\s;&|"']*[$%\x60][^\s;&|]*)${END}`;
 
 export const GITOPS_RULES: ShellRule[] = [
   {
@@ -513,11 +725,15 @@ export const GITOPS_RULES: ShellRule[] = [
   {
     id: "git-branch-name",
     decision: "deny",
-    re: re(
-      `${GIT}(?:(?:checkout|switch)\\b${A}\\s-[bBcC]\\s+|branch\\s+(?!-)|worktree\\s+add\\b${A}\\s-[bB]\\s+)(?!${BRANCH_NAME})[^\\s;&|-]`,
-      "",
-    ),
+    re: re(`${BRANCH_CREATE_PREFIX}(?!${BRANCH_NAME})(?!${DYNAMIC_BRANCH_ARG})[^\\s;&|-]`, ""),
     reason: `Branch names must be \`<github-user>/<type>/<kebab-name>\` with type one of ${BRANCH_TYPES.join(", ")} (env branches: main, dev, qa, staging).`,
+  },
+  {
+    id: "git-branch-name-unresolved",
+    decision: "deny",
+    re: re(`${BRANCH_CREATE_PREFIX}${DYNAMIC_BRANCH_ARG}`, ""),
+    reason:
+      "Branch name uses an unresolved variable or shell expression. Pass a literal `<github-user>/<type>/<kebab-name>` branch name, or assign a simple literal in the same command (e.g. `$branch = 'user/feat/my-fix'; git switch -c $branch`).",
   },
 ];
 
@@ -869,7 +1085,8 @@ const MESSAGE_ARG =
  * and free-text message arguments (`git commit -m "drop user table"`) are blanked out.
  */
 export function normalizeCommand(command: string | undefined): string {
-  return (command ?? "").replace(/\r?\n/g, " ; ").replace(MESSAGE_ARG, '$1$2""');
+  const normalized = (command ?? "").replace(/\r?\n/g, " ; ").replace(MESSAGE_ARG, '$1$2""');
+  return resolveGitBranchVars(normalized);
 }
 
 /** MCP tools that execute commands or SQL (run_command, execute_sql, query, ...). Their string inputs get the shell rules. */

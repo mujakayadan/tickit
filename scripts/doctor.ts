@@ -14,6 +14,7 @@ import { makeContext } from "../packages/core/mcp-server.ts";
 import {
   SERVE_ORIGIN,
   SERVE_TOKEN_ENV,
+  type ServeHealth,
   serveHealth,
   serveTokenPath,
   suitePlugins,
@@ -23,7 +24,7 @@ import { resolveInhouseToken } from "../plugins/ops-inhouse/client.ts";
 import { formatDuration } from "../plugins/ops-inhouse/login.ts";
 import { investigationProbe } from "./investigation.ts";
 import { PLUGINS_DIR, providerPlugins, REPO_ROOT } from "./lib.ts";
-import { ensureServer, hubListenerPid } from "./serve-client.ts";
+import { ensureServer, type HubListener, hubListenerPid } from "./serve-client.ts";
 
 const USAGE = `Usage: ops doctor [--dir <compiled-dir> | --investigation control|github] [--json]\n  --investigation <route>  only test authenticated discovery and a bounded read through this worker
 
@@ -113,6 +114,56 @@ export function signInFix(provider: Provider, tier: ServerTier, cfg: Config | un
   const skill = provider.onboarding?.skill ? `; see the ${provider.onboarding.skill} skill` : "";
   if (!signIn) return `sign in to ${provider.displayName}${skill}`;
   return `in your terminal: ${signIn.command}${signIn.note ? ` — ${signIn.note}` : ""}${skill}`;
+}
+
+/** Format the `read hub` diagnostic row, including idle-shutdown recovery hints and route checks. */
+export function readHubRow(opts: {
+  health: ServeHealth | undefined;
+  listener: HubListener;
+  restarted?: boolean | undefined;
+  expectedServers?: readonly string[] | undefined;
+  origin?: string | undefined;
+}): Row {
+  const origin = opts.origin ?? SERVE_ORIGIN;
+  const check = `read hub ${origin}`;
+  if (opts.health) {
+    const mounted = new Set(opts.health.servers);
+    const missing = (opts.expectedServers ?? []).filter((id) => !mounted.has(id));
+    if (missing.length > 0) {
+      return toRow(
+        "install",
+        check,
+        null,
+        `pid ${opts.health.pid} missing route(s): ${missing.join(", ")}`,
+        "ops serve --restart (then reconnect read MCP servers in your harness)",
+      );
+    }
+    const base = `pid ${opts.health.pid} (${opts.health.servers.length} servers)`;
+    return toRow(
+      "install",
+      check,
+      true,
+      opts.restarted
+        ? `restarted ${base} — reconnect read MCP servers in resumed sessions if calls still fail`
+        : base,
+    );
+  }
+  if (opts.listener.listening) {
+    return toRow(
+      "install",
+      check,
+      false,
+      `unexpected listener on ${origin}${opts.listener.pid ? ` (pid ${opts.listener.pid})` : ""}`,
+      "ops serve --restart (then reconnect read MCP servers in your harness)",
+    );
+  }
+  return toRow(
+    "install",
+    check,
+    null,
+    "down (connection refused — hub may have stopped after idle timeout on a resumed session)",
+    "ops serve --background (or `litemcp serve --config <suite> --token-file ~/.ops/serve.token`), then reconnect read MCP servers in your harness",
+  );
 }
 
 export function prekHookRow(repoRoot = REPO_ROOT): Row | null {
@@ -337,21 +388,17 @@ async function main(): Promise<void> {
       : "restart your terminal or IDE so it inherits the variable (or use `--token-file ~/.ops/serve.token`)",
   );
 
+  const wasUp = Boolean(await serveHealth(200));
   await ensureServer();
   const health = await serveHealth();
   const listener = health ? { listening: true } : await hubListenerPid(300);
-  row(
-    "install",
-    `read hub ${SERVE_ORIGIN}`,
-    health ? true : listener.listening ? false : null,
-    health
-      ? `pid ${health.pid} (${health.servers.length} servers)`
-      : listener.listening
-        ? `unexpected listener on ${SERVE_ORIGIN}${listener.pid ? ` (pid ${listener.pid})` : ""}`
-        : "down",
-    listener.listening && !health
-      ? "ops serve --restart"
-      : "ops serve --background (or `litemcp serve --config <suite> --token-file ~/.ops/serve.token`)",
+  const readHubRowIndex = rows.length;
+  rows.push(
+    readHubRow({
+      health,
+      listener,
+      restarted: !wasUp && Boolean(health),
+    }),
   );
 
   if (litemcpBin && bundleDir) {
@@ -407,7 +454,17 @@ async function main(): Promise<void> {
     row("config", configPath(), false, message(err), `fix the JSON in ${configPath()}`);
   }
 
-  for (const p of suitePlugins(PLUGINS_DIR, cfg?.suite.disabledPlugins ?? [])) {
+  const discoveredPlugins = suitePlugins(PLUGINS_DIR, cfg?.suite.disabledPlugins ?? []);
+  const expectedReadServers = discoveredPlugins
+    .filter((p) => p.enabled && p.provider)
+    .map((p) => p.name.replace(/^ops-/, ""));
+  rows[readHubRowIndex] = readHubRow({
+    health,
+    listener,
+    restarted: !wasUp && Boolean(health),
+    expectedServers: expectedReadServers,
+  });
+  for (const p of discoveredPlugins) {
     row(
       "plugins",
       p.name,

@@ -21,7 +21,7 @@ Call `models_account` once per conversation before the first substantial task. I
 Call `models_route` with:
 
 - `task`: `routine` (mechanical edits, lookups, one obvious fix), `implementation` (a normal change), `parallel` (independent read-only subtasks), `hard` (architecture, an ambiguous production bug, a security-sensitive change), or `frontier` (the user named a third-party model, or Grok 4.7 at high effort already failed the same hard problem).
-- `subagents`: the model ids this session is allowed to launch.
+- `subagents`: the subagent or model slug ids this session is allowed to launch (for example `grok-4.7-high-fast`, `evp-rd`, `code-reviewer` — letters, digits, hyphens/underscores, `.`, `:`, `+`; never display names with spaces).
 - `prefer` when the user named a model.
 - `longContext` only when the input cannot fit in 256k.
 
@@ -36,3 +36,11 @@ Then:
 ## 3. Effort
 
 Medium effort is the default. High effort is for `hard` tasks and for `frontier` tasks that stay on Grok, and only when the route's `effort` is `high` (Premium and above, and more than 40% of the included pool remains). Plus keeps effort at medium and has no 500k window. Never turn fast mode on to retry a failure.
+
+## 4. Read hub unavailable on resumed sessions
+
+`ops-models-read` runs on the shared loopback `litemcp serve` read hub (`127.0.0.1:47821`), which exits after its idle timeout (`OPS_HUB_IDLE_TIMEOUT_MS`, default 15 minutes). On a resumed session, the first `models_route` or `models_account` call can hit `ECONNREFUSED` while the hub is stopped or restarting:
+
+1. Start or restart the hub: `ops serve --background` (or `ops serve --restart`), then check `ops status` or `ops doctor`.
+2. Reconnect or toggle `ops-models-read` in your harness if it cached the failed connection.
+3. If the harness cannot reconnect mid-session, continue on included models at medium effort without blocking the user's task.

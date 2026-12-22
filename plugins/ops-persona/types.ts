@@ -79,6 +79,12 @@ export interface AvatarRenderRequest {
   height?: number | undefined;
 }
 
+export interface AvatarJobError {
+  code?: string | undefined;
+  message: string;
+  detail?: string | undefined;
+}
+
 export interface AvatarJobResult {
   jobId: string;
   provider: AvatarProviderId;
@@ -86,7 +92,7 @@ export interface AvatarJobResult {
   videoPath?: string | undefined;
   videoUrl?: string | undefined;
   durationMs?: number | undefined;
-  error?: string | undefined;
+  error?: AvatarJobError | undefined;
   cached?: boolean | undefined;
 }
 
@@ -148,7 +154,7 @@ export interface JobRecord {
   videoPath?: string | undefined;
   videoUrl?: string | undefined;
   durationMs?: number | undefined;
-  error?: string | undefined;
+  error?: AvatarJobError | undefined;
 }
 
 export interface SceneCue {

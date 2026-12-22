@@ -27,6 +27,8 @@ A work pull request into `dev`, `qa`, or `staging` is squash-merged by the agent
 
 Whenever `dev` moves ahead of `main`, verify that an open `dev -> main` promote PR exists (never leaving stranded `dev` commits), and either call `github_pr_merge` (`method: "auto"`) for user approval when shipping immediately or surface the ready promote PR URL cleanly.
 
-A pull request into `main` merges only when the user approves `github_pr_merge` (method `auto`) or merges it themselves.
+A pull request into `main` merges only when the user approves `github_pr_merge` (method `auto`) or merges it themselves. On single-branch repositories with no `dev`, `qa`, or `staging` branch, `github_pr_merge` allows squash-merging a user-approved feature PR directly into `main` with typed confirmation (`confirm: "OWNER/REPO#NUMBER"`).
 
-The tool refuses red or pending checks, work branches into `main`, and squashed promotions. Branch protection is never bypassed. If merge is blocked, report why without looking for a workaround.
+Use `github_pr_close` to close an open pull request without merging (with an optional closing comment or head branch deletion; environment branches are never deleted).
+
+The tool refuses red or pending checks, work branches into `main` when promotion branches exist, and squashed promotions. Branch protection is never bypassed. If merge is blocked, report why without looking for a workaround.

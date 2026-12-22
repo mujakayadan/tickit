@@ -62,3 +62,22 @@ it("refuses arbitrary routes and changed credentials", async () => {
   expect(result.ok).toBe(false);
   expect(result.attempts.at(-1)?.step).toBe("credential");
 });
+
+it("retries AggregateError ECONNREFUSED and returns ops serve --background recovery guidance", async () => {
+  const refusedFetch: typeof fetch = async () => {
+    throw new TypeError("fetch failed", {
+      cause: new AggregateError(
+        [
+          Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:47821"), {
+            code: "ECONNREFUSED",
+          }),
+        ],
+        "",
+      ),
+    });
+  };
+  const result = await investigationProbe("github", refusedFetch, () => token);
+  expect(result.ok).toBe(false);
+  expect(result.attempts).toHaveLength(2);
+  expect(result.fix).toContain("ops serve --background");
+});

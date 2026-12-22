@@ -18,5 +18,15 @@
   { "name": "repo edit requires at least one field", "tool": "github_repo_edit", "server": "write", "arguments": { "repo": "acme/app" }, "expectError": "at least one field" },
   { "name": "repo edit rejects combining topics with addTopics", "tool": "github_repo_edit", "server": "write", "arguments": { "repo": "acme/app", "topics": ["mcp"], "addTopics": ["ts"] }, "expectError": "not both" },
   { "name": "repo edit rejects invalid homepage scheme", "tool": "github_repo_edit", "server": "write", "arguments": { "repo": "acme/app", "homepage": "javascript:alert(1)" }, "expectError": "http:// or https://" },
-  { "name": "repo edit rejects malformed topic slugs", "tool": "github_repo_edit", "server": "write", "arguments": { "repo": "acme/app", "topics": ["Bad_Topic"] }, "expectError": "Invalid arguments" }
+  { "name": "repo edit rejects malformed topic slugs", "tool": "github_repo_edit", "server": "write", "arguments": { "repo": "acme/app", "topics": ["Bad_Topic"] }, "expectError": "Invalid arguments" },
+  { "name": "repo archive rejects wrong confirmation", "tool": "github_repo_archive", "server": "write", "arguments": { "repo": "acme/app", "confirm": "wrong" }, "expectError": "Confirmation mismatch" },
+  { "name": "repo unarchive rejects archive confirmation", "tool": "github_repo_archive", "server": "write", "arguments": { "repo": "acme/app", "archived": false, "confirm": "archive acme/app" }, "expectError": "Confirmation mismatch" },
+  { "name": "workflow dispatch rejects path traversal in workflow", "tool": "github_workflow_dispatch", "server": "write", "arguments": { "repo": "acme/app", "workflow": "../deploy.yml" }, "expectError": "Invalid arguments" },
+  { "name": "workflow dispatch rejects flag-like workflow name", "tool": "github_workflow_dispatch", "server": "write", "arguments": { "repo": "acme/app", "workflow": "--help" }, "expectError": "must not start with" },
+  { "name": "workflow dispatch rejects non-string inputs", "tool": "github_workflow_dispatch", "server": "write", "arguments": { "repo": "acme/app", "workflow": "ci.yml", "inputs": { "count": 3 } }, "expectError": "must be string" },
+  { "name": "run failed logs requires runId or jobId", "tool": "github_run_failed_logs", "server": "read", "arguments": { "repo": "acme/app" }, "expectError": "runId or jobId" },
+  { "name": "run failed logs rejects zero jobId", "tool": "github_run_failed_logs", "server": "read", "arguments": { "repo": "acme/app", "jobId": "0" }, "expectError": "Invalid arguments" },
+  { "name": "repo list rejects unknown visibility", "tool": "github_repo_list", "server": "read", "arguments": { "visibility": "secret" }, "expectError": "Invalid arguments" },
+  { "name": "repo list rejects limit over 200", "tool": "github_repo_list", "server": "read", "arguments": { "limit": 201 }, "expectError": "Invalid arguments" },
+  { "name": "pr close rejects invalid repo", "tool": "github_pr_close", "server": "write", "arguments": { "repo": "bad repo", "number": 1 }, "expectError": "Invalid arguments" }
 ]

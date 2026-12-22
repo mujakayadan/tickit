@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, it } from "vitest";
 import {
   buildSceneFilterGraph,
   buildSrt,
+  composeVideo,
   isVideoFile,
   parseSampleMetrics,
 } from "../plugins/ops-persona/compositor/ffmpeg.ts";
@@ -14,24 +15,32 @@ import {
   captionGroups,
   chapterMetadata,
 } from "../plugins/ops-persona/compositor/timeline.ts";
+import { callTool } from "../plugins/ops-persona/lib/core/mcp-server.ts";
+import personaProvider, { refreshJob } from "../plugins/ops-persona/provider.ts";
 import {
   alignmentToWordTimings,
   createElevenLabsProvider,
 } from "../plugins/ops-persona/providers/elevenlabs.ts";
 import { createHeyGenProvider, mapHeyGenStatus } from "../plugins/ops-persona/providers/heygen.ts";
 import {
+  extractProviderJobError,
+  sanitizeErrorText,
+} from "../plugins/ops-persona/providers/job-error.ts";
+import {
   createLocalAvatarProvider,
   createLocalVoiceProvider,
   resolveLocalBaseUrl,
 } from "../plugins/ops-persona/providers/local-http.ts";
-import { mapTavusStatus } from "../plugins/ops-persona/providers/tavus.ts";
-import type { ComposeScene, SceneCue } from "../plugins/ops-persona/types.ts";
+import { createTavusProvider, mapTavusStatus } from "../plugins/ops-persona/providers/tavus.ts";
+import type { AvatarJobResult, ComposeScene, SceneCue } from "../plugins/ops-persona/types.ts";
 import {
   assertProfileName,
   computeCacheKey,
   deleteProfile,
+  getJobRecord,
   getProfile,
   listProfiles,
+  saveJobRecord,
   saveProfile,
 } from "../plugins/ops-persona/vault.ts";
 
@@ -237,6 +246,177 @@ describe("HeyGen & Tavus adapters", () => {
     assert.equal(job.videoPath, cacheMp4);
     assert.equal(existsSync(cacheMp4), true);
   });
+
+  it("extracts and redacts structured and string provider errors on failed HeyGen, Tavus, and local-http jobs", async () => {
+    setEnv("HEYGEN_API_KEY", "hg_secret_live_987654321");
+    setEnv("TAVUS_API_KEY", "tv_secret_live_123456789");
+    const fakeJwt =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.signature_secret_value";
+
+    const heygenObjectFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            status: "failed",
+            error: {
+              code: "MOVIO_VIDEO_IS_TOO_LONG",
+              message: "Audio rejected for key hg_secret_live_987654321",
+              detail: `Download failed at https://cdn.heygen.test/audio.mp3?Signature=sig123&api_key=leak999 (Authorization: Bearer ${fakeJwt})`,
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    const heygenObj = await createHeyGenProvider(heygenObjectFetch).getJob("vid_err_obj");
+    assert.equal(heygenObj.status, "failed");
+    assert.deepEqual(heygenObj.error, {
+      code: "MOVIO_VIDEO_IS_TOO_LONG",
+      message: "Audio rejected for key [REDACTED:provider-key]",
+      detail:
+        "Download failed at https://cdn.heygen.test/audio.mp3?[REDACTED:url-query] (Authorization: Bearer [REDACTED:jwt])",
+    });
+
+    const heygenStringFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            status: "failed",
+            error: "Render aborted with x-api-key: raw_key_value_abc",
+          },
+        }),
+        { status: 200 },
+      );
+    const heygenStr = await createHeyGenProvider(heygenStringFetch).getJob("vid_err_str");
+    assert.equal(heygenStr.status, "failed");
+    assert.deepEqual(heygenStr.error, {
+      message: "Render aborted with x-api-key: [REDACTED:secret]",
+    });
+
+    const tavusFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          status: "error",
+          error_code: "REPLICA_RENDER_FAILED",
+          status_details:
+            "Source https://storage.example.com/voice.wav?X-Amz-Signature=deadbeef&token=secret failed with tv_secret_live_123456789",
+        }),
+        { status: 200 },
+      );
+    const tavusFailed = await createTavusProvider(tavusFetch).getJob("tav_err_1");
+    assert.equal(tavusFailed.status, "failed");
+    assert.deepEqual(tavusFailed.error, {
+      code: "REPLICA_RENDER_FAILED",
+      message:
+        "Source https://storage.example.com/voice.wav?[REDACTED:url-query] failed with [REDACTED:provider-key]",
+    });
+
+    const localFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          status: "failed",
+          error: {
+            code: "CUDA_OOM",
+            message: "GPU memory exhausted",
+            detail: "Upstream https://user:secretpass@127.0.0.1:8765/job?api_key=abc123",
+          },
+        }),
+        { status: 200 },
+      );
+    const localFailed = await createLocalAvatarProvider(localFetch, "http://127.0.0.1:8765").getJob(
+      "loc_err_1",
+    );
+    assert.equal(localFailed.status, "failed");
+    assert.deepEqual(localFailed.error, {
+      code: "CUDA_OOM",
+      message: "GPU memory exhausted",
+      detail:
+        "Upstream https://user:[REDACTED:url-credentials]@127.0.0.1:8765/job?[REDACTED:url-query]",
+    });
+  });
+
+  it("preserves sanitized failed job errors in local job JSON and MCP persona_job_status / persona_job_wait", async () => {
+    setEnv("HEYGEN_API_KEY", "hg_persisted_secret_55555");
+    const cacheKey = computeCacheKey({ kind: "avatar", job: "failed-persist-test" });
+    const now = "2026-01-01T00:00:00.000Z";
+    saveJobRecord({
+      jobId: "vid_fail_mcp",
+      provider: "heygen",
+      profile: "founder",
+      cacheKey,
+      status: "queued",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: {
+            status: "failed",
+            error: {
+              code: "400509",
+              message: "Insufficient quota for hg_persisted_secret_55555",
+              detail: "Retry URL https://api.heygen.com/v3/videos/vid_fail_mcp?token=topsecret123",
+            },
+          },
+        }),
+        { status: 200 },
+      )) as typeof fetch;
+
+    try {
+      const readTools = personaProvider.tools.filter((t) => t.tier === "read");
+      const statusOut = (await callTool(personaProvider, readTools, "persona_job_status", {
+        jobId: "vid_fail_mcp",
+      })) as AvatarJobResult;
+      assert.equal(statusOut.status, "failed");
+      assert.deepEqual(statusOut.error, {
+        code: "400509",
+        message: "Insufficient quota for [REDACTED:provider-key]",
+        detail: "Retry URL https://api.heygen.com/v3/videos/vid_fail_mcp?[REDACTED:url-query]",
+      });
+
+      const persisted = getJobRecord("vid_fail_mcp");
+      assert.equal(persisted?.status, "failed");
+      assert.deepEqual(persisted?.error, statusOut.error);
+      const serialized = JSON.stringify(persisted);
+      assert.doesNotMatch(serialized, /hg_persisted_secret_55555/);
+      assert.doesNotMatch(serialized, /topsecret123/);
+
+      const waitOut = (await callTool(personaProvider, readTools, "persona_job_wait", {
+        jobId: "vid_fail_mcp",
+        intervalSec: 2,
+        timeoutSec: 10,
+      })) as AvatarJobResult;
+      assert.equal(waitOut.status, "failed");
+      assert.deepEqual(waitOut.error, statusOut.error);
+
+      // Direct refreshJob helper also returns the same sanitized error
+      const refreshed = await refreshJob("vid_fail_mcp", globalThis.fetch);
+      assert.deepEqual(refreshed.error, statusOut.error);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("handles detail-only provider errors and standalone API keys safely", () => {
+    assert.deepEqual(
+      extractProviderJobError({
+        error: {
+          code: 422,
+          detail: "Bad key sk_live_abcdefghijklmnop1234",
+        },
+      }),
+      {
+        code: "422",
+        message: "Bad key [REDACTED:stripe-key]",
+      },
+    );
+    assert.equal(
+      sanitizeErrorText("Failed with sk_elevenlabs_1234567890abcdef and api_key=rawsecret99"),
+      "Failed with [REDACTED:api-key] and api_key=[REDACTED:secret]",
+    );
+  });
 });
 
 describe("local-http adapter", () => {
@@ -411,5 +591,46 @@ describe("presentation timeline", () => {
     assert.throws(() => edit({ ...reaction, atMs: 0, durationMs: 2001 }), /two seconds/);
     assert.throws(() => edit({ ...reaction, atMs: 2200 }), /duration/);
     assert.throws(() => edit({ kind: "animation", atMs: 0, durationMs: 200 }), /local path/);
+  });
+
+  it("fails fast in composeVideo before invoking FFmpeg when cutaway or scene assets are missing", async () => {
+    const validAudio = join(workDir, "scene-audio.wav");
+    writeFileSync(validAudio, "FAKE_WAV");
+    const missingScreen = join(workDir, "missing-screen.mp4");
+    const missingCutaway = join(workDir, "missing-cutaway.mp4");
+    const outPath = join(workDir, "out.mp4");
+
+    await assert.rejects(
+      () =>
+        composeVideo({
+          outputPath: outPath,
+          scenes: [
+            {
+              id: "walkthrough",
+              layout: "screen-only",
+              audioPath: validAudio,
+              screenVideoPath: missingScreen,
+              cues: [
+                {
+                  kind: "animation",
+                  atMs: 500,
+                  durationMs: 1000,
+                  path: missingCutaway,
+                },
+              ],
+            },
+          ],
+        }),
+      (err: unknown) => {
+        const msg = (err as Error).message;
+        assert.match(msg, /Preflight failed: 2 missing or unreadable media file\(s\)/);
+        assert.match(msg, /scene 1 \("walkthrough"\) screenVideoPath \[missing\]/);
+        assert.match(msg, /scene 1 \("walkthrough"\) cue 1 \(animation\) \[missing\]/);
+        assert.match(msg, /missing-screen\.mp4/);
+        assert.match(msg, /missing-cutaway\.mp4/);
+        assert.doesNotMatch(msg, /-filter_complex|-protocol_whitelist|libx264/);
+        return true;
+      },
+    );
   });
 });

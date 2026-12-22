@@ -6,6 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { resolveBinary } from "../packages/core/cli.ts";
 import { SERVE_ORIGIN, serveToken } from "../packages/core/suite.ts";
+import { formatHubUnavailableError, isHubConnectionRefused } from "./serve-client.ts";
 
 export const DEFAULT_WAIT_TIMEOUT_SEC = 900;
 export const DEFAULT_WAIT_INTERVAL_SEC = 10;
@@ -97,20 +98,28 @@ export async function callHubTool<T = unknown>(
   if (!token) {
     throw new Error("Hub token unavailable (run `ops serve --background` or `ops install`).");
   }
-  const res = await fetchFn(`${origin}/mcp/${server}`, {
-    method: "POST",
-    headers: {
-      ...authHeaders(token),
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: toolName, arguments: args },
-    }),
-    signal: AbortSignal.timeout(30_000),
-  });
+  let res: Response;
+  try {
+    res = await fetchFn(`${origin}/mcp/${server}`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(token),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: toolName, arguments: args },
+      }),
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (err) {
+    if (isHubConnectionRefused(err)) {
+      throw new Error(formatHubUnavailableError(`${server}/${toolName}`, origin), { cause: err });
+    }
+    throw err;
+  }
   if (!res.ok) {
     throw new Error(`Hub ${server}/${toolName} returned HTTP ${res.status}`);
   }
@@ -801,10 +810,18 @@ export async function waitForHubEvent(
     url.searchParams.set("timeoutMs", String(chunkMs));
     if (afterSeq !== undefined) url.searchParams.set("afterSeq", String(afterSeq));
 
-    const res = await fetchFn(url.toString(), {
-      headers: authHeaders(token),
-      signal: AbortSignal.timeout(chunkMs + 5_000),
-    });
+    let res: Response;
+    try {
+      res = await fetchFn(url.toString(), {
+        headers: authHeaders(token),
+        signal: AbortSignal.timeout(chunkMs + 5_000),
+      });
+    } catch (err) {
+      if (isHubConnectionRefused(err)) {
+        throw new Error(formatHubUnavailableError("/events/wait", origin), { cause: err });
+      }
+      throw err;
+    }
     if (!res.ok) {
       throw new Error(`Hub /events/wait returned HTTP ${res.status}`);
     }
@@ -1000,7 +1017,9 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
       const payload = payloadRaw ? (JSON.parse(payloadRaw) as Record<string, unknown>) : {};
       const published = await publishHubEvent(topic, payload, source ?? "ops-wait", deps);
       if (!published) {
-        throw new Error("Failed to publish event to local hub (is `ops serve` running?).");
+        throw new Error(
+          "Failed to publish event to local read hub (run `ops serve --background` if it stopped after idle timeout).",
+        );
       }
       (deps.stdout ?? console.log)(JSON.stringify(published, null, 2));
       return 0;

@@ -75,6 +75,41 @@ export interface HubListener {
   pid?: number;
 }
 
+/** True when a fetch/socket error indicates the loopback read hub refused the connection (`ECONNREFUSED`). */
+export function isHubConnectionRefused(error: unknown, seen = new Set<unknown>()): boolean {
+  if (!error || typeof error !== "object" || seen.has(error)) {
+    return typeof error === "string" && /\bECONNREFUSED\b|connection refused/i.test(error);
+  }
+  seen.add(error);
+  const record = error as {
+    code?: unknown;
+    message?: unknown;
+    cause?: unknown;
+    errors?: unknown;
+  };
+  if (typeof record.code === "string" && record.code.toUpperCase() === "ECONNREFUSED") {
+    return true;
+  }
+  if (
+    typeof record.message === "string" &&
+    /\bECONNREFUSED\b|connection refused/i.test(record.message)
+  ) {
+    return true;
+  }
+  if (record.cause !== undefined && isHubConnectionRefused(record.cause, seen)) {
+    return true;
+  }
+  if (Array.isArray(record.errors)) {
+    return record.errors.some((item) => isHubConnectionRefused(item, seen));
+  }
+  return false;
+}
+
+/** Actionable recovery message when a client gets `ECONNREFUSED` from the local read hub. */
+export function formatHubUnavailableError(context: string, origin = SERVE_ORIGIN): string {
+  return `Read hub unavailable at ${origin} while calling ${context} (ECONNREFUSED — the hub may have stopped after idle timeout on a resumed session). Run \`ops serve --background\` (or \`ops serve --restart\`) to start it, then retry or reconnect the read MCP server. Run \`ops status\` or \`ops doctor\` if it still fails.`;
+}
+
 /** Probe `/health` for any active HTTP listener on the read-hub port, even if non-canonical. */
 export async function hubListenerPid(timeoutMs = 500): Promise<HubListener> {
   try {

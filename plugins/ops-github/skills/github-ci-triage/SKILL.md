@@ -8,7 +8,7 @@ description: Diagnose failing GitHub Actions / PR checks using the ops-github re
 1. **Locate.**
    - With a PR: `github_pr_checks` → keep the `bucket: "fail"` entries.
    - Without a PR: `github_run_list` with `branch` and `status: "failure"`.
-2. **Logs.** Call `github_run_failed_logs` with the run id (the number in the check link `/actions/runs/<id>`). Find the first real error, not the cascade after it.
+2. **Logs.** Call `github_run_failed_logs` with `runId` (from `/actions/runs/<id>`) or target one matrix/failed job with `jobId` (from `/actions/runs/<runId>/job/<jobId>`). When `jobId` is omitted across multiple failed jobs, the tail budget is split per failed job with headers. Find the first real error, not the cascade after it.
 3. **Classify.**
 
 | Class | Signals | Action |

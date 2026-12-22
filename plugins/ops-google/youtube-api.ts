@@ -1,48 +1,228 @@
-import { execFile } from "node:child_process";
 import { openAsBlob } from "node:fs";
-import { stat } from "node:fs/promises";
-import { join } from "node:path";
-import { promisify } from "node:util";
-import { opsHome } from "./lib/core/config.ts";
 import { ToolError } from "./lib/core/schema-helpers.ts";
+import { ensureYouTubeAccessToken } from "./youtube-auth.ts";
 
 const origin = "https://www.googleapis.com";
 const api = `${origin}/youtube/v3/`;
 const chunkSize = 8 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 65_536;
 
-async function credential() {
-  const config = join(opsHome(), "google", "youtube");
-  const adc = join(config, "application_default_credentials.json");
-  if (!(await stat(adc).catch(() => null))?.isFile())
-    throw new ToolError(
-      "YouTube is not connected. Follow google-setup for dedicated YouTube consent.",
-    );
-  const args = ["auth", "application-default", "print-access-token", "--quiet"];
-  const windows = process.platform === "win32";
-  try {
-    const { stdout } = await promisify(execFile)(
-      windows ? "powershell.exe" : "gcloud",
-      windows
-        ? [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "gcloud.ps1 auth application-default print-access-token --quiet",
-          ]
-        : args,
-      {
-        windowsHide: true,
-        timeout: 30000,
-        env: { ...process.env, CLOUDSDK_CONFIG: config, GOOGLE_APPLICATION_CREDENTIALS: adc },
-      },
-    );
-    if (!stdout.trim() || /\s/.test(stdout.trim())) throw new Error();
-    return stdout.trim();
-  } catch {
-    throw new ToolError(
-      "YouTube authorization unavailable. Check gcloud and repeat YouTube consent in google-setup.",
-    );
+export type YouTubeApiErrorReason =
+  | "accessNotConfigured"
+  | "insufficientPermissions"
+  | "quotaExceeded"
+  | "dailyLimitExceeded"
+  | "rateLimitExceeded"
+  | "userRateLimitExceeded"
+  | "youtubeSignupRequired"
+  | "accountSuspended"
+  | "channelSuspended"
+  | "channelClosed"
+  | "forbidden"
+  | "authError"
+  | "videoNotFound"
+  | "channelNotFound"
+  | "unknown";
+
+export interface ParsedYouTubeApiError {
+  status: number;
+  reason: YouTubeApiErrorReason;
+  grpcStatus?: string;
+  remediation: string;
+  message: string;
+}
+
+const ALLOWED_GRPC_STATUSES: ReadonlySet<string> = new Set([
+  "PERMISSION_DENIED",
+  "RESOURCE_EXHAUSTED",
+  "UNAUTHENTICATED",
+  "INVALID_ARGUMENT",
+  "NOT_FOUND",
+  "FAILED_PRECONDITION",
+]);
+
+const REASON_MAP: Readonly<Record<string, YouTubeApiErrorReason>> = {
+  accessNotConfigured: "accessNotConfigured",
+  SERVICE_DISABLED: "accessNotConfigured",
+  youtubeApiNotEnabled: "accessNotConfigured",
+  API_KEY_SERVICE_BLOCKED: "accessNotConfigured",
+  insufficientPermissions: "insufficientPermissions",
+  insufficientScope: "insufficientPermissions",
+  ACCESS_TOKEN_SCOPE_INSUFFICIENT: "insufficientPermissions",
+  quotaExceeded: "quotaExceeded",
+  dailyLimitExceeded: "dailyLimitExceeded",
+  dailyLimitExceededUnreg: "dailyLimitExceeded",
+  rateLimitExceeded: "rateLimitExceeded",
+  userRateLimitExceeded: "userRateLimitExceeded",
+  youtubeSignupRequired: "youtubeSignupRequired",
+  accountSuspended: "accountSuspended",
+  channelSuspended: "channelSuspended",
+  channelClosed: "channelClosed",
+  forbidden: "forbidden",
+  authError: "authError",
+  unauthorized: "authError",
+  invalidCredentials: "authError",
+  videoNotFound: "videoNotFound",
+  channelNotFound: "channelNotFound",
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function remediationFor(status: number, reason: YouTubeApiErrorReason): string {
+  switch (reason) {
+    case "accessNotConfigured":
+      return "YouTube Data API v3 is disabled or not configured on this Google Cloud project. Enable YouTube Data API v3 in Google Cloud Console (APIs & Services -> Library), wait a few minutes, and retry.";
+    case "insufficientPermissions":
+      return "The YouTube OAuth token is missing required YouTube scope (https://www.googleapis.com/auth/youtube.force-ssl). Re-authorize using the dedicated YouTube desktop OAuth flow in google-setup.";
+    case "quotaExceeded":
+      return "The Google Cloud project exceeded its YouTube Data API daily quota. Wait for the daily reset (midnight Pacific Time) or check Quotas in Google Cloud Console.";
+    case "dailyLimitExceeded":
+      return "The YouTube Data API daily limit for this project was exceeded. Wait for the daily reset or check API quotas in Google Cloud Console.";
+    case "rateLimitExceeded":
+    case "userRateLimitExceeded":
+      return "YouTube Data API rate limit exceeded. Wait briefly before retrying.";
+    case "youtubeSignupRequired":
+      return "The authorized Google account does not have an active YouTube channel. Create or select a YouTube channel for this account, then re-run YouTube desktop OAuth login in google-setup.";
+    case "accountSuspended":
+    case "channelSuspended":
+    case "channelClosed":
+      return "The authorized YouTube account or channel is suspended or closed. Check YouTube Studio account status before retrying.";
+    case "forbidden":
+      return "The authorized Google account does not have permission for this YouTube channel or operation. Confirm you authorized the channel owner or manager identity and re-run YouTube desktop OAuth login in google-setup if needed.";
+    case "authError":
+      return "YouTube OAuth credentials are expired, invalid, or revoked. Re-run YouTube desktop OAuth login in google-setup.";
+    case "videoNotFound":
+      return "The requested YouTube video was not found on this channel. Verify the video ID in YouTube Studio.";
+    case "channelNotFound":
+      return "The requested YouTube channel was not found. Verify the authorized identity with google_youtube_channel.";
+    case "unknown":
+      if (status === 403) {
+        return "Check that YouTube Data API v3 is enabled, the OAuth token has youtube.force-ssl scope, the account has a YouTube channel, and API quota is available (see google-setup).";
+      }
+      if (status === 401) {
+        return "YouTube OAuth credentials are expired, invalid, or revoked. Re-run YouTube desktop OAuth login in google-setup.";
+      }
+      return "Check channel permissions, API access, and quota before retrying.";
+    default: {
+      const _exhaustive: never = reason;
+      return _exhaustive;
+    }
   }
+}
+
+/**
+ * Parse Google YouTube Data API error JSON into an allowlisted actionable reason code
+ * and static remediation message. Never echoes raw response bodies, tokens, or headers.
+ */
+export function parseYouTubeApiError(status: number, rawBody: string): ParsedYouTubeApiError {
+  let reason: YouTubeApiErrorReason = "unknown";
+  let grpcStatus: string | undefined;
+
+  if (rawBody.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(rawBody);
+      if (isRecord(parsed) && isRecord(parsed.error)) {
+        const err = parsed.error;
+        if (typeof err.status === "string" && ALLOWED_GRPC_STATUSES.has(err.status)) {
+          grpcStatus = err.status;
+        }
+        const candidates: string[] = [];
+        if (Array.isArray(err.errors)) {
+          for (const item of err.errors) {
+            if (isRecord(item) && typeof item.reason === "string") {
+              candidates.push(item.reason.trim());
+            }
+          }
+        }
+        if (Array.isArray(err.details)) {
+          for (const detail of err.details) {
+            if (isRecord(detail) && typeof detail.reason === "string") {
+              candidates.push(detail.reason.trim());
+            }
+          }
+        }
+        for (const candidate of candidates) {
+          const mapped = REASON_MAP[candidate];
+          if (mapped) {
+            reason = mapped;
+            break;
+          }
+        }
+        if (reason === "unknown") {
+          const rawMessage = typeof err.message === "string" ? err.message : "";
+          if (/has not been used in project|is disabled|accessNotConfigured/i.test(rawMessage)) {
+            reason = "accessNotConfigured";
+          } else if (
+            /insufficient authentication scopes|insufficient permission/i.test(rawMessage)
+          ) {
+            reason = "insufficientPermissions";
+          } else if (/daily limit/i.test(rawMessage)) {
+            reason = "dailyLimitExceeded";
+          } else if (/quota/i.test(rawMessage) || grpcStatus === "RESOURCE_EXHAUSTED") {
+            reason = "quotaExceeded";
+          } else if (/signup required|no youtube channel/i.test(rawMessage)) {
+            reason = "youtubeSignupRequired";
+          } else if (status === 401 || grpcStatus === "UNAUTHENTICATED") {
+            reason = "authError";
+          }
+        }
+      }
+    } catch {
+      /* malformed or non-JSON body: fall back to static status guidance */
+    }
+  }
+
+  if (reason === "unknown" && status === 401) {
+    reason = "authError";
+  }
+
+  const remediation = remediationFor(status, reason);
+  const qualifier = grpcStatus ? `${reason}, ${grpcStatus}` : reason;
+  const message =
+    reason !== "unknown" || status === 403
+      ? `YouTube returned HTTP ${status} (${qualifier}): ${remediation}`
+      : `YouTube returned HTTP ${status}${grpcStatus ? ` (${grpcStatus})` : ""}. ${remediation}`;
+
+  return {
+    status,
+    reason,
+    ...(grpcStatus ? { grpcStatus } : {}),
+    remediation,
+    message,
+  };
+}
+
+export function formatYouTubeApiError(status: number, rawBody: string): string {
+  return parseYouTubeApiError(status, rawBody).message;
+}
+
+async function readBoundedErrorBody(
+  response: Response,
+  maxBytes = MAX_ERROR_BODY_BYTES,
+): Promise<string> {
+  if (!response.body) {
+    return (await response.text().catch(() => "")).slice(0, maxBytes);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const remaining = maxBytes - total;
+      chunks.push(value.byteLength > remaining ? value.subarray(0, remaining) : value);
+      total += Math.min(value.byteLength, remaining);
+    }
+  } catch {
+    /* fall back to generic status guidance */
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 interface Resource {
@@ -68,14 +248,31 @@ interface Resource {
   };
 }
 
+export type AccessTokenProvider = string | ((forceRefresh?: boolean) => Promise<string>);
+
 export async function youtubeClient() {
-  return clientFor(await credential(), fetch);
+  const token = await ensureYouTubeAccessToken();
+  return clientFor(
+    (forceRefresh) =>
+      forceRefresh ? ensureYouTubeAccessToken({ forceRefresh: true }) : Promise.resolve(token),
+    fetch,
+  );
 }
 
-export function clientFor(access: string, request: typeof fetch) {
-  async function send(url: string, init: RequestInit = {}, chunk = false) {
+export function clientFor(access: AccessTokenProvider, request: typeof fetch) {
+  async function resolveToken(forceRefresh: boolean): Promise<string> {
+    return typeof access === "function" ? access(forceRefresh) : access;
+  }
+
+  async function send(
+    url: string,
+    init: RequestInit = {},
+    chunk = false,
+    retriedAuth = false,
+  ): Promise<Response> {
+    const token = await resolveToken(retriedAuth);
     const headers = new Headers(init.headers);
-    headers.set("Authorization", `Bearer ${access}`);
+    headers.set("Authorization", `Bearer ${token}`);
     const response = await request(url, {
       ...init,
       headers,
@@ -86,11 +283,13 @@ export function clientFor(access: string, request: typeof fetch) {
         "YouTube connection interrupted. Check the channel before retrying a write.",
       );
     });
-    if (!response.ok && !(chunk && response.status === 308)) {
+    if (response.status === 401 && !retriedAuth && typeof access === "function") {
       await response.body?.cancel();
-      throw new ToolError(
-        `YouTube returned HTTP ${response.status}. Check channel permissions, API access and quota before retrying.`,
-      );
+      return send(url, init, chunk, true);
+    }
+    if (!response.ok && !(chunk && response.status === 308)) {
+      const rawBody = await readBoundedErrorBody(response);
+      throw new ToolError(formatYouTubeApiError(response.status, rawBody));
     }
     return response;
   }
