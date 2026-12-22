@@ -60,6 +60,13 @@ const OPTIONAL_ENVS = ["qa", "staging"] as const;
 /** Heads `main` accepts: promotions from env branches and Dependabot. */
 const MAIN_SOURCES = /^(?:dev|qa|staging|dependabot\/.+)$/;
 const isEnvBranch = (b: string): boolean => (ENV_BRANCHES as readonly string[]).includes(b);
+const POSITIVE_NUMERIC_ID = "^[1-9][0-9]{0,19}$";
+const WORKFLOW_PATTERN = "^[A-Za-z0-9._-]+$";
+const WORKFLOW_INPUT_KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
+const MAX_WORKFLOW_INPUTS = 25;
+const MAX_WORKFLOW_INPUT_VALUE_CHARS = 2000;
+const REPO_LIST_FIELDS =
+  "nameWithOwner,isPrivate,isArchived,description,primaryLanguage,defaultBranchRef,updatedAt,url";
 const branchRef = (desc = "Branch name.") =>
   str(desc, { pattern: "^[^\\s~^:?*\\[\\\\]+$", minLength: 1, maxLength: 255 });
 
@@ -195,21 +202,55 @@ export function assertBranchDeletable(
 
 export type MergeMethod = "squash" | "merge";
 
+export interface MergeMethodOptions {
+  hasPromotionBranches?: boolean | undefined;
+}
+
+async function branchExists(cli: Cli, repoSlug: string, branch: string): Promise<boolean> {
+  try {
+    await cli(["api", `repos/${repoSlug}/branches/${branch}`], { parse: "json" });
+    return true;
+  } catch (err) {
+    if (/\b404\b|not found|branch not found/i.test(errorMessage(err))) return false;
+    throw err;
+  }
+}
+
+/**
+ * Checks whether a repository has any GitOps promotion branch (`dev`, `qa`, or `staging`).
+ * Ignores HTTP 404 responses for missing branches and rethrows unexpected API errors.
+ */
+export async function hasPromotionBranches(cli: Cli, repoSlug: string): Promise<boolean> {
+  if (await branchExists(cli, repoSlug, "dev")) return true;
+  const [hasQa, hasStaging] = await Promise.all([
+    branchExists(cli, repoSlug, "qa"),
+    branchExists(cli, repoSlug, "staging"),
+  ]);
+  return hasQa || hasStaging;
+}
+
 /**
  * GitOps merge rules: features squash into `dev`; promotions into `main` use merge commits so
- * branches never diverge; `main` only accepts promotions and Dependabot.
+ * branches never diverge; `main` only accepts promotions and Dependabot when the repo has a
+ * `dev`, `qa`, or `staging` branch. Single-branch repositories without promotion branches allow
+ * squash-merging feature PRs directly into `main`.
  */
 export function mergeMethodFor(
   base: string,
   head: string,
   requested: MergeMethod | "auto",
+  options: MergeMethodOptions = {},
 ): MergeMethod {
+  const hasPromotions = options.hasPromotionBranches ?? true;
   if (base === "main" && !MAIN_SOURCES.test(head)) {
-    throw new ToolError(
-      `main only accepts pull requests from dev, qa, staging or dependabot/*; "${head}" must target dev.`,
-    );
+    if (hasPromotions) {
+      throw new ToolError(
+        `main only accepts pull requests from dev, qa, staging or dependabot/*; "${head}" must target dev.`,
+      );
+    }
+    return requested === "auto" ? "squash" : requested;
   }
-  const needsMerge = base === "main" || isEnvBranch(head);
+  const needsMerge = (base === "main" && hasPromotions) || isEnvBranch(head);
   if (needsMerge && requested === "squash") {
     throw new ToolError(
       `${head} → ${base} must use a merge commit; squashing would make the branches diverge.`,
@@ -217,6 +258,102 @@ export function mergeMethodFor(
   }
   if (needsMerge) return "merge";
   return requested === "auto" ? "squash" : requested;
+}
+
+export interface RawRepoListItem {
+  nameWithOwner?: string | undefined;
+  isPrivate?: boolean | undefined;
+  isArchived?: boolean | undefined;
+  description?: string | null | undefined;
+  primaryLanguage?: { name?: string | null | undefined } | null | undefined;
+  defaultBranchRef?: { name?: string | null | undefined } | null | undefined;
+  updatedAt?: string | undefined;
+  url?: string | undefined;
+}
+
+export interface CompactRepoItem {
+  nameWithOwner: string;
+  isPrivate: boolean;
+  isArchived: boolean;
+  description?: string;
+  primaryLanguage?: string;
+  defaultBranch?: string;
+  updatedAt: string;
+  url: string;
+}
+
+/** Filters repositories by optional case-insensitive substring on name/description and compacts fields. */
+export function filterAndFormatRepos(
+  items: readonly RawRepoListItem[],
+  query?: string,
+  maxItems = 50,
+): CompactRepoItem[] {
+  const needle = query?.trim().toLowerCase();
+  const matched = needle
+    ? items.filter((item) => {
+        const name = (item.nameWithOwner ?? "").toLowerCase();
+        const desc = (item.description ?? "").toLowerCase();
+        return name.includes(needle) || desc.includes(needle);
+      })
+    : items;
+  return matched.slice(0, maxItems).map((item) => {
+    const description = item.description?.trim();
+    const primaryLanguage = item.primaryLanguage?.name?.trim();
+    const defaultBranch = item.defaultBranchRef?.name?.trim();
+    return {
+      nameWithOwner: item.nameWithOwner ?? "",
+      isPrivate: Boolean(item.isPrivate),
+      isArchived: Boolean(item.isArchived),
+      ...(description ? { description: description.slice(0, 140) } : {}),
+      ...(primaryLanguage ? { primaryLanguage } : {}),
+      ...(defaultBranch ? { defaultBranch } : {}),
+      updatedAt: item.updatedAt ?? "",
+      url: item.url ?? "",
+    };
+  });
+}
+
+/** Validates workflow dispatch parameters and builds argument-array flags for `gh workflow run`. */
+export function buildWorkflowDispatchArgs(input: {
+  repo: string;
+  workflow: string;
+  ref?: string | undefined;
+  inputs?: Record<string, string> | undefined;
+}): { args: string[]; inputKeys: string[] } {
+  const workflow = notFlag(input.workflow, "workflow");
+  if (workflow.includes("..")) {
+    throw new ToolError('Workflow identifier must not contain "..".');
+  }
+  const args = ["workflow", "run", workflow, "--repo", notFlag(input.repo, "repo")];
+  if (input.ref !== undefined) {
+    const ref = notFlag(assertValidBranchName(input.ref), "ref");
+    args.push("--ref", ref);
+  }
+  const entries = Object.entries(input.inputs ?? {});
+  if (entries.length > MAX_WORKFLOW_INPUTS) {
+    throw new ToolError(`Workflow dispatch supports at most ${MAX_WORKFLOW_INPUTS} inputs.`);
+  }
+  const inputKeys: string[] = [];
+  for (const [key, value] of entries) {
+    if (!WORKFLOW_INPUT_KEY_RE.test(key)) {
+      throw new ToolError(
+        `Invalid workflow input key "${key}": use letters, digits, underscores, dots, or hyphens (1-64 chars, not starting with "-").`,
+      );
+    }
+    if (value.length > MAX_WORKFLOW_INPUT_VALUE_CHARS) {
+      throw new ToolError(
+        `Workflow input "${key}" exceeds ${MAX_WORKFLOW_INPUT_VALUE_CHARS} characters.`,
+      );
+    }
+    args.push("-f", `${key}=${value}`);
+    inputKeys.push(key);
+  }
+  return { args, inputKeys };
+}
+
+/** Builds the exact typed confirmation string for `github_repo_archive`. */
+export function repoArchiveConfirmFor(repoSlug: string, archived: boolean): string {
+  return `${archived ? "archive" : "unarchive"} ${repoSlug}`;
 }
 
 interface CheckRun {
@@ -762,6 +899,101 @@ export function sliceTailLog(raw: string, tailLines = 400, maxChars = 45_000): s
   return `[... omitted ${parts.join(" and ")} — showing tail ...]\n${text}`;
 }
 
+interface JobLogBucket {
+  name: string;
+  lines: string[];
+}
+
+function groupFailedLogJobs(raw: string): JobLogBucket[] {
+  const lines = raw.split(/\r?\n/);
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  const buckets = new Map<string, string[]>();
+  let currentJob: string | undefined;
+  let matchedJobLines = 0;
+
+  for (const line of lines) {
+    const firstTab = line.indexOf("\t");
+    const secondTab = firstTab > 0 ? line.indexOf("\t", firstTab + 1) : -1;
+    if (firstTab > 0 && secondTab > firstTab) {
+      const jobName = line.slice(0, firstTab).trim();
+      if (jobName) {
+        currentJob = jobName;
+        matchedJobLines += 1;
+        const existing = buckets.get(jobName);
+        if (existing) existing.push(line);
+        else buckets.set(jobName, [line]);
+        continue;
+      }
+    }
+    if (currentJob) {
+      buckets.get(currentJob)?.push(line);
+    }
+  }
+
+  if (matchedJobLines === 0 || buckets.size <= 1) return [];
+  return [...buckets.entries()].map(([name, jobLines]) => ({ name, lines: jobLines }));
+}
+
+function allocateWaterFill(needs: readonly number[], totalBudget: number, floor: number): number[] {
+  const allocations = new Array<number>(needs.length).fill(0);
+  const indexed = needs.map((need, index) => ({ need, index })).sort((a, b) => a.need - b.need);
+  let remaining = Math.max(0, totalBudget);
+  for (let i = 0; i < indexed.length; i += 1) {
+    const entry = indexed[i];
+    if (!entry) continue;
+    const left = indexed.length - i;
+    const share = Math.max(floor, Math.floor(remaining / left));
+    const granted = Math.min(entry.need, share);
+    allocations[entry.index] = granted;
+    remaining = Math.max(0, remaining - granted);
+  }
+  return allocations;
+}
+
+/**
+ * Preserves the failing tail of CI logs. When `gh run view --log-failed` contains multiple failed
+ * jobs (`<job>\t<step>\t<message>`), splits the line and character budgets across every failed job
+ * with per-job headers so one verbose matrix job cannot drown out another job's error.
+ */
+export function sliceFailedRunLogs(raw: string, tailLines = 400, maxChars = 45_000): string {
+  const jobs = groupFailedLogJobs(raw);
+  if (jobs.length <= 1) return sliceTailLog(raw, tailLines, maxChars);
+
+  const headers = jobs.map(
+    (job, idx) =>
+      `=== Failed job ${idx + 1}/${jobs.length}: ${job.name} (${job.lines.length} lines) ===`,
+  );
+  const separatorChars = Math.max(0, jobs.length - 1) * 2;
+  const headerChars = headers.reduce((sum, h) => sum + h.length + 1, 0);
+  const bannerReserve = jobs.length * 72;
+  const available = Math.max(0, maxChars - headerChars - separatorChars - bannerReserve);
+  const charFloor = Math.max(40, Math.min(120, Math.floor(available / jobs.length)));
+  const contentCharBudget = Math.max(jobs.length * charFloor, available);
+
+  const lineBudgets = allocateWaterFill(
+    jobs.map((j) => j.lines.length),
+    Math.max(jobs.length, tailLines),
+    1,
+  );
+  const charNeeds = jobs.map((j, idx) => {
+    const keptLines = lineBudgets[idx] ?? 1;
+    return j.lines.slice(-keptLines).join("\n").length;
+  });
+  const charBudgets = allocateWaterFill(charNeeds, contentCharBudget, charFloor);
+
+  const sections = jobs.map((job, idx) => {
+    const header = headers[idx] ?? `=== Failed job ${idx + 1}/${jobs.length}: ${job.name} ===`;
+    const sliced = sliceTailLog(
+      job.lines.join("\n"),
+      lineBudgets[idx] ?? 1,
+      charBudgets[idx] ?? charFloor,
+    );
+    return `${header}\n${sliced}`;
+  });
+  const combined = sections.join("\n\n");
+  return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+}
+
 /** Validates `source` is a local git repo root with `main` matching `repoSlug`, then pushes initial `main`. */
 export async function seedEmptyMain(repoSlug: string, source: string): Promise<void> {
   await prepareSeedSource(repoSlug, source);
@@ -787,6 +1019,43 @@ const tools = [
         "type",
         "html_url",
       ]),
+  }),
+  tool({
+    name: "github_repo_list",
+    title: "List repositories",
+    tier: "read",
+    description:
+      "Compact list of repositories for an owner (or the authenticated user) with visibility, archive, and substring filtering (up to 200 repos).",
+    input: obj({
+      owner: str("User or organization login; defaults to the authenticated user.", {
+        pattern: OWNER_PATTERN,
+      }),
+      visibility: oneOf(["public", "private", "internal"], "Filter by repository visibility."),
+      archived: bool("Filter by archive state (true: archived only, false: non-archived only)."),
+      query: str("Case-insensitive substring filter on repository name and description.", {
+        minLength: 1,
+        maxLength: 128,
+      }),
+      limit: limit(50, 200),
+    }),
+    scope: (a, pcfg) => {
+      const owners = pcfg.scope.owners ?? [];
+      if (owners.length && !a.owner) {
+        return `owner is required when providers.github.scope.owners is configured (${owners.join(", ")})`;
+      }
+      return a.owner ? checkOwner(a.owner, pcfg) : undefined;
+    },
+    run: async (a, { cli }) => {
+      const args = ["repo", "list"];
+      if (a.owner) args.push(notFlag(a.owner, "owner"));
+      args.push("--limit", String(a.query ? 200 : a.limit));
+      if (a.visibility) args.push("--visibility", a.visibility);
+      if (a.archived === true) args.push("--archived");
+      if (a.archived === false) args.push("--no-archived");
+      args.push("--json", REPO_LIST_FIELDS);
+      const repos = await cli<RawRepoListItem[]>(args, { parse: "json" });
+      return filterAndFormatRepos(Array.isArray(repos) ? repos : [], a.query, a.limit);
+    },
   }),
   tool({
     name: "github_repo_view",
@@ -949,11 +1218,14 @@ const tools = [
     title: "Failed job logs",
     tier: "read",
     description:
-      "Logs of the failed steps of a workflow run, preserving the failing tail so errors at the end of verbose CI logs stay visible. Use for CI triage.",
+      "Logs of failed steps in a workflow run or a single job (`jobId`). Splits the tail budget across failed jobs when multiple jobs fail so no verbose matrix job drowns out another.",
     input: obj(
       {
         repo,
         runId: str("Workflow run id.", { pattern: PATTERNS.numericId }),
+        jobId: str("Optional workflow job id to fetch logs for a specific failed job.", {
+          pattern: POSITIVE_NUMERIC_ID,
+        }),
         tailLines: int("Keep the last N lines of the failed log output.", {
           minimum: 1,
           maximum: 5000,
@@ -965,14 +1237,20 @@ const tools = [
           default: 45000,
         }),
       },
-      ["repo", "runId"],
+      ["repo"],
     ),
     scope: ownerScope,
     run: async (a, { cli }) => {
-      const raw = await cli(["run", "view", a.runId, "-R", a.repo, "--log-failed"], {
-        parse: "text",
-      });
-      return sliceTailLog(raw, a.tailLines, a.maxChars);
+      if (!a.runId && !a.jobId) {
+        throw new ToolError("Provide runId or jobId to fetch failed workflow logs.");
+      }
+      const args = a.jobId
+        ? ["run", "view", "--job", a.jobId, "-R", a.repo, "--log-failed"]
+        : ["run", "view", a.runId ?? "", "-R", a.repo, "--log-failed"];
+      const raw = await cli(args, { parse: "text" });
+      return a.jobId
+        ? sliceTailLog(raw, a.tailLines, a.maxChars)
+        : sliceFailedRunLogs(raw, a.tailLines, a.maxChars);
     },
   }),
   tool({
@@ -1192,6 +1470,53 @@ const tools = [
     },
   }),
   tool({
+    name: "github_pr_close",
+    title: "Close pull request",
+    tier: "write",
+    description:
+      "Close an open pull request without merging, optionally leaving a closing comment and deleting the head branch (never deletes environment branches).",
+    input: obj(
+      {
+        repo,
+        number,
+        comment: str("Optional closing comment (Markdown).", { minLength: 1, maxLength: 20000 }),
+        deleteBranch: bool(
+          "Delete the pull request head branch after closing (never deletes environment branches).",
+          false,
+        ),
+      },
+      ["repo", "number"],
+    ),
+    scope: ownerScope,
+    summarize: (a) =>
+      `${a.repo}#${a.number}: close PR${a.deleteBranch ? " and delete branch" : ""}${a.comment ? ` ("${a.comment.slice(0, 80)}")` : ""}`,
+    run: async (a, { cli }) => {
+      const n = String(a.number);
+      if (a.deleteBranch) {
+        const pr = await cli<{ headRefName: string }>(
+          ["pr", "view", n, "-R", a.repo, "--json", "headRefName"],
+          { parse: "json" },
+        );
+        if (isEnvBranch(pr.headRefName)) {
+          throw new ToolError(
+            `Refusing to delete protected environment branch "${pr.headRefName}" while closing ${a.repo}#${n}.`,
+          );
+        }
+      }
+      const args = ["pr", "close", n, "--repo", notFlag(a.repo, "repo")];
+      if (a.comment) args.push(`--comment=${a.comment}`);
+      if (a.deleteBranch) args.push("--delete-branch");
+      const output = (await cli(args, { parse: "text" })).trim();
+      return {
+        repo: a.repo,
+        number: a.number,
+        closed: true,
+        deleteBranch: Boolean(a.deleteBranch),
+        ...(output ? { output } : {}),
+      };
+    },
+  }),
+  tool({
     name: "github_issue_create",
     title: "Create issue",
     tier: "write",
@@ -1306,6 +1631,56 @@ const tools = [
       };
     },
   }),
+  tool({
+    name: "github_workflow_dispatch",
+    title: "Dispatch workflow run",
+    tier: "write",
+    description:
+      "Trigger a GitHub Actions workflow_dispatch event for a workflow file or numeric ID, with optional ref and string inputs.",
+    input: obj(
+      {
+        repo,
+        workflow: str("Workflow filename (e.g. 'deploy.yml') or numeric workflow ID.", {
+          minLength: 1,
+          maxLength: 128,
+          pattern: WORKFLOW_PATTERN,
+        }),
+        ref: branchRef("Branch or tag ref to run the workflow on (defaults to default branch)."),
+        inputs: dict(
+          "Optional workflow_dispatch string inputs (key/value pairs, max 25 entries, each value <= 2000 chars).",
+        ),
+      },
+      ["repo", "workflow"],
+    ),
+    scope: ownerScope,
+    summarize: (a) => {
+      const count = Object.keys(a.inputs ?? {}).length;
+      return `${a.repo}: dispatch ${a.workflow}${a.ref ? ` on ${a.ref}` : ""}${count ? ` (${count} input${count === 1 ? "" : "s"})` : ""}`;
+    },
+    run: async (a, { cli }) => {
+      const { args, inputKeys } = buildWorkflowDispatchArgs({
+        repo: a.repo,
+        workflow: a.workflow,
+        ref: a.ref,
+        inputs: a.inputs,
+      });
+      const output = (await cli(args, { parse: "text" })).trim();
+      const runMatch = /\/actions\/runs\/([0-9]+)/.exec(output);
+      return {
+        repo: a.repo,
+        workflow: a.workflow,
+        ...(a.ref ? { ref: a.ref } : {}),
+        ...(inputKeys.length ? { inputKeys } : {}),
+        ...(output ? { output } : {}),
+        ...(runMatch?.[1]
+          ? {
+              runId: runMatch[1],
+              watchCommand: `ops wait run ${a.repo} ${runMatch[1]} --settle 5`,
+            }
+          : {}),
+      };
+    },
+  }),
 
   tool({
     name: "github_project_item_add",
@@ -1336,7 +1711,7 @@ const tools = [
     title: "Merge pull request",
     tier: "write",
     description:
-      "Merge a pull request under the GitOps rules: all checks green, features squash into dev (and automatically open or refresh the `chore: release` `dev -> main` promote PR with a `main...dev` commit summary), promotions into main (from dev/qa/staging or dependabot/* only) use merge commits. Never bypasses protection (no --admin).",
+      "Merge a pull request under the GitOps rules: all checks green, features squash into dev (and automatically open or refresh the `chore: release` `dev -> main` promote PR with a `main...dev` commit summary), promotions into main (from dev/qa/staging or dependabot/* only) use merge commits. On single-branch repositories without dev/qa/staging, allows squash-merging a feature PR directly into main with typed confirmation (`OWNER/REPO#NUMBER`). Never bypasses protection (no --admin).",
     input: obj(
       {
         repo,
@@ -1347,6 +1722,10 @@ const tools = [
           "auto",
         ),
         deleteBranch: bool("Delete the head branch after merge (never env branches).", true),
+        confirm: str(
+          'Typed confirmation required when merging a non-promotion branch directly into main on a single-branch repository. Must equal "OWNER/REPO#NUMBER" after explicit user approval.',
+          { minLength: 1, maxLength: 200 },
+        ),
       },
       ["repo", "number"],
     ),
@@ -1378,7 +1757,19 @@ const tools = [
       if (pr.reviewDecision === "CHANGES_REQUESTED") {
         throw new ToolError(`${a.repo}#${n} has requested changes.`);
       }
-      const method = mergeMethodFor(pr.baseRefName, pr.headRefName, a.method);
+      const needsPromotionCheck = pr.baseRefName === "main" && !MAIN_SOURCES.test(pr.headRefName);
+      const hasPromotions = needsPromotionCheck ? await hasPromotionBranches(cli, a.repo) : true;
+      const method = mergeMethodFor(pr.baseRefName, pr.headRefName, a.method, {
+        hasPromotionBranches: hasPromotions,
+      });
+      if (needsPromotionCheck && !hasPromotions) {
+        const expectedConfirm = `${a.repo}#${n}`;
+        if (a.confirm !== expectedConfirm) {
+          throw new ToolError(
+            `Confirmation mismatch. Single-branch repository "${a.repo}" has no dev/qa/staging branch; re-run with confirm="${expectedConfirm}" only after the user explicitly approves merging "${pr.headRefName}" directly into main.`,
+          );
+        }
+      }
       // gh exits 1 when checks fail or none exist, and 8 when pending.
       const raw = await cli(["pr", "checks", n, "-R", a.repo, "--json", "name,bucket"], {
         okCodes: [0, 1, 8],
@@ -1409,7 +1800,7 @@ const tools = [
     title: "Enable or disable pull request auto-merge",
     tier: "write",
     description:
-      "Enable or disable GitHub server-side auto-merge on a pull request under GitOps rules (features squash into dev; promotions into main use merge commits; never uses --admin). When a repository lacks auto-merge or branch protection rules, fails cleanly and recommends `ops github pr-wait`.",
+      "Enable or disable GitHub server-side auto-merge on a pull request under GitOps rules (features squash into dev; promotions into main use merge commits; single-branch repos without dev/qa/staging allow squash into main with typed confirmation; never uses --admin). When a repository lacks auto-merge or branch protection rules, fails cleanly and recommends `ops github pr-wait`.",
     input: obj(
       {
         repo,
@@ -1421,6 +1812,10 @@ const tools = [
         ),
         deleteBranch: bool("Delete the head branch after merge (never env branches).", true),
         disable: bool("Disable previously enabled auto-merge instead of enabling it.", false),
+        confirm: str(
+          'Typed confirmation required when enabling auto-merge for a non-promotion branch directly into main on a single-branch repository. Must equal "OWNER/REPO#NUMBER" after explicit user approval.',
+          { minLength: 1, maxLength: 200 },
+        ),
       },
       ["repo", "number"],
     ),
@@ -1460,7 +1855,19 @@ const tools = [
       if (pr.reviewDecision === "CHANGES_REQUESTED") {
         throw new ToolError(`${a.repo}#${n} has requested changes.`);
       }
-      const method = mergeMethodFor(pr.baseRefName, pr.headRefName, a.method);
+      const needsPromotionCheck = pr.baseRefName === "main" && !MAIN_SOURCES.test(pr.headRefName);
+      const hasPromotions = needsPromotionCheck ? await hasPromotionBranches(cli, a.repo) : true;
+      const method = mergeMethodFor(pr.baseRefName, pr.headRefName, a.method, {
+        hasPromotionBranches: hasPromotions,
+      });
+      if (needsPromotionCheck && !hasPromotions) {
+        const expectedConfirm = `${a.repo}#${n}`;
+        if (a.confirm !== expectedConfirm) {
+          throw new ToolError(
+            `Confirmation mismatch. Single-branch repository "${a.repo}" has no dev/qa/staging branch; re-run with confirm="${expectedConfirm}" only after the user explicitly approves merging "${pr.headRefName}" directly into main.`,
+          );
+        }
+      }
       const args = [
         "pr",
         "merge",
@@ -1887,6 +2294,44 @@ const tools = [
   }),
 
   tool({
+    name: "github_repo_archive",
+    title: "Archive or unarchive repository",
+    tier: "write",
+    description:
+      'Archive (default) or unarchive a GitHub repository. Requires explicit user approval and typed confirm matching "archive OWNER/REPO" or "unarchive OWNER/REPO".',
+    input: obj(
+      {
+        repo,
+        archived: bool("Archive (true) or unarchive (false) the repository.", true),
+        confirm: str(
+          'Typed confirmation. Must equal "archive OWNER/REPO" (or "unarchive OWNER/REPO" when archived is false) after explicit user approval.',
+          { minLength: 1, maxLength: 200 },
+        ),
+      },
+      ["repo", "confirm"],
+    ),
+    scope: ownerScope,
+    summarize: (a) => `${a.repo}: ${a.archived === false ? "unarchive" : "archive"} repository`,
+    run: async (a, { cli }) => {
+      const expectedConfirm = repoArchiveConfirmFor(a.repo, a.archived);
+      if (a.confirm !== expectedConfirm) {
+        throw new ToolError(
+          `Confirmation mismatch. Re-run with confirm="${expectedConfirm}" only after the user explicitly approves this exact target.`,
+        );
+      }
+      const action = a.archived ? "archive" : "unarchive";
+      const output = (
+        await cli(["repo", action, notFlag(a.repo, "repo"), "--yes"], { parse: "text" })
+      ).trim();
+      return {
+        repo: a.repo,
+        archived: a.archived,
+        ...(output ? { output } : {}),
+      };
+    },
+  }),
+
+  tool({
     name: "github_branch_delete",
     title: "Delete merged remote branch",
     tier: "write",
@@ -2167,7 +2612,7 @@ const shellRules: ShellRule[] = [
     decision: "deny",
     re: new RegExp(`${gh}(pr|issue|run|workflow|repo|release|search|project|api)(?=\\s|$)`, "i"),
     reason:
-      "Use ops-github MCP tools instead of raw `gh` (`github_pr_list`, `github_pr_view`, `github_pr_checks`, `github_pr_create`, `github_pr_edit`, `github_pr_comment`, `github_pr_merge`, `github_pr_auto_merge`, `github_issue_*`, `github_run_*`, `github_repo_*`, `github_release_*`, `github_search_code`, `github_project_*`, `github_api_get`), or `ops github pr-wait <owner/repo>#<n>` for event-driven CI waiting. Keep `gh auth`, `gh --version`/`--help`, and `gh secret|variable` for setup and secrets.",
+      "Use ops-github MCP tools instead of raw `gh` (`github_pr_list`, `github_pr_view`, `github_pr_checks`, `github_pr_create`, `github_pr_edit`, `github_pr_close`, `github_pr_comment`, `github_pr_merge`, `github_pr_auto_merge`, `github_issue_*`, `github_run_*`, `github_workflow_dispatch`, `github_repo_*`, `github_release_*`, `github_search_code`, `github_project_*`, `github_api_get`), or `ops github pr-wait <owner/repo>#<n>` for event-driven CI waiting. Keep `gh auth`, `gh --version`/`--help`, and `gh secret|variable` for setup and secrets.",
   },
   {
     id: "gh-secret",

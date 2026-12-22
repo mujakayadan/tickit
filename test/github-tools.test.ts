@@ -1,0 +1,604 @@
+import assert from "node:assert/strict";
+import { describe, it } from "vitest";
+import { deepMerge, loadConfig } from "../packages/core/config.ts";
+import { callTool, toolsForTier } from "../packages/core/mcp-server.ts";
+import type { Cli, ToolContext } from "../packages/core/types.ts";
+import github, {
+  buildWorkflowDispatchArgs,
+  filterAndFormatRepos,
+  hasPromotionBranches,
+  mergeMethodFor,
+  repoArchiveConfirmFor,
+  sliceFailedRunLogs,
+} from "../plugins/ops-github/provider.ts";
+
+function findTool(name: string) {
+  const found = github.tools.find((t) => t.name === name);
+  assert.ok(found, `missing tool ${name}`);
+  return found;
+}
+
+describe("github_repo_archive", () => {
+  it("builds typed archive and unarchive confirmations", () => {
+    assert.equal(repoArchiveConfirmFor("acme/app", true), "archive acme/app");
+    assert.equal(repoArchiveConfirmFor("acme/app", false), "unarchive acme/app");
+  });
+
+  it("archives and unarchives via argument arrays only after typed confirmation", async () => {
+    const tool = findTool("github_repo_archive");
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      return "✓ Archived repository acme/app\n";
+    }) as unknown as Cli;
+
+    await assert.rejects(
+      async () =>
+        tool.run({ repo: "acme/app", archived: true, confirm: "wrong" }, {
+          cli,
+        } as unknown as ToolContext),
+      /Confirmation mismatch.*archive acme\/app/,
+    );
+    assert.equal(calls.length, 0);
+
+    await assert.rejects(
+      async () =>
+        tool.run({ repo: "acme/app", archived: false, confirm: "archive acme/app" }, {
+          cli,
+        } as unknown as ToolContext),
+      /Confirmation mismatch.*unarchive acme\/app/,
+    );
+    assert.equal(calls.length, 0);
+
+    const archived = await tool.run(
+      { repo: "acme/app", archived: true, confirm: "archive acme/app" },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(archived, {
+      repo: "acme/app",
+      archived: true,
+      output: "✓ Archived repository acme/app",
+    });
+    assert.deepEqual(calls[0], ["repo", "archive", "acme/app", "--yes"]);
+
+    calls.length = 0;
+    const unarchived = await tool.run(
+      { repo: "acme/app", archived: false, confirm: "unarchive acme/app" },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(unarchived, {
+      repo: "acme/app",
+      archived: false,
+      output: "✓ Archived repository acme/app",
+    });
+    assert.deepEqual(calls[0], ["repo", "unarchive", "acme/app", "--yes"]);
+  });
+
+  it("enforces owner scope inside callTool", async () => {
+    const cfg = deepMerge(loadConfig(), {
+      providers: { github: { scope: { owners: ["acme"] } } },
+    });
+    const tools = toolsForTier(github, "write", cfg);
+    await assert.rejects(
+      () =>
+        callTool(
+          github,
+          tools,
+          "github_repo_archive",
+          { repo: "other/app", confirm: "archive other/app" },
+          cfg,
+        ),
+      /Scope policy: owner "other" is not in/,
+    );
+  });
+});
+
+describe("github_pr_merge single-branch main support", () => {
+  it("detects promotion branches and fails closed on non-404 errors", async () => {
+    const devCalls: string[][] = [];
+    const withDev = (async (args: string[]) => {
+      devCalls.push(args);
+      if (args[1] === "repos/acme/app/branches/dev") return { name: "dev" };
+      throw new Error("gh: Not Found (HTTP 404)");
+    }) as unknown as Cli;
+    assert.equal(await hasPromotionBranches(withDev, "acme/app"), true);
+    assert.equal(devCalls.length, 1);
+
+    const withStaging = (async (args: string[]) => {
+      if (args[1] === "repos/acme/app/branches/staging") return { name: "staging" };
+      throw new Error("gh: Not Found (HTTP 404)");
+    }) as unknown as Cli;
+    assert.equal(await hasPromotionBranches(withStaging, "acme/app"), true);
+
+    const singleBranch = (async () => {
+      throw new Error("gh: Not Found (HTTP 404)");
+    }) as unknown as Cli;
+    assert.equal(await hasPromotionBranches(singleBranch, "acme/app"), false);
+
+    const apiFailure = (async () => {
+      throw new Error("gh: Internal Server Error (HTTP 500)");
+    }) as unknown as Cli;
+    await assert.rejects(() => hasPromotionBranches(apiFailure, "acme/app"), /HTTP 500/);
+  });
+
+  it("allows squash into main in mergeMethodFor only when no promotion branches exist", () => {
+    assert.throws(
+      () => mergeMethodFor("main", "alice/feat/login", "auto", { hasPromotionBranches: true }),
+      /must target dev/,
+    );
+    assert.equal(
+      mergeMethodFor("main", "alice/feat/login", "auto", { hasPromotionBranches: false }),
+      "squash",
+    );
+    assert.equal(
+      mergeMethodFor("main", "alice/feat/login", "squash", { hasPromotionBranches: false }),
+      "squash",
+    );
+    assert.equal(
+      mergeMethodFor("main", "alice/feat/login", "merge", { hasPromotionBranches: false }),
+      "merge",
+    );
+  });
+
+  it("blocks feature->main when dev exists and allows typed-confirmed squash on single-branch repos", async () => {
+    const tool = findTool("github_pr_merge");
+    let repoHasDev = true;
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "pr" && args[1] === "view") {
+        return {
+          baseRefName: "main",
+          headRefName: "alice/feat/solo",
+          headRefOid: "abc1234",
+          isDraft: false,
+          state: "OPEN",
+          reviewDecision: "",
+        };
+      }
+      if (args[0] === "api" && args[1]?.startsWith("repos/acme/solo/branches/")) {
+        if (repoHasDev && args[1].endsWith("/dev")) return { name: "dev" };
+        throw new Error("gh: Not Found (HTTP 404)");
+      }
+      if (args[0] === "pr" && args[1] === "checks") {
+        return JSON.stringify([{ name: "ci", bucket: "pass" }]);
+      }
+      if (args[0] === "pr" && args[1] === "merge") {
+        return "Merged pull request #42";
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    // With dev present, guardrail stays intact even if confirm is passed.
+    await assert.rejects(
+      async () =>
+        tool.run(
+          {
+            repo: "acme/solo",
+            number: 42,
+            method: "auto",
+            deleteBranch: true,
+            confirm: "acme/solo#42",
+          },
+          { cli } as unknown as ToolContext,
+        ),
+      /must target dev/,
+    );
+
+    // Without dev/qa/staging, missing confirmation fails cleanly with the required token.
+    repoHasDev = false;
+    calls.length = 0;
+    await assert.rejects(
+      async () =>
+        tool.run({ repo: "acme/solo", number: 42, method: "auto", deleteBranch: true }, {
+          cli,
+        } as unknown as ToolContext),
+      /Confirmation mismatch.*acme\/solo#42/,
+    );
+    assert.equal(
+      calls.some((c) => c[0] === "pr" && c[1] === "merge"),
+      false,
+    );
+
+    // With exact typed confirmation, squash-merges into main without ensurePromotePr.
+    calls.length = 0;
+    const merged = await tool.run(
+      {
+        repo: "acme/solo",
+        number: 42,
+        method: "auto",
+        deleteBranch: true,
+        confirm: "acme/solo#42",
+      },
+      { cli } as unknown as ToolContext,
+    );
+    assert.equal(merged, "Merged pull request #42");
+    const mergeCall = calls.find((c) => c[0] === "pr" && c[1] === "merge");
+    assert.deepEqual(mergeCall, [
+      "pr",
+      "merge",
+      "42",
+      "-R",
+      "acme/solo",
+      "--squash",
+      "--match-head-commit",
+      "abc1234",
+      "--delete-branch",
+    ]);
+  });
+
+  it("applies the same single-branch main rule and typed confirmation to github_pr_auto_merge", async () => {
+    const tool = findTool("github_pr_auto_merge");
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "pr" && args[1] === "view") {
+        return {
+          baseRefName: "main",
+          headRefName: "alice/feat/solo",
+          headRefOid: "def5678",
+          isDraft: false,
+          state: "OPEN",
+          reviewDecision: "",
+        };
+      }
+      if (args[0] === "api" && args[1]?.startsWith("repos/acme/solo/branches/")) {
+        throw new Error("gh: Not Found (HTTP 404)");
+      }
+      if (args[0] === "pr" && args[1] === "merge") {
+        return "Auto-merge enabled";
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    await assert.rejects(
+      async () =>
+        tool.run(
+          { repo: "acme/solo", number: 7, method: "auto", deleteBranch: true, disable: false },
+          { cli } as unknown as ToolContext,
+        ),
+      /Confirmation mismatch.*acme\/solo#7/,
+    );
+
+    const enabled = await tool.run(
+      {
+        repo: "acme/solo",
+        number: 7,
+        method: "auto",
+        deleteBranch: true,
+        disable: false,
+        confirm: "acme/solo#7",
+      },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(enabled, {
+      enabled: true,
+      repo: "acme/solo",
+      number: 7,
+      method: "squash",
+      output: "Auto-merge enabled",
+    });
+    assert.ok(calls.some((c) => c.includes("--auto") && c.includes("--squash")));
+  });
+});
+
+describe("github_workflow_dispatch", () => {
+  it("validates workflow, ref, and bounded inputs and emits -f argument arrays", () => {
+    const built = buildWorkflowDispatchArgs({
+      repo: "acme/app",
+      workflow: "deploy.yml",
+      ref: "main",
+      inputs: { env: "staging", target: "@literal-value" },
+    });
+    assert.deepEqual(built, {
+      args: [
+        "workflow",
+        "run",
+        "deploy.yml",
+        "--repo",
+        "acme/app",
+        "--ref",
+        "main",
+        "-f",
+        "env=staging",
+        "-f",
+        "target=@literal-value",
+      ],
+      inputKeys: ["env", "target"],
+    });
+
+    assert.throws(
+      () => buildWorkflowDispatchArgs({ repo: "acme/app", workflow: "--help" }),
+      /must not start with/,
+    );
+    assert.throws(
+      () => buildWorkflowDispatchArgs({ repo: "acme/app", workflow: "ci..yml" }),
+      /must not contain/,
+    );
+    assert.throws(
+      () =>
+        buildWorkflowDispatchArgs({ repo: "acme/app", workflow: "ci.yml", ref: "refs/heads/main" }),
+      /Invalid branch name/,
+    );
+    assert.throws(
+      () =>
+        buildWorkflowDispatchArgs({
+          repo: "acme/app",
+          workflow: "ci.yml",
+          inputs: { "-bad": "1" },
+        }),
+      /Invalid workflow input key/,
+    );
+    assert.throws(
+      () =>
+        buildWorkflowDispatchArgs({
+          repo: "acme/app",
+          workflow: "ci.yml",
+          inputs: { note: "x".repeat(2001) },
+        }),
+      /exceeds 2000 characters/,
+    );
+    const tooMany = Object.fromEntries(Array.from({ length: 26 }, (_, i) => [`k${i}`, "v"]));
+    assert.throws(
+      () => buildWorkflowDispatchArgs({ repo: "acme/app", workflow: "ci.yml", inputs: tooMany }),
+      /at most 25 inputs/,
+    );
+  });
+
+  it("dispatches a workflow run and surfaces watchCommand when gh returns a run URL", async () => {
+    const tool = findTool("github_workflow_dispatch");
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      return "✓ Created workflow_dispatch event for deploy.yml at main\nhttps://github.com/acme/app/actions/runs/555666777\n";
+    }) as unknown as Cli;
+
+    const result = await tool.run(
+      {
+        repo: "acme/app",
+        workflow: "deploy.yml",
+        ref: "main",
+        inputs: { environment: "staging" },
+      },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(calls[0], [
+      "workflow",
+      "run",
+      "deploy.yml",
+      "--repo",
+      "acme/app",
+      "--ref",
+      "main",
+      "-f",
+      "environment=staging",
+    ]);
+    assert.deepEqual(result, {
+      repo: "acme/app",
+      workflow: "deploy.yml",
+      ref: "main",
+      inputKeys: ["environment"],
+      output:
+        "✓ Created workflow_dispatch event for deploy.yml at main\nhttps://github.com/acme/app/actions/runs/555666777",
+      runId: "555666777",
+      watchCommand: "ops wait run acme/app 555666777 --settle 5",
+    });
+  });
+});
+
+describe("github_run_failed_logs jobId and multi-job tail split", () => {
+  it("splits tail line and char budgets across multiple failed jobs without drowning short jobs", () => {
+    const jobA = [
+      "lint (ubuntu-latest)\tRun biome\t2026-01-01T00:00:01Z src/app.ts:12 lint/style error",
+      "lint (ubuntu-latest)\tRun biome\t2026-01-01T00:00:02Z LINT_ROOT_CAUSE_ERR",
+    ];
+    const jobB = Array.from(
+      { length: 600 },
+      (_, i) =>
+        `test (windows-latest)\tRun vitest\t2026-01-01T00:00:03Z verbose-noise-${i} ${"x".repeat(40)}`,
+    );
+    jobB.push("test (windows-latest)\tRun vitest\t2026-01-01T00:00:04Z WINDOWS_FINAL_FAILURE");
+
+    const out = sliceFailedRunLogs([...jobA, ...jobB].join("\n"), 40, 2000);
+    assert.ok(out.length <= 2000, `expected <= 2000 chars, got ${out.length}`);
+    assert.ok(out.includes("=== Failed job 1/2: lint (ubuntu-latest) (2 lines) ==="));
+    assert.ok(out.includes("LINT_ROOT_CAUSE_ERR"));
+    assert.ok(out.includes("=== Failed job 2/2: test (windows-latest) (601 lines) ==="));
+    assert.ok(out.includes("WINDOWS_FINAL_FAILURE"));
+  });
+
+  it("passes --job when jobId is provided and falls back to runId otherwise", async () => {
+    const tool = findTool("github_run_failed_logs");
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      return "build\tTest\t2026-01-01T00:00:01Z FAIL src/x.test.ts\n";
+    }) as unknown as Cli;
+
+    await tool.run({ repo: "acme/app", jobId: "987654321", tailLines: 200, maxChars: 10000 }, {
+      cli,
+    } as unknown as ToolContext);
+    assert.deepEqual(calls[0], [
+      "run",
+      "view",
+      "--job",
+      "987654321",
+      "-R",
+      "acme/app",
+      "--log-failed",
+    ]);
+
+    calls.length = 0;
+    await tool.run({ repo: "acme/app", runId: "123456", tailLines: 200, maxChars: 10000 }, {
+      cli,
+    } as unknown as ToolContext);
+    assert.deepEqual(calls[0], ["run", "view", "123456", "-R", "acme/app", "--log-failed"]);
+
+    await assert.rejects(
+      async () =>
+        tool.run({ repo: "acme/app", tailLines: 200, maxChars: 10000 }, {
+          cli,
+        } as unknown as ToolContext),
+      /runId or jobId/,
+    );
+  });
+});
+
+describe("github_repo_list", () => {
+  it("filters case-insensitively by query and compacts 200 repos under maxOutputChars", () => {
+    const sample = Array.from({ length: 200 }, (_, i) => ({
+      nameWithOwner: `acme/service-${i}`,
+      isPrivate: i % 2 === 0,
+      isArchived: i === 5,
+      description: i === 42 ? "Canonical Tickit CLI" : `Service repository #${i}`,
+      primaryLanguage: { name: "TypeScript" },
+      defaultBranchRef: { name: "main" },
+      updatedAt: "2026-04-01T12:00:00Z",
+      url: `https://github.com/acme/service-${i}`,
+    }));
+
+    const all = filterAndFormatRepos(sample, undefined, 200);
+    assert.equal(all.length, 200);
+    assert.ok(JSON.stringify(all, null, 2).length < 60_000);
+    assert.equal(all[0]?.primaryLanguage, "TypeScript");
+    assert.equal(all[0]?.defaultBranch, "main");
+
+    const matched = filterAndFormatRepos(sample, "tickit", 50);
+    assert.equal(matched.length, 1);
+    assert.equal(matched[0]?.nameWithOwner, "acme/service-42");
+  });
+
+  it("builds gh repo list flags and enforces owner scope", async () => {
+    const tool = findTool("github_repo_list");
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      return [
+        {
+          nameWithOwner: "acme/alpha",
+          isPrivate: true,
+          isArchived: false,
+          description: "Alpha service",
+          primaryLanguage: { name: "Go" },
+          defaultBranchRef: { name: "main" },
+          updatedAt: "2026-04-01T00:00:00Z",
+          url: "https://github.com/acme/alpha",
+        },
+        {
+          nameWithOwner: "acme/beta",
+          isPrivate: true,
+          isArchived: false,
+          description: "Beta service",
+          primaryLanguage: { name: "Rust" },
+          defaultBranchRef: { name: "main" },
+          updatedAt: "2026-04-01T00:00:00Z",
+          url: "https://github.com/acme/beta",
+        },
+      ];
+    }) as unknown as Cli;
+
+    const out = await tool.run(
+      { owner: "acme", visibility: "private", archived: false, query: "beta", limit: 10 },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(calls[0], [
+      "repo",
+      "list",
+      "acme",
+      "--limit",
+      "200",
+      "--visibility",
+      "private",
+      "--no-archived",
+      "--json",
+      "nameWithOwner,isPrivate,isArchived,description,primaryLanguage,defaultBranchRef,updatedAt,url",
+    ]);
+    assert.deepEqual(out, [
+      {
+        nameWithOwner: "acme/beta",
+        isPrivate: true,
+        isArchived: false,
+        description: "Beta service",
+        primaryLanguage: "Rust",
+        defaultBranch: "main",
+        updatedAt: "2026-04-01T00:00:00Z",
+        url: "https://github.com/acme/beta",
+      },
+    ]);
+
+    const cfg = deepMerge(loadConfig(), {
+      providers: { github: { scope: { owners: ["acme"] } } },
+    });
+    const tools = toolsForTier(github, "read", cfg);
+    await assert.rejects(
+      () => callTool(github, tools, "github_repo_list", {}, cfg),
+      /Scope policy: owner is required/,
+    );
+    await assert.rejects(
+      () => callTool(github, tools, "github_repo_list", { owner: "other" }, cfg),
+      /Scope policy: owner "other" is not in/,
+    );
+  });
+});
+
+describe("github_pr_close", () => {
+  it("closes a PR with optional comment and protects environment branches on deleteBranch", async () => {
+    const tool = findTool("github_pr_close");
+    const calls: string[][] = [];
+    let headRefName = "alice/feat/old";
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "pr" && args[1] === "view") return { headRefName };
+      if (args[0] === "pr" && args[1] === "close") return "✓ Closed pull request acme/app#12\n";
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const simple = await tool.run(
+      { repo: "acme/app", number: 12, comment: "- Superseded by #15", deleteBranch: false },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(simple, {
+      repo: "acme/app",
+      number: 12,
+      closed: true,
+      deleteBranch: false,
+      output: "✓ Closed pull request acme/app#12",
+    });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0], [
+      "pr",
+      "close",
+      "12",
+      "--repo",
+      "acme/app",
+      "--comment=- Superseded by #15",
+    ]);
+
+    calls.length = 0;
+    const withDelete = await tool.run({ repo: "acme/app", number: 12, deleteBranch: true }, {
+      cli,
+    } as unknown as ToolContext);
+    assert.deepEqual(withDelete, {
+      repo: "acme/app",
+      number: 12,
+      closed: true,
+      deleteBranch: true,
+      output: "✓ Closed pull request acme/app#12",
+    });
+    assert.deepEqual(calls[1], ["pr", "close", "12", "--repo", "acme/app", "--delete-branch"]);
+
+    calls.length = 0;
+    headRefName = "dev";
+    await assert.rejects(
+      async () =>
+        tool.run({ repo: "acme/app", number: 12, deleteBranch: true }, {
+          cli,
+        } as unknown as ToolContext),
+      /protected environment branch "dev"/,
+    );
+    assert.equal(
+      calls.some((c) => c[0] === "pr" && c[1] === "close"),
+      false,
+    );
+  });
+});
