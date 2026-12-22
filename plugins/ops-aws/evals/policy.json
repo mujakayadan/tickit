@@ -124,5 +124,61 @@
     "expect": {
       "decision": "allow"
     }
+  },
+  {
+    "name": "cloudfront distributions read allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-aws-read",
+      "mcpTool": "aws_cloudfront_distributions",
+      "toolInput": "{}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "cloudfront function upsert asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-aws-write",
+      "mcpTool": "aws_cloudfront_function_upsert",
+      "toolInput": "{\"name\":\"edge-rewrite\",\"code\":\"function handler(e){return e.request;}\",\"confirm\":\"upsert:edge-rewrite\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "cloudfront invalidation create asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-aws-write",
+      "mcpTool": "aws_cloudfront_invalidation_create",
+      "toolInput": "{\"distributionId\":\"E1234567890ABC\",\"paths\":[\"/*\"],\"confirm\":\"invalidate:E1234567890ABC\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "cloudfront publish-function shell asks",
+    "event": "beforeShell",
+    "input": {
+      "command": "aws cloudfront publish-function --name edge-rewrite --if-match ETVPDKIKX0DER"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "cloudfront create-invalidation shell asks",
+    "event": "beforeShell",
+    "input": {
+      "command": "aws cloudfront create-invalidation --distribution-id E1234567890ABC --paths '/*'"
+    },
+    "expect": {
+      "decision": "ask"
+    }
   }
 ]
