@@ -24,6 +24,18 @@
     }
   },
   {
+    "name": "repo list read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-read",
+      "mcpTool": "github_repo_list",
+      "toolInput": "{\"owner\":\"acme\",\"limit\":100}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
     "name": "write tool asks",
     "event": "beforeMcp",
     "input": {
@@ -126,6 +138,42 @@
       "mcpServer": "ops-github-write",
       "mcpTool": "github_branch_delete",
       "toolInput": "{\"repo\":\"acme/app\",\"branch\":\"master\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "pr close asks for approval",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-write",
+      "mcpTool": "github_pr_close",
+      "toolInput": "{\"repo\":\"acme/app\",\"number\":7}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "workflow dispatch asks for approval",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-write",
+      "mcpTool": "github_workflow_dispatch",
+      "toolInput": "{\"repo\":\"acme/app\",\"workflow\":\"deploy.yml\",\"ref\":\"main\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "repo archive asks for approval",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-write",
+      "mcpTool": "github_repo_archive",
+      "toolInput": "{\"repo\":\"acme/app\",\"archived\":true,\"confirm\":\"archive acme/app\"}"
     },
     "expect": {
       "decision": "ask"
@@ -255,6 +303,45 @@
     "event": "beforeShell",
     "input": {
       "command": "gh pr list --state open"
+    },
+    "expect": {
+      "decision": "deny"
+    },
+    "match": {
+      "agentMessage": "ops-github MCP"
+    }
+  },
+  {
+    "name": "gh workflow run denied and redirected to MCP",
+    "event": "beforeShell",
+    "input": {
+      "command": "gh workflow run deploy.yml --repo acme/app"
+    },
+    "expect": {
+      "decision": "deny"
+    },
+    "match": {
+      "agentMessage": "ops-github MCP"
+    }
+  },
+  {
+    "name": "gh repo archive denied and redirected to MCP",
+    "event": "beforeShell",
+    "input": {
+      "command": "gh repo archive acme/app --yes"
+    },
+    "expect": {
+      "decision": "deny"
+    },
+    "match": {
+      "agentMessage": "ops-github MCP"
+    }
+  },
+  {
+    "name": "gh pr close denied and redirected to MCP",
+    "event": "beforeShell",
+    "input": {
+      "command": "gh pr close 7 --repo acme/app"
     },
     "expect": {
       "decision": "deny"
