@@ -1,9 +1,27 @@
 import { loadAccount } from "./account.ts";
-import { bool, list, obj, oneOf, str, tool } from "./lib/core/schema-helpers.ts";
+import { bool, list, obj, oneOf, str, ToolError, tool } from "./lib/core/schema-helpers.ts";
 import type { Provider } from "./lib/core/types.ts";
 import { route, TASKS } from "./route.ts";
 
-const MODEL = "^[A-Za-z0-9][A-Za-z0-9._:+-]{0,80}$";
+export const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,80}$/;
+
+/** Strictly validate a model or subagent slug identifier with an actionable format error. */
+export function assertValidModelIdentifier(
+  value: string,
+  field: string,
+  kind: "subagent" | "model",
+): void {
+  if (MODEL_ID_RE.test(value)) return;
+  const shown = value.length > 60 ? `${value.slice(0, 60)}…` : value;
+  if (kind === "subagent") {
+    throw new ToolError(
+      `Invalid ${field} "${shown}": expected kebab-case subagent or model slug like 'evp-rd', 'code-reviewer', or 'grok-4.7-high-fast' (letters, digits, hyphens, underscores, '.', ':', '+'; starting with a letter or digit, max 81 chars), not display names.`,
+    );
+  }
+  throw new ToolError(
+    `Invalid ${field} "${shown}": expected model slug like 'grok-4.7' or 'claude-opus-5-5' (letters, digits, hyphens, underscores, '.', ':', '+'; starting with a letter or digit, max 81 chars), not display names.`,
+  );
+}
 
 const tools = [
   tool({
@@ -32,21 +50,32 @@ const tools = [
     title: "Choose model and effort",
     tier: "read",
     description:
-      "Choose the model, effort and subagent id for one task from the account's plan and remaining included usage. routine and parallel work use Composer 2.5. Implementation uses Grok 4.7 at medium effort. Hard work, and frontier work that stays on Grok, raise effort only on Premium and above while more than 40% of the included pool remains. Fast mode is always off; a high-effort subagent id may still be the high-fast slug when that is the only high id allowed. A named third-party model bills from credit only when the CLI lists a third-party model. A missing model list stays on an included model. `taskModel` is null when the subagent should inherit the chat model. Pass the session's subagent allowlist as `subagents`. Reuses the account read for 30 seconds.",
+      "Choose the model, effort and subagent id for one task from the account's plan and remaining included usage. routine and parallel work use Composer 2.5. Implementation uses Grok 4.7 at medium effort. Hard work, and frontier work that stays on Grok, raise effort only on Premium and above while more than 40% of the included pool remains. Fast mode is always off; a high-effort subagent id may still be the high-fast slug when that is the only high id allowed. A named third-party model bills from credit only when the CLI lists a third-party model. A missing model list stays on an included model. `taskModel` is null when the subagent should inherit the chat model. Pass the session's subagent allowlist as slug ids in `subagents` (not display names). Reuses the account read for 30 seconds.",
     input: obj(
       {
         task: oneOf(TASKS, "How heavy the work is."),
         subagents: list(
-          str("Subagent model id this session is allowed to launch.", { pattern: MODEL }),
-          "Subagent model ids from this session's allowlist.",
+          str(
+            "Subagent or model slug id (e.g. 'grok-4.7-high-fast', 'evp-rd', 'code-reviewer'; letters, digits, hyphens/underscores, '.', ':', '+'; no spaces).",
+          ),
+          "Subagent model/allowlist slug ids from this session (not display names).",
           { maxItems: 30 },
         ),
-        prefer: str("Model the user named.", { pattern: MODEL }),
+        prefer: str("Model slug the user named (e.g. 'grok-4.7', 'claude-opus-5-5'; no spaces)."),
         longContext: bool("The task needs more than the 256k window.", false),
       },
       ["task"],
     ),
-    run: async (a) => route({ ...a, account: await loadAccount(), subagents: a.subagents ?? [] }),
+    run: async (a) => {
+      const subagents = a.subagents ?? [];
+      for (let i = 0; i < subagents.length; i += 1) {
+        assertValidModelIdentifier(subagents[i] ?? "", `subagents[${i}]`, "subagent");
+      }
+      if (a.prefer !== undefined) {
+        assertValidModelIdentifier(a.prefer, "prefer", "model");
+      }
+      return route({ ...a, account: await loadAccount(), subagents });
+    },
   }),
 ];
 

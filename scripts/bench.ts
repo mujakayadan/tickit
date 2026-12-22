@@ -4,7 +4,11 @@ import { join } from "node:path";
 import { resolveBinary } from "../packages/core/cli.ts";
 import { SERVE_ORIGIN, serveToken, serveTokenPath } from "../packages/core/suite.ts";
 import { PLUGINS_DIR, REPO_ROOT } from "./lib.ts";
-import { routerMetricsPath } from "./serve-client.ts";
+import {
+  formatHubUnavailableError,
+  isHubConnectionRefused,
+  routerMetricsPath,
+} from "./serve-client.ts";
 
 export interface BenchCase {
   id: string;
@@ -221,19 +225,27 @@ async function routeViaLiveHub(
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (token) headers.authorization = `Bearer ${token}`;
   const t0 = performance.now();
-  const res = await fetch(`${SERVE_ORIGIN}/route`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      query,
-      skillMode,
-      includeWrite,
-      includePrivileged,
-      topKExperts: 3,
-      topKTools: 8,
-    }),
-    signal: AbortSignal.timeout(15_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${SERVE_ORIGIN}/route`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        query,
+        skillMode,
+        includeWrite,
+        includePrivileged,
+        topKExperts: 3,
+        topKTools: 8,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    if (isHubConnectionRefused(err)) {
+      throw new Error(formatHubUnavailableError("POST /route"), { cause: err });
+    }
+    throw err;
+  }
   const wallMs = performance.now() - t0;
   if (!res.ok) {
     throw new Error(`Live hub POST /route failed with HTTP ${res.status}`);

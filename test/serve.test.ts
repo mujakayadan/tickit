@@ -7,7 +7,9 @@ import type { Provider } from "../packages/core/types.ts";
 import defaultHubBuilder, { buildHubHandlers } from "../scripts/hub.ts";
 import { PLUGINS_DIR, providerPlugins, REPO_ROOT } from "../scripts/lib.ts";
 import {
+  formatHubUnavailableError,
   hubListenerPid,
+  isHubConnectionRefused,
   routerMetricsPath,
   serveCommandArgs,
   stopServer,
@@ -216,5 +218,27 @@ describe("litemcp unified read hub", () => {
     });
     assert.equal(stopped, true);
     assert.deepEqual(killed, [98765]);
+  });
+
+  it("detects direct, cause, and AggregateError ECONNREFUSED errors and formats recovery hints", () => {
+    const direct = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:47821"), {
+      code: "ECONNREFUSED",
+    });
+    const fetchErr = new TypeError("fetch failed", { cause: direct });
+    const aggErr = new TypeError("fetch failed", {
+      cause: new AggregateError([direct], ""),
+    });
+
+    assert.equal(isHubConnectionRefused(direct), true);
+    assert.equal(isHubConnectionRefused(fetchErr), true);
+    assert.equal(isHubConnectionRefused(aggErr), true);
+    assert.equal(isHubConnectionRefused(new Error("HTTP 500")), false);
+    assert.equal(isHubConnectionRefused(null), false);
+
+    const msg = formatHubUnavailableError("models/models_route");
+    assert.match(msg, /ECONNREFUSED/);
+    assert.match(msg, /ops serve --background/);
+    assert.match(msg, /ops serve --restart/);
+    assert.match(msg, /resumed session/i);
   });
 });

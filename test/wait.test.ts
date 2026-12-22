@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "vitest";
 import { REPO_ROOT } from "../scripts/lib.ts";
 import {
+  callHubTool,
   parsePrRef,
   runWaitCommand,
   summarizeChecks,
@@ -229,5 +230,38 @@ describe("ops wait helpers", () => {
     );
     assert.equal(help.status, 0);
     assert.match(help.stdout, /ops wait pr/);
+  });
+
+  it("turns ECONNREFUSED from hub clients into actionable ops serve --background recovery hints", async () => {
+    const connRefusedFetch: typeof fetch = async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:47821"), {
+          code: "ECONNREFUSED",
+        }),
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        callHubTool(
+          "models",
+          "models_route",
+          { task: "routine" },
+          {
+            token: "tok",
+            fetchImpl: connRefusedFetch,
+          },
+        ),
+      /ops serve --background/,
+    );
+
+    await assert.rejects(
+      () =>
+        waitForHubEvent(
+          { topic: "github.*", timeoutSec: 5 },
+          { token: "tok", fetchImpl: connRefusedFetch },
+        ),
+      /ops serve --background/,
+    );
   });
 });

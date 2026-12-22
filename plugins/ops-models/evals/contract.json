@@ -5,5 +5,12 @@
     "tool": "models_route",
     "arguments": { "task": "yolo" },
     "expectError": "must be one of"
+  },
+  {
+    "name": "route rejects display name in subagents with slug format guidance",
+    "server": "read",
+    "tool": "models_route",
+    "arguments": { "task": "hard", "subagents": ["Code Reviewer"] },
+    "expectError": "not display names"
   }
 ]
