@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "tickit",
-  "generatedAt": "2026-12-18T19:52:39.239Z",
+  "generatedAt": "2026-12-22T22:31:28.312Z",
   "packages": {
     "ops-architecture": [
       {
@@ -37,12 +37,12 @@
       {
         "name": "ops-aws",
         "version": "1.13.0",
-        "description": "AWS operations (EC2, ECS, Lambda, CloudWatch, CloudFormation, cost) with separate read and write MCP servers and aws CLI guardrails.",
+        "description": "AWS operations (EC2, ECS, Lambda, CloudWatch, CloudFormation, CloudFront, cost) with separate read and write MCP servers and aws CLI guardrails.",
         "source": {
           "type": "local",
           "path": "../plugins/ops-aws"
         },
-        "integrity": "sha256-40a08ff575d8c3a1e66619acc49d37c306f835489dc777ab0dd07f0181e624e6",
+        "integrity": "sha256-112408ba4bc93039752d2ce3e75bafb82a8b991fb34b8c5b48c40111f00380e0",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -55,7 +55,12 @@
         "provides": {
           "mcpServers": ["ops-aws-read", "ops-aws-write"],
           "hookEvents": ["beforeMcp", "beforeShell"],
-          "skills": ["aws-cfn-change", "aws-cost-review", "aws-incident-triage"],
+          "skills": [
+            "aws-cfn-change",
+            "aws-cloudfront-deploy",
+            "aws-cost-review",
+            "aws-incident-triage"
+          ],
           "rules": [],
           "agents": []
         }
@@ -70,7 +75,7 @@
           "type": "local",
           "path": "../plugins/ops-bitwarden"
         },
-        "integrity": "sha256-322c32ca4e4fdd3cb15c09a1527c4c7e1887c02f54dad59431dee0833a749773",
+        "integrity": "sha256-615ddf5c97c372ed47ee60c0ba31c6c3dd6b5fb90d2227124c14480384d2f0db",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -98,7 +103,7 @@
           "type": "local",
           "path": "../plugins/ops-control"
         },
-        "integrity": "sha256-57791e9d64e9cf06387ddc08939ae2019b86cce31a9fd8026ce8e9913487e031",
+        "integrity": "sha256-fd17c1ea5c4201e8baa251ce69d1ac0cb40aea754d9ba92539f7a460ac7df392",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -126,7 +131,7 @@
           "type": "local",
           "path": "../plugins/ops-core"
         },
-        "integrity": "sha256-3823d6ff6a47f6d3b304bab4d449e693148786eb839a91c6b2c3415e2889b509",
+        "integrity": "sha256-9a4b3a76e5274343b0f5345ee55dd5a978614601139775aac13481ad78ca6b34",
         "permissions": {
           "mcpTiers": [],
           "hookEvents": [
@@ -170,7 +175,7 @@
           "type": "local",
           "path": "../plugins/ops-digitalocean"
         },
-        "integrity": "sha256-e54c35f3378848e50da266e5e73cecf09f2d665e61e32b050ff9ec931b634084",
+        "integrity": "sha256-61e15a7dda9e62dc628247b26b02e6315914ae907005e8954df27e6510bb6f1d",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -254,21 +259,35 @@
           "type": "local",
           "path": "../plugins/ops-github"
         },
-        "integrity": "sha256-746ae7db11f60304e138cb33c00aa81ccea8ffe81132db1f63c2a51b1d25d660",
+        "integrity": "sha256-73380e51735c3dc925ae7295caec83fec7463ee5c36e60811b6cb9528da9c110",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
         "permissions": {
           "mcpTiers": ["read", "write"],
-          "hookEvents": ["beforeMcp", "beforeShell"],
+          "hookEvents": [
+            "afterMcp",
+            "afterShell",
+            "beforeMcp",
+            "beforePrompt",
+            "beforeShell",
+            "stop"
+          ],
           "mcpServers": ["ops-github-read", "ops-github-write"],
           "binaries": []
         },
         "provides": {
           "mcpServers": ["ops-github-read", "ops-github-write"],
-          "hookEvents": ["beforeMcp", "beforeShell"],
+          "hookEvents": [
+            "afterMcp",
+            "afterShell",
+            "beforeMcp",
+            "beforePrompt",
+            "beforeShell",
+            "stop"
+          ],
           "skills": ["github-ci-triage", "github-pr-delivery", "gitops-workflow"],
-          "rules": [],
+          "rules": ["ci-watch"],
           "agents": []
         }
       }
@@ -282,7 +301,7 @@
           "type": "local",
           "path": "../plugins/ops-google"
         },
-        "integrity": "sha256-a8e2b7b016bde9436fbfb49fb7696916d09e514de82336aed3caa96fa9fd501d",
+        "integrity": "sha256-0e54d632fe0203f0f7957fd903690173d17615e0f1ac700bbf1752a529637c5e",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -366,7 +385,7 @@
           "type": "local",
           "path": "../plugins/ops-memory"
         },
-        "integrity": "sha256-e9d274292781d392ee7c366260fdc989f3c8dd0fe35864e070d07745d333dc48",
+        "integrity": "sha256-0c83a83d71f6bf540efecf469de583d650e4064b91e289e34f59242fd45e4ebe",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -413,6 +432,34 @@
         }
       }
     ],
+    "ops-mesh": [
+      {
+        "name": "ops-mesh",
+        "version": "1.13.0",
+        "description": "Cross-session and cross-repository agent-to-agent handoffs: invoke peer agents natively in Antigravity or queue durable handoffs over the local litemcp EventBus with event-driven reply wakeups.",
+        "source": {
+          "type": "local",
+          "path": "../plugins/ops-mesh"
+        },
+        "integrity": "sha256-7411b7f171e4170efda1385e03c3136cf7efe6da7c3e7b9b3d24417837a42354",
+        "dependencies": {
+          "ops-core": "^1.13.0"
+        },
+        "permissions": {
+          "mcpTiers": ["read", "write"],
+          "hookEvents": ["beforeMcp", "sessionStart"],
+          "mcpServers": ["ops-mesh-read", "ops-mesh-write"],
+          "binaries": []
+        },
+        "provides": {
+          "mcpServers": ["ops-mesh-read", "ops-mesh-write"],
+          "hookEvents": ["beforeMcp", "sessionStart"],
+          "skills": ["agent-mesh"],
+          "rules": ["agent-mesh"],
+          "agents": []
+        }
+      }
+    ],
     "ops-models": [
       {
         "name": "ops-models",
@@ -422,7 +469,7 @@
           "type": "local",
           "path": "../plugins/ops-models"
         },
-        "integrity": "sha256-b640fcc0f1bfb8f1cc6b383f173ce3e8cb0a1d391e81821bf19ac63fea453df0",
+        "integrity": "sha256-58b5bc8c1a77671a622a06468158ee38e997da5d801a1c4f3baacdc71ef401ca",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -450,7 +497,7 @@
           "type": "local",
           "path": "../plugins/ops-msgraph"
         },
-        "integrity": "sha256-8328a67d12c38d3b7feb70e166b5b49c1f7d6794076c318de1b9ffc946efb5ef",
+        "integrity": "sha256-829beddd1f41e1d997efc6d64746e09b76225b3e2fcfb029a5f213928978e411",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -534,7 +581,7 @@
           "type": "local",
           "path": "../plugins/ops-persona"
         },
-        "integrity": "sha256-e54e7ac025e0c7b0e1e7d1b196ba7d56b76914526092a5df2d58c478029be027",
+        "integrity": "sha256-183e7450fae5d3fca15b0cd764d9de51ce0ff1c07e6b4ad453b918b55ff1ae2b",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -727,23 +774,23 @@
       {
         "name": "ops-yarba",
         "version": "1.13.0",
-        "description": "Read the published YARBA portfolio (personal details, summary, life story, work, education, skills, projects, awards and publications) with the portfolio site token. The portfolio is not copied into the knowledge graph.",
+        "description": "Connect to YARBA's Streamable HTTP MCP server to read the published portfolio (with dynamic sections), list resume templates, resumes, and job applications, generate tailored resumes and cover letters, refit resume page counts, and save compiled PDFs locally.",
         "source": {
           "type": "local",
           "path": "../plugins/ops-yarba"
         },
-        "integrity": "sha256-c78fe574a1354ce37522a396516bb28d1dd43b5c0257ed5591418212189a9b3d",
+        "integrity": "sha256-43b89a2359b38dbfbbb2dd1b0c77ad02c9fc178c8936a43a375fb767a8db3511",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
         "permissions": {
-          "mcpTiers": ["read"],
+          "mcpTiers": ["read", "write"],
           "hookEvents": ["beforeMcp"],
-          "mcpServers": ["ops-yarba-read"],
+          "mcpServers": ["ops-yarba-read", "ops-yarba-write"],
           "binaries": []
         },
         "provides": {
-          "mcpServers": ["ops-yarba-read"],
+          "mcpServers": ["ops-yarba-read", "ops-yarba-write"],
           "hookEvents": ["beforeMcp"],
           "skills": ["yarba-portfolio"],
           "rules": [],

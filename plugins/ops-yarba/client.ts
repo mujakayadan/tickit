@@ -1,0 +1,960 @@
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { opsHome } from "./lib/core/config.ts";
+import { checkPath, isWithinRoot } from "./lib/core/paths.ts";
+import { ToolError } from "./lib/core/schema-helpers.ts";
+
+const DEFAULT_MCP_URL = "https://api.yarba.app/mcp";
+const MCP_PATH = "/mcp";
+const DISCOVERY_TIMEOUT_MS = 5_000;
+const READ_TIMEOUT_MS = 30_000;
+const WRITE_TIMEOUT_MS = 120_000;
+const PDF_MAX_BYTES = 25 * 1024 * 1024;
+
+const PORTFOLIO_SHORT = 300;
+const PORTFOLIO_BULLET = 500;
+const PORTFOLIO_STORY = 4_000;
+const PORTFOLIO_MAX_SECTIONS = 40;
+const PORTFOLIO_MAX_ITEMS = 40;
+const PORTFOLIO_MAX_KEYS = 40;
+const PORTFOLIO_MAX_DEPTH = 6;
+
+const MCP_MAX_STRING = 16_000;
+const MCP_MAX_ITEMS = 100;
+const MCP_MAX_KEYS = 80;
+const MCP_MAX_DEPTH = 8;
+
+const RESUME_ID_RE = /^(?:[a-fA-F0-9]{24}|[A-Za-z0-9_-]{8,64})$/;
+const STATUS_FILTER_RE = /^[A-Za-z0-9 _-]{1,64}$/;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+const PORTFOLIO_DROPPED_KEYS = new Set([
+  "instructions",
+  "token",
+  "password",
+  "profile_picture_url",
+  "profilePictureUrl",
+  "avatar_url",
+  "avatarUrl",
+  "avatar_base64",
+  "avatarBase64",
+]);
+
+export const RESUME_TEMPLATES = ["classic", "editorial", "minimal", "modern", "academic"] as const;
+export type ResumeTemplateId = (typeof RESUME_TEMPLATES)[number];
+export type TargetPages = 1 | 2;
+export type YarbaTokenSource = "env" | "file" | null;
+
+export interface YarbaDiscovery {
+  reachable: boolean;
+  serverName: string | null;
+  version: string | null;
+  protocolVersion: string | null;
+  tools: string[];
+}
+
+export interface YarbaStatus {
+  ready: boolean;
+  source: YarbaTokenSource;
+  host: string;
+  endpoint: string;
+  discovery?: YarbaDiscovery;
+}
+
+export interface PortfolioPersonalInfo {
+  fullName?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  location?: string | null;
+  linkedin?: string | null;
+  github?: string | null;
+  website?: string | null;
+  [key: string]: unknown;
+}
+
+export interface PortfolioSection {
+  id?: string;
+  type: string;
+  title?: string;
+  [key: string]: unknown;
+}
+
+export interface PortfolioContent {
+  personalInformation: PortfolioPersonalInfo;
+  lifeStory: string | null;
+  sections: PortfolioSection[];
+  truncated: boolean;
+}
+
+export interface CallYarbaOptions {
+  env?: NodeJS.ProcessEnv | undefined;
+  fetchImpl?: typeof fetch | undefined;
+  timeoutMs?: number | undefined;
+}
+
+export interface ListResumesParams {
+  limit?: number | undefined;
+  searchTerm?: string | undefined;
+}
+
+export interface GetResumePdfParams {
+  force?: boolean | undefined;
+  includeBase64?: boolean | undefined;
+}
+
+export interface ListApplicationsParams {
+  limit?: number | undefined;
+  status?: string | undefined;
+}
+
+export interface CreateResumeParams {
+  jobDescription: string;
+  jobDescriptionUrl?: string | undefined;
+  templateId?: ResumeTemplateId | undefined;
+  targetPages?: TargetPages | undefined;
+  compilePdf?: boolean | undefined;
+  includePdfBase64?: boolean | undefined;
+}
+
+export interface FitResumePagesParams {
+  resumeId: string;
+  targetPages: TargetPages;
+  includePdfBase64?: boolean | undefined;
+}
+
+export interface CreateCoverLetterParams {
+  resumeId: string;
+  generatePdf?: boolean | undefined;
+}
+
+export interface SaveResumePdfParams {
+  force?: boolean | undefined;
+  allowedRoots?: string[] | undefined;
+}
+
+export interface SaveResumePdfResult {
+  resumeId: string;
+  path: string;
+  filename: string;
+  sizeBytes: number;
+  pdfUrl: string | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function resolveOpsHome(env: NodeJS.ProcessEnv = process.env): string {
+  return env.OPS_HOME?.trim() || opsHome();
+}
+
+/** Path to the live YARBA agent token file (`~/.ops/yarba.token`, honoring `OPS_HOME`). */
+export function yarbaTokenPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(resolveOpsHome(env), "yarba.token");
+}
+
+function stripBearer(raw: string): string {
+  const trimmed = raw.trim();
+  const token = trimmed.toLowerCase().startsWith("bearer ") ? trimmed.slice(7).trim() : trimmed;
+  if (!token) return "";
+  for (let i = 0; i < token.length; i += 1) {
+    const code = token.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      throw new ToolError("YARBA agent token contains invalid control characters");
+    }
+  }
+  return token;
+}
+
+function readTokenFile(filePath: string): string {
+  try {
+    return readFileSync(filePath, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function resolveToken(env: NodeJS.ProcessEnv = process.env): {
+  token: string | null;
+  source: YarbaTokenSource;
+} {
+  const envToken = stripBearer(env.YARBA_AGENT_TOKEN ?? "");
+  if (envToken) return { token: envToken, source: "env" };
+  const fileToken = stripBearer(readTokenFile(yarbaTokenPath(env)));
+  if (fileToken) return { token: fileToken, source: "file" };
+  return { token: null, source: null };
+}
+
+/**
+ * Resolve and normalize the YARBA Streamable HTTP MCP endpoint.
+ * Defaults to `https://api.yarba.app/mcp`; overrides via `YARBA_API_URL` must use HTTPS
+ * (or HTTP on `localhost`/`127.0.0.1`) with no embedded credentials.
+ */
+export function resolveYarbaEndpoint(env: NodeJS.ProcessEnv = process.env): {
+  endpoint: string;
+  host: string;
+} {
+  const raw = env.YARBA_API_URL?.trim() || DEFAULT_MCP_URL;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new ToolError("YARBA_API_URL is not a valid URL");
+  }
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (
+    url.username ||
+    url.password ||
+    (url.protocol !== "https:" && !(url.protocol === "http:" && local))
+  ) {
+    throw new ToolError(
+      "YARBA_API_URL must be https, or http on localhost, without embedded credentials",
+    );
+  }
+  const cleanPath = url.pathname.replace(/\/+$/, "");
+  url.pathname = cleanPath.endsWith(MCP_PATH) ? cleanPath : `${cleanPath}${MCP_PATH}`;
+  url.search = "";
+  url.hash = "";
+  return { endpoint: url.toString(), host: url.host };
+}
+
+function scrubToken(text: string, token: string | null): string {
+  if (!token) return text;
+  return text.split(token).join("[REDACTED]");
+}
+
+function cleanString(value: string, max: number, truncated?: { value: boolean }): string {
+  let clean = "";
+  for (const char of value) {
+    const code = char.charCodeAt(0);
+    const keep = code === 9 || code === 10 || code === 13;
+    clean += (code < 32 && !keep) || code === 127 ? " " : char;
+  }
+  clean = clean.trim();
+  if (clean.length > max) {
+    if (truncated) truncated.value = true;
+    return `${clean.slice(0, max)}…`;
+  }
+  return clean;
+}
+
+function optionalString(
+  value: unknown,
+  max: number,
+  truncated?: { value: boolean },
+): string | null {
+  if (typeof value !== "string") return null;
+  const text = cleanString(value, max, truncated);
+  return text.length > 0 ? text : null;
+}
+
+function toCamelKey(key: string): string {
+  return key.replace(/_([a-zA-Z0-9])/g, (_match, char: string) => char.toUpperCase());
+}
+
+function portfolioStringLimit(keyHint: string, inArray: boolean): number {
+  if (/^(?:life_?story|summary|default_?summary|text|content|bio|narrative)$/i.test(keyHint)) {
+    return PORTFOLIO_STORY;
+  }
+  if (
+    inArray ||
+    /(?:bullet|responsibilit|highlight|description|explanation|achievement|note)/i.test(keyHint)
+  ) {
+    return PORTFOLIO_BULLET;
+  }
+  return PORTFOLIO_SHORT;
+}
+
+function sanitizePortfolioValue(
+  value: unknown,
+  truncated: { value: boolean },
+  depth: number,
+  keyHint: string,
+  inArray: boolean,
+): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") {
+    return cleanString(value, portfolioStringLimit(keyHint, inArray), truncated);
+  }
+  if (Array.isArray(value)) {
+    if (depth >= PORTFOLIO_MAX_DEPTH) {
+      truncated.value = true;
+      return [];
+    }
+    if (value.length > PORTFOLIO_MAX_ITEMS) truncated.value = true;
+    return value
+      .slice(0, PORTFOLIO_MAX_ITEMS)
+      .map((item) => sanitizePortfolioValue(item, truncated, depth + 1, keyHint, true));
+  }
+  if (isRecord(value)) {
+    if (depth >= PORTFOLIO_MAX_DEPTH) {
+      truncated.value = true;
+      return {};
+    }
+    const entries = Object.entries(value).filter(([k]) => !PORTFOLIO_DROPPED_KEYS.has(k));
+    if (entries.length > PORTFOLIO_MAX_KEYS) truncated.value = true;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of entries.slice(0, PORTFOLIO_MAX_KEYS)) {
+      const cleanKey = cleanString(k, 80, truncated);
+      if (!cleanKey || PORTFOLIO_DROPPED_KEYS.has(cleanKey)) continue;
+      out[cleanKey] = sanitizePortfolioValue(v, truncated, depth + 1, cleanKey, false);
+    }
+    return out;
+  }
+  return null;
+}
+
+function sanitizeMcpValue(
+  value: unknown,
+  depth = 0,
+  preserveRawKeys: ReadonlySet<string> = new Set(),
+): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") return cleanString(value, MCP_MAX_STRING);
+  if (Array.isArray(value)) {
+    if (depth >= MCP_MAX_DEPTH) return [];
+    return value
+      .slice(0, MCP_MAX_ITEMS)
+      .map((item) => sanitizeMcpValue(item, depth + 1, preserveRawKeys));
+  }
+  if (isRecord(value)) {
+    if (depth >= MCP_MAX_DEPTH) return {};
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value).slice(0, MCP_MAX_KEYS)) {
+      const cleanKey = cleanString(k, 120);
+      if (!cleanKey) continue;
+      if (preserveRawKeys.has(cleanKey) && typeof v === "string") {
+        out[cleanKey] = v;
+      } else {
+        out[cleanKey] = sanitizeMcpValue(v, depth + 1, preserveRawKeys);
+      }
+    }
+    return out;
+  }
+  return null;
+}
+
+/**
+ * Parse and sanitize `get_portfolio` output while preserving dynamic `sections[]`
+ * (`summary`, `grouped_tags`, `timeline`, `bullets`, and custom section types).
+ * Drops unknown top-level fields and strips control characters.
+ */
+export function parsePortfolio(body: unknown): PortfolioContent {
+  if (!isRecord(body)) {
+    throw new ToolError("portfolio response was not an object");
+  }
+  const truncated = { value: false };
+  const rawPersonal = isRecord(body.personal_information) ? body.personal_information : {};
+  const personalInformation: PortfolioPersonalInfo = {};
+  const personalEntries = Object.entries(rawPersonal).filter(
+    ([k]) => !PORTFOLIO_DROPPED_KEYS.has(k),
+  );
+  if (personalEntries.length > PORTFOLIO_MAX_KEYS) truncated.value = true;
+  for (const [key, val] of personalEntries.slice(0, PORTFOLIO_MAX_KEYS)) {
+    const camel = toCamelKey(cleanString(key, 80, truncated));
+    if (!camel || PORTFOLIO_DROPPED_KEYS.has(camel)) continue;
+    personalInformation[camel] =
+      typeof val === "string"
+        ? optionalString(val, PORTFOLIO_SHORT, truncated)
+        : sanitizePortfolioValue(val, truncated, 1, camel, false);
+  }
+
+  const lifeStory = optionalString(body.life_story, PORTFOLIO_STORY, truncated);
+
+  const rawSections = Array.isArray(body.sections) ? body.sections : [];
+  if (rawSections.length > PORTFOLIO_MAX_SECTIONS) truncated.value = true;
+  const sections: PortfolioSection[] = [];
+  for (const entry of rawSections.slice(0, PORTFOLIO_MAX_SECTIONS)) {
+    if (!isRecord(entry)) continue;
+    const sanitized = sanitizePortfolioValue(entry, truncated, 1, "section", false);
+    if (!isRecord(sanitized)) continue;
+    const sectionType = optionalString(sanitized.type, 80, truncated) ?? "unknown";
+    sections.push({
+      ...sanitized,
+      type: sectionType,
+    });
+  }
+
+  return {
+    personalInformation,
+    lifeStory,
+    sections,
+    truncated: truncated.value,
+  };
+}
+
+async function probeDiscovery(endpoint: string, fetchImpl: typeof fetch): Promise<YarbaDiscovery> {
+  const unreachable: YarbaDiscovery = {
+    reachable: false,
+    serverName: null,
+    version: null,
+    protocolVersion: null,
+    tools: [],
+  };
+  let res: Response;
+  try {
+    res = await fetchImpl(endpoint, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+    });
+  } catch {
+    return unreachable;
+  }
+  if (!res.ok) return unreachable;
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    return unreachable;
+  }
+  if (!isRecord(body)) return unreachable;
+  const tools: string[] = [];
+  if (Array.isArray(body.tools)) {
+    for (const item of body.tools.slice(0, 50)) {
+      if (typeof item === "string") {
+        const name = cleanString(item, 80);
+        if (name) tools.push(name);
+      } else if (isRecord(item) && typeof item.name === "string") {
+        const name = cleanString(item.name, 80);
+        if (name) tools.push(name);
+      }
+    }
+  }
+  return {
+    reachable: true,
+    serverName: optionalString(body.name, 80),
+    version: optionalString(body.version, 40),
+    protocolVersion: optionalString(body.protocolVersion, 40),
+    tools,
+  };
+}
+
+/**
+ * Check YARBA token readiness (`YARBA_AGENT_TOKEN` or `~/.ops/yarba.token`), resolved MCP endpoint,
+ * and optional live `GET /mcp` discovery metadata (never fails if offline). Never returns the token.
+ */
+export async function yarbaStatus(
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+  options: { probe?: boolean | undefined } = {},
+): Promise<YarbaStatus> {
+  const { endpoint, host } = resolveYarbaEndpoint(env);
+  const { token, source } = resolveToken(env);
+  const status: YarbaStatus = {
+    ready: token !== null,
+    source,
+    host,
+    endpoint,
+  };
+  if (options.probe !== false) {
+    status.discovery = await probeDiscovery(endpoint, fetchImpl);
+  }
+  return status;
+}
+
+function extractErrorDetail(rawText: string, token: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed)) {
+      if (isRecord(parsed.error) && typeof parsed.error.message === "string") {
+        return cleanString(scrubToken(parsed.error.message, token), 300);
+      }
+      if (typeof parsed.detail === "string") {
+        return cleanString(scrubToken(parsed.detail, token), 300);
+      }
+      if (typeof parsed.message === "string") {
+        return cleanString(scrubToken(parsed.message, token), 300);
+      }
+      if (typeof parsed.error === "string") {
+        return cleanString(scrubToken(parsed.error, token), 300);
+      }
+    }
+  } catch {
+    // Non-JSON error bodies are omitted to avoid surfacing raw HTML pages.
+  }
+  return "";
+}
+
+function extractToolErrorText(rawText: string, token: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return "tool call failed";
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed)) {
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        return cleanString(scrubToken(parsed.error, token), 500);
+      }
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        return cleanString(scrubToken(parsed.message, token), 500);
+      }
+      if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+        return cleanString(scrubToken(parsed.detail, token), 500);
+      }
+    }
+  } catch {
+    // Plain-text tool error message from MCP server.
+  }
+  return cleanString(scrubToken(trimmed, token), 500);
+}
+
+/**
+ * Call a tool on YARBA's Streamable HTTP MCP server (`POST /mcp`, JSON-RPC 2.0).
+ * Reads `YARBA_AGENT_TOKEN` or `~/.ops/yarba.token` fresh on every call.
+ */
+export async function callYarbaMcpTool<T = unknown>(
+  name: string,
+  args: Record<string, unknown> = {},
+  options: CallYarbaOptions = {},
+): Promise<T> {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? READ_TIMEOUT_MS;
+  const { endpoint, host } = resolveYarbaEndpoint(env);
+  const { token } = resolveToken(env);
+  if (!token) {
+    throw new ToolError(
+      "YARBA is not configured. Set YARBA_AGENT_TOKEN or save your YARBA Agent Token to ~/.ops/yarba.token (mode 0600, takes effect immediately without restart). Never paste the token into chat.",
+    );
+  }
+
+  let res: Response;
+  try {
+    res = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name,
+          arguments: args,
+        },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new ToolError(
+        `${host} timed out calling ${name} after ${Math.round(timeoutMs / 1000)}s`,
+      );
+    }
+    throw new ToolError(`${host} unreachable`);
+  }
+
+  if (!res.ok) {
+    let rawBody = "";
+    try {
+      rawBody = await res.text();
+    } catch {
+      rawBody = "";
+    }
+    const detail = extractErrorDetail(rawBody, token);
+    if (res.status === 401) {
+      throw new ToolError(
+        `${host} rejected the YARBA agent token (HTTP 401). Set YARBA_AGENT_TOKEN or save a valid token to ~/.ops/yarba.token (mode 0600).`,
+      );
+    }
+    if (res.status === 403) {
+      throw new ToolError(
+        `${host} denied access to ${name} (HTTP 403)${detail ? `: ${detail}` : ""}. Check your YARBA agent token scopes.`,
+      );
+    }
+    throw new ToolError(`${host} returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+  }
+
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    throw new ToolError(`${host} returned invalid JSON`);
+  }
+
+  if (!isRecord(body)) {
+    throw new ToolError(`${host} returned invalid JSON-RPC response`);
+  }
+  if (isRecord(body.error)) {
+    const code = typeof body.error.code === "number" ? body.error.code : undefined;
+    const msg =
+      typeof body.error.message === "string"
+        ? cleanString(scrubToken(body.error.message, token), 400)
+        : "unknown error";
+    throw new ToolError(`YARBA MCP error${code !== undefined ? ` (${code})` : ""}: ${msg}`);
+  }
+
+  const result = body.result;
+  if (!isRecord(result)) {
+    throw new ToolError(`${host} returned malformed MCP tool result`);
+  }
+
+  const textParts: string[] = [];
+  if (Array.isArray(result.content)) {
+    for (const block of result.content) {
+      if (isRecord(block) && block.type === "text" && typeof block.text === "string") {
+        textParts.push(block.text);
+      }
+    }
+  }
+  const rawText = textParts.join("\n").trim();
+
+  if (result.isError === true) {
+    throw new ToolError(`YARBA ${name} failed: ${extractToolErrorText(rawText, token)}`);
+  }
+
+  if (!rawText) {
+    if (result.structuredContent !== undefined) return result.structuredContent as T;
+    return {} as T;
+  }
+
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new ToolError(`${host} returned invalid JSON in ${name} result`);
+  }
+}
+
+export function requireResumeId(resumeId: string): string {
+  const trimmed = resumeId.trim();
+  if (!RESUME_ID_RE.test(trimmed)) {
+    throw new ToolError(
+      "resumeId must be a 24-character hex id or 8-64 alphanumeric/underscore/hyphen characters",
+    );
+  }
+  return trimmed;
+}
+
+function validateHttpUrl(raw: string, field: string): string {
+  const trimmed = raw.trim();
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new ToolError(`${field} must be a valid http:// or https:// URL`);
+  }
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) {
+    throw new ToolError(`${field} must use http:// or https:// without embedded credentials`);
+  }
+  return url.toString();
+}
+
+function requireTargetPages(targetPages: number): TargetPages {
+  if (targetPages !== 1 && targetPages !== 2) {
+    throw new ToolError("targetPages must be 1 or 2");
+  }
+  return targetPages;
+}
+
+function requireLimit(limit: number | undefined, field: string): number | undefined {
+  if (limit === undefined) return undefined;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+    throw new ToolError(`${field} must be an integer between 1 and 50`);
+  }
+  return limit;
+}
+
+function stripOptionalBase64(data: unknown, keepBase64: boolean): unknown {
+  if (!isRecord(data)) return sanitizeMcpValue(data);
+  if (keepBase64) {
+    return sanitizeMcpValue(data, 0, new Set(["pdf_base64"]));
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (k === "pdf_base64") continue;
+    copy[k] = v;
+  }
+  return sanitizeMcpValue(copy);
+}
+
+/** Read the published YARBA portfolio via `get_portfolio`. */
+export async function getPortfolio(options: CallYarbaOptions = {}): Promise<PortfolioContent> {
+  const raw = await callYarbaMcpTool<unknown>(
+    "get_portfolio",
+    {},
+    {
+      ...options,
+      timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS,
+    },
+  );
+  return parsePortfolio(raw);
+}
+
+/** List available YARBA resume templates via `list_resume_templates`. */
+export async function listResumeTemplates(options: CallYarbaOptions = {}): Promise<unknown> {
+  const raw = await callYarbaMcpTool<unknown>(
+    "list_resume_templates",
+    {},
+    {
+      ...options,
+      timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS,
+    },
+  );
+  return sanitizeMcpValue(raw);
+}
+
+/** List YARBA resumes via `list_resumes`. */
+export async function listResumes(
+  params: ListResumesParams = {},
+  options: CallYarbaOptions = {},
+): Promise<unknown> {
+  const limit = requireLimit(params.limit, "limit");
+  const args: Record<string, unknown> = {};
+  if (limit !== undefined) args.limit = limit;
+  if (params.searchTerm !== undefined) {
+    const term = params.searchTerm.trim();
+    if (term.length < 1 || term.length > 200) {
+      throw new ToolError("searchTerm must be between 1 and 200 characters");
+    }
+    args.search_term = term;
+  }
+  const raw = await callYarbaMcpTool<unknown>("list_resumes", args, {
+    ...options,
+    timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS,
+  });
+  return sanitizeMcpValue(raw);
+}
+
+/** Fetch one structured YARBA resume via `get_resume`. */
+export async function getResume(
+  resumeId: string,
+  options: CallYarbaOptions = {},
+): Promise<unknown> {
+  const id = requireResumeId(resumeId);
+  const raw = await callYarbaMcpTool<unknown>(
+    "get_resume",
+    { resume_id: id },
+    {
+      ...options,
+      timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS,
+    },
+  );
+  return sanitizeMcpValue(raw);
+}
+
+/** Fetch YARBA resume PDF metadata (and optionally base64) via `get_resume_pdf`. */
+export async function getResumePdf(
+  resumeId: string,
+  params: GetResumePdfParams = {},
+  options: CallYarbaOptions = {},
+): Promise<unknown> {
+  const id = requireResumeId(resumeId);
+  const force = params.force ?? false;
+  const includeBase64 = params.includeBase64 ?? false;
+  const raw = await callYarbaMcpTool<unknown>(
+    "get_resume_pdf",
+    {
+      resume_id: id,
+      force,
+      include_base64: includeBase64,
+    },
+    {
+      ...options,
+      timeoutMs: options.timeoutMs ?? (force ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS),
+    },
+  );
+  return stripOptionalBase64(raw, includeBase64);
+}
+
+/** List YARBA job applications via `list_applications`. */
+export async function listApplications(
+  params: ListApplicationsParams = {},
+  options: CallYarbaOptions = {},
+): Promise<unknown> {
+  const limit = requireLimit(params.limit, "limit");
+  const args: Record<string, unknown> = {};
+  if (limit !== undefined) args.limit = limit;
+  if (params.status !== undefined) {
+    const status = params.status.trim();
+    if (!STATUS_FILTER_RE.test(status)) {
+      throw new ToolError("status has an invalid format");
+    }
+    args.status = status;
+  }
+  const raw = await callYarbaMcpTool<unknown>("list_applications", args, {
+    ...options,
+    timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS,
+  });
+  return sanitizeMcpValue(raw);
+}
+
+/** Generate a tailored YARBA resume via `create_resume`. */
+export async function createResume(
+  params: CreateResumeParams,
+  options: CallYarbaOptions = {},
+): Promise<unknown> {
+  const jd = params.jobDescription.trim();
+  if (jd.length < 10) {
+    throw new ToolError("jobDescription must be at least 10 characters");
+  }
+  const args: Record<string, unknown> = {
+    job_description: jd,
+    compile_pdf: params.compilePdf ?? true,
+    include_pdf_base64: params.includePdfBase64 ?? false,
+  };
+  if (params.jobDescriptionUrl !== undefined) {
+    args.job_description_url = validateHttpUrl(params.jobDescriptionUrl, "jobDescriptionUrl");
+  }
+  if (params.templateId !== undefined) {
+    if (!(RESUME_TEMPLATES as readonly string[]).includes(params.templateId)) {
+      throw new ToolError(`templateId must be one of: ${RESUME_TEMPLATES.join(", ")}`);
+    }
+    args.template_id = params.templateId;
+  }
+  if (params.targetPages !== undefined) {
+    args.target_pages = requireTargetPages(params.targetPages);
+  }
+  const raw = await callYarbaMcpTool<unknown>("create_resume", args, {
+    ...options,
+    timeoutMs: options.timeoutMs ?? WRITE_TIMEOUT_MS,
+  });
+  return stripOptionalBase64(raw, params.includePdfBase64 ?? false);
+}
+
+/** Refit an existing YARBA resume to 1 or 2 pages via `fit_resume_pages`. */
+export async function fitResumePages(
+  params: FitResumePagesParams,
+  options: CallYarbaOptions = {},
+): Promise<unknown> {
+  const id = requireResumeId(params.resumeId);
+  const targetPages = requireTargetPages(params.targetPages);
+  const includePdfBase64 = params.includePdfBase64 ?? false;
+  const raw = await callYarbaMcpTool<unknown>(
+    "fit_resume_pages",
+    {
+      resume_id: id,
+      target_pages: targetPages,
+      include_pdf_base64: includePdfBase64,
+    },
+    {
+      ...options,
+      timeoutMs: options.timeoutMs ?? WRITE_TIMEOUT_MS,
+    },
+  );
+  return stripOptionalBase64(raw, includePdfBase64);
+}
+
+/** Generate a YARBA cover letter for a resume via `create_cover_letter`. */
+export async function createCoverLetter(
+  params: CreateCoverLetterParams,
+  options: CallYarbaOptions = {},
+): Promise<unknown> {
+  const id = requireResumeId(params.resumeId);
+  const generatePdf = params.generatePdf ?? true;
+  const raw = await callYarbaMcpTool<unknown>(
+    "create_cover_letter",
+    {
+      resume_id: id,
+      generate_pdf: generatePdf,
+    },
+    {
+      ...options,
+      timeoutMs: options.timeoutMs ?? WRITE_TIMEOUT_MS,
+    },
+  );
+  return sanitizeMcpValue(raw);
+}
+
+function decodeValidatedPdf(rawBase64: unknown): Buffer {
+  if (typeof rawBase64 !== "string") {
+    throw new ToolError("YARBA did not return pdf_base64 data");
+  }
+  const compact = rawBase64.replace(/\s+/g, "");
+  if (!compact || compact.length % 4 !== 0 || !BASE64_RE.test(compact)) {
+    throw new ToolError("YARBA returned invalid base64 PDF payload");
+  }
+  const estimatedBytes = Math.floor((compact.length * 3) / 4);
+  if (estimatedBytes > PDF_MAX_BYTES) {
+    throw new ToolError(`PDF exceeds ${PDF_MAX_BYTES / (1024 * 1024)} MB limit`);
+  }
+  const bytes = Buffer.from(compact, "base64");
+  if (bytes.length === 0) {
+    throw new ToolError("YARBA returned an empty PDF payload");
+  }
+  if (bytes.length > PDF_MAX_BYTES) {
+    throw new ToolError(`PDF exceeds ${PDF_MAX_BYTES / (1024 * 1024)} MB limit`);
+  }
+  if (bytes.length < 5 || bytes.subarray(0, 5).toString("ascii") !== "%PDF-") {
+    throw new ToolError("YARBA returned invalid PDF bytes (missing %PDF- header)");
+  }
+  return bytes;
+}
+
+/**
+ * Fetch a compiled resume PDF via `get_resume_pdf(include_base64: true)`, verify `%PDF-` bytes
+ * (<= 25 MB), and write atomically to a scoped local path without returning base64 over MCP.
+ */
+export async function saveResumePdf(
+  resumeId: string,
+  outPath: string,
+  params: SaveResumePdfParams = {},
+  options: CallYarbaOptions = {},
+): Promise<SaveResumePdfResult> {
+  const id = requireResumeId(resumeId);
+  const target = checkPath(outPath, params.allowedRoots, "yarba");
+  const env = options.env ?? process.env;
+  if (isWithinRoot(target, opsHome()) || isWithinRoot(target, resolveOpsHome(env))) {
+    throw new ToolError("path must not be under the ops home directory");
+  }
+
+  const raw = await callYarbaMcpTool<unknown>(
+    "get_resume_pdf",
+    {
+      resume_id: id,
+      force: params.force ?? false,
+      include_base64: true,
+    },
+    {
+      ...options,
+      timeoutMs: options.timeoutMs ?? WRITE_TIMEOUT_MS,
+    },
+  );
+  if (!isRecord(raw)) {
+    throw new ToolError("YARBA get_resume_pdf response was not an object");
+  }
+
+  const bytes = decodeValidatedPdf(raw.pdf_base64);
+  const parent = dirname(target);
+  mkdirSync(parent, { recursive: true });
+  const realParent = realpathSync(parent);
+  if (isWithinRoot(realParent, opsHome()) || isWithinRoot(realParent, resolveOpsHome(env))) {
+    throw new ToolError("path must not be under the ops home directory");
+  }
+  if (params.allowedRoots?.length) {
+    checkPath(join(realParent, basename(target)), params.allowedRoots, "yarba");
+  }
+
+  const tmpPath = join(
+    parent,
+    `.${basename(target)}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`,
+  );
+  try {
+    writeFileSync(tmpPath, bytes);
+    renameSync(tmpPath, target);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore temporary file cleanup error.
+    }
+    throw err;
+  }
+
+  return {
+    resumeId: optionalString(raw.resume_id, 80) ?? id,
+    path: target,
+    filename: optionalString(raw.filename, 255) ?? basename(target),
+    sizeBytes: bytes.length,
+    pdfUrl: optionalString(raw.pdf_url, 2048),
+  };
+}

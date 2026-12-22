@@ -2,14 +2,17 @@
   "name": "ops-yarba",
   "displayName": "Ops: YARBA",
   "version": "1.13.0",
-  "description": "Read the published YARBA portfolio (personal details, summary, life story, work, education, skills, projects, awards and publications) with the portfolio site token. The portfolio is not copied into the knowledge graph.",
+  "description": "Connect to YARBA's Streamable HTTP MCP server to read the published portfolio (with dynamic sections), list resume templates, resumes, and job applications, generate tailored resumes and cover letters, refit resume page counts, and save compiled PDFs locally.",
   "author": {
     "name": "Muja Kayadan"
   },
   "license": "MIT",
   "keywords": [
     "yarba",
-    "portfolio"
+    "portfolio",
+    "resume",
+    "cover-letter",
+    "applications"
   ],
   "category": "developer-tools",
   "dependencies": {
