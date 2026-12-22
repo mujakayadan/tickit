@@ -19,11 +19,11 @@ Open with a brief greeting and the viewer's problem. Show a concrete result earl
 
 Plan one viewer question per chapter. Give the first scene of each chapter a descriptive `chapter`. Capture one screen clip per action using browser tools. Record the target rectangle divided by viewport width and height with a little padding. Keep the capture and output aspect ratios consistent. Review for sensitive data. Use `fullscreen-avatar` for personal commentary, `screen-only` for dense UI and `pip-bottom-left` or `pip-bottom-right` away from active controls.
 
-Call `persona_speak` per scene. Keep the returned `audioPath` and `wordTimings`. For presenter scenes call `persona_render_avatar` with the audio and appropriate framing, then `persona_job_wait` for the resulting clip. Inspect a frame. Prefer transparent PiP, key actual green with `chromaKey: true`, or use `removeBackground: true` for an ordinary background with the local matting environment. This takes precedence over chroma keying. Explicitly set `chromaKey: false` to retain original colors on transparent clips. Avoid obstructing the UI even during zooms.
+Call `persona_speak` per scene. Keep the returned `audioPath` and `wordTimings`. For presenter scenes call `persona_render_avatar` with the audio and appropriate framing, then `persona_job_wait` for the resulting clip. Failed jobs preserve sanitized provider `error` details (`code`, `message`, `detail`) in both the local job record and tool outputs. Inspect a frame. Prefer transparent PiP, key actual green with `chromaKey: true`, or use `removeBackground: true` for an ordinary background with the local matting environment. This takes precedence over chroma keying. Explicitly set `chromaKey: false` to retain original colors on transparent clips. Avoid obstructing the UI even during zooms.
 
 ## Local production
 
-Use `persona_motion_card` for a short animated title, chapter or reaction MP4 with paper or night styling and an optional synthesized click or chime. FFmpeg needs drawtext. Use the card as both screen and audio for a standalone scene, or as a muted cutaway with a separate sound cue. Keep personal assets outside the repository.
+Use `persona_motion_card` for a short animated title, chapter or reaction MP4 with paper or night styling and an optional synthesized click or chime. FFmpeg needs drawtext; system fonts are resolved automatically across Windows, macOS, and Linux without requiring fontconfig (pass optional `fontPath` to override). Use the card as both screen and audio for a standalone scene, or as a muted cutaway with a separate sound cue. Keep personal assets outside the repository.
 
 Both cards and `persona_compose` accept `encoder`. The default `auto` tests H.264 NVENC and uses CPU if unavailable. Select `cpu` for software encoding or `nvenc` to require a working NVIDIA encoder. This accelerates video encoding. New speech and avatar generation require their own providers.
 
@@ -38,7 +38,7 @@ Resolve each cue against the spoken word's scene-relative start time. Put cues i
 
 ## Export and review
 
-Pass ordered scenes with `id`, `layout`, `audioPath`, applicable `screenVideoPath` and `avatarVideoPath`, `wordTimings`, `chapter` and `cues` to `persona_compose`. Use `captionText` when alignment is unavailable. Omit `durationMs` to follow decoded audio. Explicit durations trim or pad to a frame boundary. Use even output dimensions. Two-pass program mastering targets −15 LUFS and −1.5 dBTP unless `masterAudio: false`.
+Pass ordered scenes with `id`, `layout`, `audioPath`, applicable `screenVideoPath` and `avatarVideoPath`, `wordTimings`, `chapter` and `cues` to `persona_compose`. All referenced scene and cue media paths are preflight-validated before FFmpeg runs so missing or unreadable assets fail fast with scene and cue diagnostics. Use `captionText` when alignment is unavailable. Omit `durationMs` to follow decoded audio. Explicit durations trim or pad to a frame boundary. Use even output dimensions. Two-pass program mastering targets −15 LUFS and −1.5 dBTP unless `masterAudio: false`.
 
 Verify chapter boundaries, caption sync, loudness and continuous packet timestamps. Inspect representative frames and listen across cuts using video understanding when available. Check hair edges, PiP placement, joke timing, readable text, actual product behavior and the closing link. Revise affected scenes and recompose. Return the MP4, SRT, duration and chapter timestamps. Keep publication separate from production.
 

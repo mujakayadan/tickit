@@ -10,6 +10,7 @@ import type {
   JobStatus,
 } from "../types.ts";
 import { MAX_UPLOAD_BYTES } from "../vault.ts";
+import { extractProviderJobError } from "./job-error.ts";
 
 const API_BASE = "https://tavusapi.com/v2";
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -115,10 +116,26 @@ export function createTavusProvider(
         status?: string;
         download_url?: string;
         hosted_url?: string;
-        status_details?: string;
+        status_details?: unknown;
+        error?: unknown;
+        error_code?: string | number;
+        code?: string | number;
+        error_message?: string;
+        message?: string;
+        detail?: unknown;
       };
       const status = mapTavusStatus(json.status);
       const videoUrl = json.download_url ?? json.hosted_url;
+      const error =
+        status === "failed"
+          ? extractProviderJobError({
+              error: json.error,
+              code: json.error_code ?? json.code,
+              message: json.error_message ?? json.message,
+              detail: json.detail,
+              statusDetails: json.status_details,
+            })
+          : undefined;
 
       let videoPath: string | undefined;
       if (status === "done" && json.download_url && cacheVideoPath) {
@@ -141,7 +158,7 @@ export function createTavusProvider(
         status,
         videoPath,
         videoUrl,
-        error: status === "failed" ? json.status_details : undefined,
+        ...(error ? { error } : {}),
       };
     },
   };

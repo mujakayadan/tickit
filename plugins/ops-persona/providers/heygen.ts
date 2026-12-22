@@ -9,6 +9,7 @@ import type {
   AvatarRenderRequest,
   JobStatus,
 } from "../types.ts";
+import { extractProviderJobError } from "./job-error.ts";
 
 const API_BASE = "https://api.heygen.com";
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -225,12 +226,18 @@ export function createHeyGenProvider(
         status?: string;
         video_url?: string;
         duration?: number;
-        error?: string | { message?: string };
+        code?: string | number;
+        message?: string;
+        detail?: unknown;
+        error?: unknown;
         data?: {
           status?: string;
           video_url?: string;
           duration?: number;
-          error?: string | { message?: string };
+          code?: string | number;
+          message?: string;
+          detail?: unknown;
+          error?: unknown;
         };
       };
       const payload = json.data ?? json;
@@ -238,7 +245,15 @@ export function createHeyGenProvider(
       const videoUrl = payload.video_url;
       const durationMs =
         typeof payload.duration === "number" ? Math.round(payload.duration * 1000) : undefined;
-      const error = typeof payload.error === "string" ? payload.error : payload.error?.message;
+      const error =
+        status === "failed"
+          ? extractProviderJobError({
+              error: payload.error ?? json.error,
+              code: payload.code ?? json.code,
+              message: payload.message ?? json.message,
+              detail: payload.detail ?? json.detail,
+            })
+          : undefined;
 
       let videoPath: string | undefined;
       if (status === "done" && videoUrl && cacheVideoPath) {
@@ -262,7 +277,7 @@ export function createHeyGenProvider(
         videoPath,
         videoUrl,
         durationMs,
-        error,
+        ...(error ? { error } : {}),
       };
     },
   };

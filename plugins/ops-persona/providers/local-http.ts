@@ -16,6 +16,7 @@ import type {
   WordTiming,
 } from "../types.ts";
 import { MAX_UPLOAD_BYTES } from "../vault.ts";
+import { extractProviderJobError } from "./job-error.ts";
 
 const REQUEST_TIMEOUT_MS = 120_000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -213,9 +214,23 @@ export function createLocalAvatarProvider(
         videoBase64?: string;
         videoUrl?: string;
         durationMs?: number;
-        error?: string;
+        error?: unknown;
+        code?: string | number;
+        errorCode?: string | number;
+        message?: string;
+        errorMessage?: string;
+        detail?: unknown;
       };
       const status: JobStatus = data.status ?? "running";
+      const error =
+        status === "failed"
+          ? extractProviderJobError({
+              error: data.error,
+              code: data.code ?? data.errorCode,
+              message: data.message ?? data.errorMessage,
+              detail: data.detail,
+            })
+          : undefined;
       let videoPath: string | undefined;
       if (status === "done" && cacheVideoPath) {
         if (data.videoBase64) {
@@ -242,7 +257,7 @@ export function createLocalAvatarProvider(
         videoPath,
         videoUrl: data.videoUrl,
         durationMs: data.durationMs,
-        error: data.error,
+        ...(error ? { error } : {}),
       };
     },
   };

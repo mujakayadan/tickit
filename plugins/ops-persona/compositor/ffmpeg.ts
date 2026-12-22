@@ -447,6 +447,8 @@ export async function composeVideo(req: ComposeRequest): Promise<ComposeResult> 
     throw new ToolError(`${req.outputPath} exists; pass overwrite=true to replace it`);
   }
 
+  await preflight(req.scenes);
+
   let ffmpegBin: { command: string; prefixArgs: string[] };
   try {
     ffmpegBin = resolveBinary("ffmpeg");
@@ -454,7 +456,6 @@ export async function composeVideo(req: ComposeRequest): Promise<ComposeResult> 
     throw new ToolError("ffmpeg not found on PATH. Install it with `ops setup ops-persona`.");
   }
 
-  await preflight(req.scenes);
   const encoder = await chooseEncoder(req.encoder ?? "auto");
   const width = req.width ?? 1920;
   const height = req.height ?? 1080;
