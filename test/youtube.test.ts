@@ -1,11 +1,41 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, statSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { request as httpRequest } from "node:http";
+import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, it } from "vitest";
+import { afterEach, describe, it } from "vitest";
 import { callTool } from "../plugins/ops-google/lib/core/mcp-server.ts";
+import { ToolError } from "../plugins/ops-google/lib/core/schema-helpers.ts";
 import google from "../plugins/ops-google/provider.ts";
-import { clientFor } from "../plugins/ops-google/youtube-api.ts";
+import {
+  clientFor,
+  formatYouTubeApiError,
+  parseYouTubeApiError,
+} from "../plugins/ops-google/youtube-api.ts";
+import {
+  buildYouTubeAuthorizeUrl,
+  createPkceChallenge,
+  ensureYouTubeAccessToken,
+  type FetchLike,
+  loginYouTubeDesktop,
+  parseDesktopClientJson,
+  readYouTubeCredentials,
+  refreshYouTubeCredentials,
+  startLoopbackCallbackServer,
+  TOKEN_EXPIRY_BUFFER_MS,
+  validateYouTubeScopes,
+  writeYouTubeCredentials,
+  YOUTUBE_DEFAULT_SCOPE,
+  YOUTUBE_READONLY_SCOPE,
+  youtubeCredentialsPath,
+} from "../plugins/ops-google/youtube-auth.ts";
+import {
+  CliUsageError,
+  parseYouTubeLoginArgs,
+  runYouTubeLogin,
+} from "../plugins/ops-google/youtube-login.ts";
 
 const channelId = `UC${"a".repeat(22)}`;
 const videoId = "abcdefghijk";
@@ -154,5 +184,578 @@ it("releases only the selected private video and preserves status fields", async
   assert.deepEqual(JSON.parse(String(calls[3]?.options.body)), {
     id: videoId,
     status: { privacyStatus: "unlisted", embeddable: true },
+  });
+});
+
+function rawHttpGet(port: number, path: string, hostHeader: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { host: "127.0.0.1", port, path, method: "GET", headers: { Host: hostHeader } },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function tokenJsonResponse(
+  body: unknown,
+  status = 200,
+): { ok: boolean; status: number; statusText: string; text(): Promise<string> } {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: status === 200 ? "OK" : "Error",
+    text: async () => (body === undefined ? "" : JSON.stringify(body)),
+  };
+}
+
+describe("YouTube HTTP 403 / 4xx structured error parsing (RPT-0032)", () => {
+  const cases: {
+    label: string;
+    body: unknown;
+    expectedReason: string;
+    remediationMatch: RegExp;
+  }[] = [
+    {
+      label: "accessNotConfigured",
+      body: {
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          message: "YouTube Data API v3 has not been used in project 123 or it is disabled.",
+          errors: [{ domain: "usageLimits", reason: "accessNotConfigured" }],
+        },
+      },
+      expectedReason: "accessNotConfigured",
+      remediationMatch: /Enable YouTube Data API v3/i,
+    },
+    {
+      label: "SERVICE_DISABLED in details",
+      body: {
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          message: "API disabled",
+          details: [{ reason: "SERVICE_DISABLED" }],
+        },
+      },
+      expectedReason: "accessNotConfigured",
+      remediationMatch: /Enable YouTube Data API v3/i,
+    },
+    {
+      label: "insufficientPermissions",
+      body: {
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          message: "Request had insufficient authentication scopes.",
+          errors: [{ domain: "global", reason: "insufficientPermissions" }],
+        },
+      },
+      expectedReason: "insufficientPermissions",
+      remediationMatch: /youtube\.force-ssl.*google-setup/i,
+    },
+    {
+      label: "quotaExceeded",
+      body: {
+        error: {
+          code: 403,
+          status: "RESOURCE_EXHAUSTED",
+          message: "The request cannot be completed because you have exceeded your quota.",
+          errors: [{ domain: "youtube.quota", reason: "quotaExceeded" }],
+        },
+      },
+      expectedReason: "quotaExceeded",
+      remediationMatch: /daily quota/i,
+    },
+    {
+      label: "dailyLimitExceeded",
+      body: {
+        error: {
+          code: 403,
+          message: "Daily Limit Exceeded",
+          errors: [{ domain: "usageLimits", reason: "dailyLimitExceeded" }],
+        },
+      },
+      expectedReason: "dailyLimitExceeded",
+      remediationMatch: /daily limit/i,
+    },
+    {
+      label: "youtubeSignupRequired",
+      body: {
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          message: "Unauthorized",
+          errors: [{ domain: "youtube.header", reason: "youtubeSignupRequired" }],
+        },
+      },
+      expectedReason: "youtubeSignupRequired",
+      remediationMatch: /active YouTube channel/i,
+    },
+    {
+      label: "forbidden",
+      body: {
+        error: {
+          code: 403,
+          status: "PERMISSION_DENIED",
+          message: "Forbidden",
+          errors: [{ domain: "youtube.channel", reason: "forbidden" }],
+        },
+      },
+      expectedReason: "forbidden",
+      remediationMatch: /channel owner or manager/i,
+    },
+    {
+      label: "accountSuspended",
+      body: {
+        error: {
+          code: 403,
+          errors: [{ reason: "accountSuspended" }],
+        },
+      },
+      expectedReason: "accountSuspended",
+      remediationMatch: /suspended or closed/i,
+    },
+  ];
+
+  for (const tc of cases) {
+    it(`surfaces allowlisted 403 reason "${tc.label}" in google_youtube_channel`, async () => {
+      const { client } = mock(Response.json(tc.body, { status: 403 }));
+      await assert.rejects(
+        () => client.channel(),
+        (err: unknown) =>
+          err instanceof ToolError &&
+          err.message.includes(`HTTP 403 (${tc.expectedReason}`) &&
+          tc.remediationMatch.test(err.message),
+      );
+    });
+  }
+
+  it("falls back safely on unknown, malformed, HTML, or empty 403 bodies without leaking tokens or raw text", async () => {
+    const secretToken = "ya29.a0AfB_super_secret_bearer_token_never_echo";
+    const unknownJson = JSON.stringify({
+      error: {
+        code: 403,
+        message: `Raw secret ${secretToken} and untrusted prose`,
+        errors: [{ reason: "unlistedCustomReason" }],
+      },
+    });
+    const parsedUnknown = parseYouTubeApiError(403, unknownJson);
+    assert.equal(parsedUnknown.reason, "unknown");
+    assert.match(parsedUnknown.message, /HTTP 403 \(unknown\)/);
+    assert.equal(parsedUnknown.message.includes(secretToken), false);
+    assert.equal(parsedUnknown.message.includes("unlistedCustomReason"), false);
+    assert.equal(parsedUnknown.message.includes("untrusted prose"), false);
+
+    const htmlBody = `<html><body>403 Forbidden Authorization: Bearer ${secretToken}</body></html>`;
+    const { client: htmlClient } = mock(
+      new Response(htmlBody, {
+        status: 403,
+        headers: { "Content-Type": "text/html", "X-Debug-Token": secretToken },
+      }),
+    );
+    await assert.rejects(
+      () => htmlClient.channel(),
+      (err: unknown) =>
+        err instanceof ToolError &&
+        err.message.includes("HTTP 403 (unknown)") &&
+        !err.message.includes(secretToken) &&
+        !err.message.includes("<html>"),
+    );
+
+    const { client: emptyClient } = mock(new Response(null, { status: 403 }));
+    await assert.rejects(
+      () => emptyClient.channel(),
+      (err: unknown) =>
+        err instanceof ToolError &&
+        err.message.includes("HTTP 403 (unknown)") &&
+        err.message.includes("google-setup"),
+    );
+
+    // HTTP 401 maps to authError
+    assert.match(formatYouTubeApiError(401, ""), /HTTP 401 \(authError\)/);
+  });
+
+  it("retries once with forceRefresh on HTTP 401 when using a token provider function", async () => {
+    let refreshes = 0;
+    const seenAuth: string[] = [];
+    const client = clientFor(
+      async (forceRefresh) => {
+        if (forceRefresh) {
+          refreshes += 1;
+          return "ya29.refreshed-token";
+        }
+        return "ya29.expired-token";
+      },
+      async (_url, init) => {
+        const auth = new Headers(init?.headers).get("Authorization") ?? "";
+        seenAuth.push(auth);
+        if (auth === "Bearer ya29.expired-token") {
+          return Response.json(
+            { error: { code: 401, status: "UNAUTHENTICATED", errors: [{ reason: "authError" }] } },
+            { status: 401 },
+          );
+        }
+        return channel();
+      },
+    );
+    const res = await client.channel();
+    assert.equal(res.channelId, channelId);
+    assert.equal(refreshes, 1);
+    assert.deepEqual(seenAuth, ["Bearer ya29.expired-token", "Bearer ya29.refreshed-token"]);
+  });
+});
+
+describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", () => {
+  it("enforces YouTube-only least-privilege scopes and rejects cloud-platform", () => {
+    assert.deepEqual(validateYouTubeScopes([]), [YOUTUBE_DEFAULT_SCOPE]);
+    assert.deepEqual(validateYouTubeScopes([YOUTUBE_READONLY_SCOPE]), [YOUTUBE_READONLY_SCOPE]);
+    assert.throws(
+      () => validateYouTubeScopes(["https://www.googleapis.com/auth/cloud-platform"]),
+      (err: unknown) => err instanceof ToolError && /not allowed/i.test(err.message),
+    );
+    assert.throws(
+      () =>
+        validateYouTubeScopes([
+          YOUTUBE_DEFAULT_SCOPE,
+          "https://www.googleapis.com/auth/cloud-platform",
+        ]),
+      ToolError,
+    );
+  });
+
+  it("parses Desktop app OAuth client JSON and rejects Web clients", () => {
+    assert.deepEqual(
+      parseDesktopClientJson(
+        JSON.stringify({
+          installed: {
+            client_id: "123456.apps.googleusercontent.com",
+            client_secret: "GOCSPX-test-secret",
+          },
+        }),
+      ),
+      { clientId: "123456.apps.googleusercontent.com", clientSecret: "GOCSPX-test-secret" },
+    );
+    assert.deepEqual(
+      parseDesktopClientJson(
+        JSON.stringify({ installed: { client_id: "123456.apps.googleusercontent.com" } }),
+      ),
+      { clientId: "123456.apps.googleusercontent.com" },
+    );
+    assert.throws(
+      () => parseDesktopClientJson(JSON.stringify({ web: { client_id: "web-id" } })),
+      /Desktop app OAuth client/,
+    );
+    assert.throws(() => parseDesktopClientJson("not-json"), /failed to parse JSON/);
+  });
+
+  it("builds PKCE S256 authorize URL without cloud-platform scope", () => {
+    const pkce = createPkceChallenge();
+    assert.equal(pkce.codeChallengeMethod, "S256");
+    assert.equal(
+      createHash("sha256").update(pkce.codeVerifier).digest("base64url"),
+      pkce.codeChallenge,
+    );
+    const url = new URL(
+      buildYouTubeAuthorizeUrl({
+        clientId: "123456.apps.googleusercontent.com",
+        redirectUri: "http://127.0.0.1:43210",
+        codeChallenge: pkce.codeChallenge,
+        state: pkce.state,
+      }),
+    );
+    assert.equal(`${url.origin}${url.pathname}`, "https://accounts.google.com/o/oauth2/v2/auth");
+    assert.equal(url.searchParams.get("scope"), YOUTUBE_DEFAULT_SCOPE);
+    assert.equal(url.searchParams.get("scope")?.includes("cloud-platform"), false);
+    assert.equal(url.searchParams.get("access_type"), "offline");
+    assert.equal(url.searchParams.get("code_challenge_method"), "S256");
+    assert.equal(url.searchParams.get("include_granted_scopes"), "false");
+  });
+
+  it("enforces strict loopback callback checks (method, host, path, state, code, errors)", async () => {
+    const server = await startLoopbackCallbackServer({
+      expectedState: "yt-state-123",
+      timeoutMs: 5000,
+    });
+    try {
+      const base = `http://127.0.0.1:${server.port}`;
+      assert.equal((await fetch(base, { method: "POST" })).status, 405);
+      assert.equal(
+        await rawHttpGet(server.port, "/?code=x&state=yt-state-123", "evil.example"),
+        403,
+      );
+      assert.equal((await fetch(`${base}/favicon.ico`)).status, 204);
+      assert.equal((await fetch(`${base}/other`)).status, 404);
+      assert.equal((await fetch(`${base}/?code=abc&state=wrong`)).status, 403);
+      assert.equal((await fetch(`${base}/?state=yt-state-123`)).status, 400);
+      assert.equal((await fetch(`${base}/?code=yt-auth-code&state=yt-state-123`)).status, 200);
+      assert.equal(await server.waitForCode(), "yt-auth-code");
+      assert.equal((await fetch(`${base}/?code=yt-auth-code&state=yt-state-123`)).status, 409);
+    } finally {
+      await server.close();
+    }
+
+    const errServer = await startLoopbackCallbackServer({
+      expectedState: "yt-err-state",
+      timeoutMs: 5000,
+    });
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${errServer.port}/?state=yt-err-state&error=access_denied&error_description=%3Cscript%3Exss%3C%2Fscript%3E`,
+      );
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      assert.equal(html.includes("<script>"), false);
+      assert.ok(html.includes("&lt;script&gt;xss&lt;/script&gt;"));
+      await assert.rejects(() => errServer.waitForCode(), /xss/);
+    } finally {
+      await errServer.close();
+    }
+  });
+
+  it("completes desktop loopback login via CLI, saves credentials at 0600, and hides secrets", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ops-yt-home-"));
+    dirs.push(home);
+    const clientFile = await asset(
+      "youtube-client.json",
+      JSON.stringify({
+        installed: {
+          client_id: "999999.apps.googleusercontent.com",
+          client_secret: "GOCSPX-client-secret-never-printed",
+        },
+      }),
+    );
+
+    // Arg parser checks
+    assert.throws(() => parseYouTubeLoginArgs(["--unknown"]), CliUsageError);
+    assert.throws(() => parseYouTubeLoginArgs(["--timeoutSec", "0"]), CliUsageError);
+    assert.throws(
+      () => parseYouTubeLoginArgs(["--readonly", "--scopes", YOUTUBE_DEFAULT_SCOPE]),
+      CliUsageError,
+    );
+    assert.throws(
+      () =>
+        parseYouTubeLoginArgs([
+          "--client-file",
+          clientFile,
+          "--scopes",
+          "https://www.googleapis.com/auth/cloud-platform",
+        ]),
+      ToolError,
+    );
+
+    const helpOut: string[] = [];
+    assert.equal(
+      await runYouTubeLogin(["--help"], {
+        env: { OPS_HOME: home },
+        stdout: (l) => helpOut.push(l),
+        stderr: () => {},
+      }),
+      0,
+    );
+    assert.match(helpOut.join("\n"), /youtube-login\.ts/);
+
+    assert.equal(
+      await runYouTubeLogin([], {
+        env: { OPS_HOME: home },
+        stdout: () => {},
+        stderr: () => {},
+      }),
+      2,
+    );
+
+    const secretAccess = "ya29.yt-access-token-secret-123";
+    const secretRefresh = "1//0g-yt-refresh-token-secret-456";
+    const stdoutLines: string[] = [];
+    const stderrLines: string[] = [];
+    let opened = false;
+    let seenCodeChallenge = "";
+    let seenVerifier = "";
+
+    const fetchImpl: FetchLike = async (url, init) => {
+      assert.equal(url, "https://oauth2.googleapis.com/token");
+      const params = new URLSearchParams(String(init?.body ?? ""));
+      assert.equal(params.get("grant_type"), "authorization_code");
+      assert.equal(params.get("client_id"), "999999.apps.googleusercontent.com");
+      assert.equal(params.get("client_secret"), "GOCSPX-client-secret-never-printed");
+      assert.equal(params.get("code"), "yt-code-99");
+      seenVerifier = params.get("code_verifier") ?? "";
+      return tokenJsonResponse({
+        access_token: secretAccess,
+        refresh_token: secretRefresh,
+        expires_in: 3600,
+        scope: YOUTUBE_DEFAULT_SCOPE,
+      });
+    };
+
+    const exitCode = await runYouTubeLogin(
+      ["--client-file", clientFile, "--no-open", "--timeoutSec", "5"],
+      {
+        env: { OPS_HOME: home },
+        nowMs: () => 1_750_000_000_000,
+        fetchImpl,
+        openBrowser: () => {
+          opened = true;
+        },
+        stdout: (line) => {
+          stdoutLines.push(line);
+          const m = line.match(/^OPS_GOOGLE_YOUTUBE_AUTH_URL=(.+)$/);
+          if (m?.[1]) {
+            const authUrl = new URL(m[1]);
+            seenCodeChallenge = authUrl.searchParams.get("code_challenge") ?? "";
+            assert.equal(authUrl.searchParams.get("scope"), YOUTUBE_DEFAULT_SCOPE);
+            const redirectUri = authUrl.searchParams.get("redirect_uri") ?? "";
+            const state = authUrl.searchParams.get("state") ?? "";
+            assert.ok(redirectUri.startsWith("http://127.0.0.1:"));
+            void fetch(`${redirectUri}/?code=yt-code-99&state=${encodeURIComponent(state)}`);
+          }
+        },
+        stderr: (line) => stderrLines.push(line),
+      },
+    );
+
+    assert.equal(exitCode, 0);
+    assert.equal(opened, false);
+    assert.equal(createHash("sha256").update(seenVerifier).digest("base64url"), seenCodeChallenge);
+    const combinedLogs = [...stdoutLines, ...stderrLines].join("\n");
+    assert.equal(combinedLogs.includes(secretAccess), false);
+    assert.equal(combinedLogs.includes(secretRefresh), false);
+    assert.equal(combinedLogs.includes("GOCSPX-client-secret-never-printed"), false);
+
+    const storePath = youtubeCredentialsPath({ OPS_HOME: home });
+    assert.ok(existsSync(storePath));
+    if (platform() !== "win32") {
+      assert.equal(statSync(storePath).mode & 0o777, 0o600);
+    }
+    const stored = readYouTubeCredentials({ OPS_HOME: home });
+    assert.ok(stored);
+    assert.equal(stored.accessToken, secretAccess);
+    assert.equal(stored.refreshToken, secretRefresh);
+    assert.deepEqual(stored.scopes, [YOUTUBE_DEFAULT_SCOPE]);
+  });
+
+  it("silently refreshes expiring YouTube tokens with single-flight locking and redacts secrets on error", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ops-yt-refresh-"));
+    dirs.push(home);
+    const env: NodeJS.ProcessEnv = { OPS_HOME: home };
+    const now = 1_750_000_000_000;
+
+    // Missing credentials fails fast
+    await assert.rejects(
+      () => ensureYouTubeAccessToken({ env, nowMs: () => now }),
+      (err: unknown) => err instanceof ToolError && /youtube-login\.ts/.test(err.message),
+    );
+
+    // Valid token returns without hitting network
+    writeYouTubeCredentials(
+      {
+        version: 1,
+        type: "youtube_oauth_desktop",
+        clientId: "123.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-refresh-secret",
+        scopes: [YOUTUBE_DEFAULT_SCOPE],
+        accessToken: "ya29.still-valid",
+        refreshToken: "1//rt-valid",
+        expiresAt: now + 3_600_000,
+        updatedAt: now,
+      },
+      env,
+    );
+    let calls = 0;
+    const valid = await ensureYouTubeAccessToken({
+      env,
+      nowMs: () => now,
+      fetchImpl: async () => {
+        calls += 1;
+        return tokenJsonResponse({}, 500);
+      },
+    });
+    assert.equal(valid, "ya29.still-valid");
+    assert.equal(calls, 0);
+
+    // Expiring token triggers single-flight refresh and persists new access token
+    writeYouTubeCredentials(
+      {
+        version: 1,
+        type: "youtube_oauth_desktop",
+        clientId: "123.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-refresh-secret",
+        scopes: [YOUTUBE_DEFAULT_SCOPE],
+        accessToken: "ya29.expiring-soon",
+        refreshToken: "1//rt-existing",
+        expiresAt: now + TOKEN_EXPIRY_BUFFER_MS - 10_000,
+        updatedAt: now,
+      },
+      env,
+    );
+    const fetchRefresh: FetchLike = async (_url, init) => {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      const body = new URLSearchParams(String(init?.body ?? ""));
+      assert.equal(body.get("grant_type"), "refresh_token");
+      assert.equal(body.get("refresh_token"), "1//rt-existing");
+      assert.equal(body.get("client_secret"), "GOCSPX-refresh-secret");
+      return tokenJsonResponse({
+        access_token: "ya29.brand-new",
+        expires_in: 3600,
+      });
+    };
+    const [t1, t2] = await Promise.all([
+      ensureYouTubeAccessToken({ env, nowMs: () => now, fetchImpl: fetchRefresh }),
+      ensureYouTubeAccessToken({ env, nowMs: () => now, fetchImpl: fetchRefresh }),
+    ]);
+    assert.equal(t1, "ya29.brand-new");
+    assert.equal(t2, "ya29.brand-new");
+    assert.equal(calls, 1);
+    assert.equal(readYouTubeCredentials(env)?.accessToken, "ya29.brand-new");
+    assert.equal(readYouTubeCredentials(env)?.refreshToken, "1//rt-existing");
+
+    // Revoked refresh token fails cleanly without leaking secrets
+    await assert.rejects(
+      () =>
+        refreshYouTubeCredentials({
+          force: true,
+          env,
+          nowMs: () => now,
+          fetchImpl: async () =>
+            tokenJsonResponse(
+              {
+                error: "invalid_grant",
+                error_description: "Token 1//rt-existing for GOCSPX-refresh-secret revoked",
+              },
+              400,
+            ),
+        }),
+      (err: unknown) =>
+        err instanceof ToolError &&
+        err.message.includes("invalid_grant") &&
+        err.message.includes("youtube-login.ts") &&
+        !err.message.includes("1//rt-existing") &&
+        !err.message.includes("GOCSPX-refresh-secret"),
+    );
+
+    // Direct loginYouTubeDesktop rejects token response missing refresh_token
+    await assert.rejects(
+      () =>
+        loginYouTubeDesktop({
+          client: { clientId: "123.apps.googleusercontent.com" },
+          env,
+          timeoutMs: 5000,
+          fetchImpl: async () =>
+            tokenJsonResponse({ access_token: "ya29.no-rt", expires_in: 3600 }),
+          onAuthorizeUrl: (authUrl) => {
+            const parsed = new URL(authUrl);
+            const redirectUri = parsed.searchParams.get("redirect_uri") ?? "";
+            const state = parsed.searchParams.get("state") ?? "";
+            void fetch(`${redirectUri}/?code=code-no-rt&state=${encodeURIComponent(state)}`);
+          },
+        }),
+      /did not return a refresh_token/,
+    );
   });
 });

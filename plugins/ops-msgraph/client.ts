@@ -55,6 +55,8 @@ export const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
 export const ATTACHMENT_MAX_COUNT = 10;
 export const ATTACHMENT_CHUNK_BYTES = 3 * 1024 * 1024;
 export const ATTACHMENT_UPLOAD_TIMEOUT_MS = 120_000;
+export const CONTENT_ID_PATTERN = "^[A-Za-z0-9._@-]{1,128}$";
+const CONTENT_ID_RE = new RegExp(CONTENT_ID_PATTERN);
 
 const TENANT_RE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/;
 const APP_ID_RE = /^[A-Za-z0-9._-]{8,128}$/;
@@ -185,6 +187,17 @@ export interface AttachmentUploadFile {
   name: string;
   size: number;
   contentType?: string;
+  isInline?: boolean;
+  contentId?: string;
+}
+
+export function validateContentId(raw: string, field = "contentId"): string {
+  if (!CONTENT_ID_RE.test(raw)) {
+    throw new ToolError(
+      `${field} must be a safe Content-ID slug matching ${CONTENT_ID_PATTERN} (no angle brackets, spaces, or control characters)`,
+    );
+  }
+  return raw;
 }
 
 const refreshInFlight = new Map<string, Promise<MsgraphConnection>>();
@@ -1479,12 +1492,17 @@ export function simpleFileAttachment(file: AttachmentUploadFile): JsonObject {
       `${file.name} is larger than ${ATTACHMENT_SIMPLE_MAX_BYTES} bytes and needs an upload session`,
     );
   }
+  const contentId =
+    file.contentId !== undefined ? validateContentId(file.contentId, "contentId") : undefined;
+  const isInline = file.isInline ?? (contentId !== undefined ? true : undefined);
   const attachment: JsonObject = {
     "@odata.type": "#microsoft.graph.fileAttachment",
     name: file.name,
     contentBytes: readFileSync(file.path).toString("base64"),
   };
   if (file.contentType) attachment.contentType = file.contentType;
+  if (isInline !== undefined) attachment.isInline = isInline;
+  if (contentId !== undefined) attachment.contentId = contentId;
   return attachment;
 }
 
@@ -1509,12 +1527,17 @@ export async function attachFilesToMessage(
         );
         return;
       }
+      const contentId =
+        file.contentId !== undefined ? validateContentId(file.contentId, "contentId") : undefined;
+      const isInline = file.isInline ?? (contentId !== undefined ? true : undefined);
       const item: JsonObject = {
         attachmentType: "file",
         name: file.name,
         size: file.size,
       };
       if (file.contentType) item.contentType = file.contentType;
+      if (isInline !== undefined) item.isInline = isInline;
+      if (contentId !== undefined) item.contentId = contentId;
       const session = await graph<{ uploadUrl?: string }>(
         {
           method: "post",
