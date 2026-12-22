@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it, vi } from "vitest";
-import { makeContext } from "../packages/core/mcp-server.ts";
+import { callTool, makeContext } from "../packages/core/mcp-server.ts";
 import { parseAccount, parseModelList, parsePlan } from "../plugins/ops-models/account.ts";
-import modelsProvider from "../plugins/ops-models/provider.ts";
+import { ToolError } from "../plugins/ops-models/lib/core/schema-helpers.ts";
+import modelsProvider, { assertValidModelIdentifier } from "../plugins/ops-models/provider.ts";
 import { type AccountView, route } from "../plugins/ops-models/route.ts";
 
 const SUBAGENTS = [
@@ -205,5 +206,50 @@ describe("model routing", () => {
     assert.equal(unnamed.billing, "included");
     assert.equal(unnamed.model, "grok-4.7");
     assert.match(unnamed.reason, /model list is missing/);
+  });
+});
+
+describe("models_route identifier validation", () => {
+  it("accepts strict subagent and model slugs and rejects display names with actionable guidance", async () => {
+    for (const valid of [
+      "evp-rd",
+      "code-reviewer",
+      "code_reviewer",
+      "grok-4.7-high-fast",
+      "claude-opus-5-5-medium",
+      "gpt-5.6-sol-high",
+      "provider:model+v1",
+    ]) {
+      assert.doesNotThrow(() => assertValidModelIdentifier(valid, "subagents[0]", "subagent"));
+    }
+
+    for (const bad of ["Code Reviewer", "EVP R&D", "Claude Opus 4.5 (High)", "-leading", ""]) {
+      await assert.rejects(
+        () =>
+          callTool(modelsProvider, modelsProvider.tools, "models_route", {
+            task: "hard",
+            subagents: [bad],
+          }),
+        (err: unknown) =>
+          err instanceof ToolError &&
+          /subagents\[0\]/.test(err.message) &&
+          /evp-rd/.test(err.message) &&
+          /code-reviewer/.test(err.message) &&
+          /not display names/.test(err.message),
+      );
+    }
+
+    await assert.rejects(
+      () =>
+        callTool(modelsProvider, modelsProvider.tools, "models_route", {
+          task: "frontier",
+          prefer: "Claude Opus 4.5",
+        }),
+      (err: unknown) =>
+        err instanceof ToolError &&
+        /prefer/.test(err.message) &&
+        /grok-4\.7/.test(err.message) &&
+        /not display names/.test(err.message),
+    );
   });
 });

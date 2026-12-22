@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { SERVE_ORIGIN, serveToken } from "../packages/core/suite.ts";
+import { isHubConnectionRefused } from "./serve-client.ts";
 
 const checks = {
   control: {
@@ -103,19 +104,23 @@ export async function investigationProbe(route: string, request = fetch, credent
       step = "verified";
       return result(true);
     } catch (error) {
+      const refused = isHubConnectionRefused(error);
       const transient =
+        refused ||
         error instanceof Unavailable ||
         (error instanceof DOMException && error.name === "TimeoutError") ||
         (error instanceof TypeError &&
           error.cause instanceof Error &&
           "code" in error.cause &&
-          ["ECONNREFUSED", "ECONNRESET"].includes(String(error.cause.code)));
+          String(error.cause.code) === "ECONNRESET");
       if (!transient || attempt === 1)
         return result(
           false,
-          step === "read"
-            ? "Verify read-only provider sign-in and scope, then repeat the probe."
-            : "Check ops status and the worker credential. Stop this route until verified.",
+          refused
+            ? "Read hub refused connection (ECONNREFUSED — may have stopped after idle timeout on a resumed session). Run `ops serve --background` (or `ops serve --restart`), verify `ops status`, and retry."
+            : step === "read"
+              ? "Verify read-only provider sign-in and scope, then repeat the probe."
+              : "Check ops status and the worker credential. Stop this route until verified.",
         );
     } finally {
       attempts.push({ step, elapsedMs: Date.now() - start });

@@ -1871,5 +1871,38 @@
     "expect": {
       "decision": "allow"
     }
+  },
+  {
+    "name": "gitops: resolved literal PowerShell branch variable allowed",
+    "event": "beforeShell",
+    "input": {
+      "command": "$branch = 'octocat/feat/my-fix'; git worktree add -B $branch /tmp/wt origin/dev"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "gitops: resolved invalid PowerShell branch variable denied",
+    "event": "beforeShell",
+    "input": {
+      "command": "$branch = 'bad-branch'; git worktree add -B $branch /tmp/wt origin/dev"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "gitops: unresolved branch variable denied with guidance",
+    "event": "beforeShell",
+    "input": {
+      "command": "git worktree add -B $branch /tmp/wt origin/dev"
+    },
+    "expect": {
+      "decision": "deny"
+    },
+    "match": {
+      "agentMessage": "unresolved variable.*<github-user>/<type>/<kebab-name>"
+    }
   }
 ]

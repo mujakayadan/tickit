@@ -18,10 +18,12 @@ import { ALWAYS_ON, suitePlugins } from "../packages/core/suite.ts";
 import { ToolError } from "../plugins/ops-control/lib/core/schema-helpers.ts";
 import control from "../plugins/ops-control/provider.ts";
 import {
+  boundSubmitReportResult,
   type FeedbackReport,
   loadReportStore,
   MAX_ACTIVE_REPORTS,
   MAX_AUDIT_TAIL,
+  MAX_REPORT_RESPONSE_CHARS,
   MAX_REPORTS,
   reportsPath,
   saveReportStore,
@@ -865,5 +867,82 @@ describe("ops-control feedback reports", () => {
     assert.match(out, /RPT-0001\s+triaged\s+bug\s+ops-github\s+x3\s+PR list fails/);
     assert.match(out, /code_fix \| #205 \| https:\/\/github\.com\/example\/tickit\/pull\/206/);
     assert.match(out, /store\s+.*\(1\/1\)/);
+  });
+
+  it("always returns compact, valid, bounded JSON from control_report even with huge diagnostics", async () => {
+    mkdirSync(join(dir, "audit"), { recursive: true });
+    const now = new Date("2026-12-08T16:00:00.000Z");
+    const today = now.toISOString().slice(0, 10);
+    const hugeArgs = Object.fromEntries(
+      Array.from({ length: 80 }, (_, k) => [
+        `field_${k}`,
+        { nested: Array.from({ length: 30 }, (_, j) => `value-${k}-${j}-${"x".repeat(400)}`) },
+      ]),
+    );
+    const auditLines = Array.from({ length: 12 }, (_, i) =>
+      JSON.stringify({
+        seq: i + 1,
+        source: "mcp",
+        server: "ops-control-read",
+        tool: "control_report",
+        ok: false,
+        error: `ECONNREFUSED 127.0.0.1:47821 ${"e".repeat(600)}`,
+        args: hugeArgs,
+        result: "r".repeat(2000),
+      }),
+    );
+    writeFileSync(join(dir, "audit", `${today}.jsonl`), auditLines.join("\n"));
+
+    const res = await submitReport(
+      {
+        type: "mcp_down",
+        component: "ops-models",
+        toolName: "models_route",
+        title: "Read hub unavailable on resumed session",
+        summary: `Hit ECONNREFUSED calling models_route ${"s".repeat(1500)}`,
+        error: `connect ECONNREFUSED 127.0.0.1:47821 ${"d".repeat(1500)}`,
+      },
+      {
+        home: dir,
+        pluginsDir,
+        now,
+        nodeVersion: "24.0.0",
+        probeHealth: async () => ({
+          pid: 999,
+          port: 47821,
+          servers: Array.from({ length: 200 }, (_, i) => `ops-server-${i}-${"n".repeat(40)}`),
+        }),
+      },
+    );
+
+    const serialized = JSON.stringify(res, null, 2);
+    assert.ok(
+      serialized.length <= MAX_REPORT_RESPONSE_CHARS,
+      `expected <= ${MAX_REPORT_RESPONSE_CHARS} chars, got ${serialized.length}`,
+    );
+    const reparsed = JSON.parse(serialized) as typeof res;
+    assert.equal(reparsed.id, "RPT-0001");
+    assert.equal(reparsed.status, "open");
+    assert.equal(reparsed.occurrences, 1);
+    assert.equal(reparsed.notice, UNTRUSTED_NOTICE);
+    assert.ok(
+      reparsed.driftHints.some((h) => /ECONNREFUSED.*resumed session|ops serve --restart/i.test(h)),
+    );
+
+    // Even under a tight explicit budget, boundSubmitReportResult produces valid JSON with key fields.
+    const tight = boundSubmitReportResult(
+      {
+        ...res,
+        driftHints: Array.from({ length: 25 }, (_, i) => `Hint #${i}: ${"h".repeat(500)}`),
+      },
+      1200,
+    );
+    const tightJson = JSON.stringify(tight, null, 2);
+    assert.ok(tightJson.length <= 1200, `expected <= 1200 chars, got ${tightJson.length}`);
+    const parsedTight = JSON.parse(tightJson) as typeof tight;
+    assert.equal(parsedTight.id, "RPT-0001");
+    assert.equal(parsedTight.status, "open");
+    assert.equal(parsedTight.occurrences, 1);
+    assert.ok(Array.isArray(parsedTight.driftHints));
   });
 });

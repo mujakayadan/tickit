@@ -287,6 +287,55 @@ describe("gitops branch guardrails", () => {
     assert.equal(decide("git switch -c 'octocat/fix/Login'"), "deny");
     assert.equal(decide("git checkout -b \"octocat/feat/mismatched'"), "deny");
   });
+  it("resolves same-command literal branch variables, blocks invalid resolved values, and explains unresolved vars", () => {
+    const evalCmd = (command: string) => evaluateShell(normalizeCommand(command), SHELL_RULES);
+
+    // Valid PowerShell and POSIX literal assignments in the same command are allowed.
+    for (const cmd of [
+      "$branch = 'octocat/feat/my-fix'; git worktree add -B $branch /tmp/wt origin/dev",
+      '$branch = "octocat/feat/my-fix"; git -C /tmp/repo worktree add -B "$branch" /tmp/wt origin/dev',
+      "$branch = 'octocat/fix/login'\ngit checkout -b $branch",
+      'BRANCH="octocat/feat/my-fix" && git switch -c "$BRANCH"',
+      "BRANCH='octocat/chore/deps'; git checkout -b \"${BRANCH}\"",
+      "BRANCH=octocat/docs/readme; git branch $BRANCH",
+      "$user = 'octocat'; $branch = \"$user/feat/composed\"; git switch -c $branch",
+      "$branch = 'octocat/feat/long-flag'; git switch --create $branch",
+    ]) {
+      assert.equal(decide(cmd), "allow", cmd);
+    }
+
+    // Resolved invalid branch values stay denied by git-branch-name.
+    for (const cmd of [
+      "$branch = 'bad-branch'; git worktree add -B $branch /tmp/wt origin/dev",
+      'BRANCH="octocat/fix/UpperCase" && git checkout -b "$BRANCH"',
+      "$branch = 'octocat/feat/bad;name'; git switch -c $branch",
+      "$branch = 'octocat/feat/ok'; git checkout -b '$branch'",
+    ]) {
+      const res = evalCmd(cmd);
+      assert.equal(res.permission, "deny", cmd);
+      assert.ok(
+        res.matches.some((m) => m.id === "git-branch-name"),
+        `${cmd} -> ${res.matches.map((m) => m.id).join(",")}`,
+      );
+    }
+
+    // Unresolved or dynamically reassigned variables are denied with a clear literal-branch hint.
+    for (const cmd of [
+      "git worktree add -B $branch /tmp/wt origin/dev",
+      'git checkout -b "$BRANCH"',
+      'git switch -c "${branch}"',
+      "git switch -c $(git rev-parse --short HEAD)",
+      '$branch = "octocat/feat/ok"; $branch = $(git branch --show-current); git checkout -b $branch',
+      'git checkout -b "$env:MY_BRANCH"',
+    ]) {
+      const res = evalCmd(cmd);
+      assert.equal(res.permission, "deny", cmd);
+      const match = res.matches.find((m) => m.id === "git-branch-name-unresolved");
+      assert.ok(match, `${cmd} -> ${res.matches.map((m) => m.id).join(",")}`);
+      assert.match(match.reason, /<github-user>\/<type>\/<kebab-name>/);
+      assert.match(match.reason, /literal/i);
+    }
+  });
 });
 
 describe("win-sandbox-schannel-https guardrail", () => {

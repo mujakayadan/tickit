@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
 import { loadConfig } from "../packages/core/config.ts";
 import type { Provider } from "../packages/core/types.ts";
-import { signInFix } from "../scripts/doctor.ts";
+import { readHubRow, signInFix } from "../scripts/doctor.ts";
 
 const tempDirs: string[] = [];
 const prevOpsConfig = process.env.OPS_CONFIG;
@@ -63,5 +63,50 @@ describe("doctor signInFix", () => {
 
     const noCfg = signInFix(fakeProvider, "read", undefined);
     assert.match(noCfg, /in your terminal: demo login/);
+  });
+});
+
+describe("doctor readHubRow", () => {
+  it("reports healthy, restarted, missing-route, occupied, and idle-shutdown states with clear fixes", () => {
+    const ok = readHubRow({
+      health: { pid: 100, port: 47821, servers: ["control", "models"] },
+      listener: { listening: true, pid: 100 },
+      expectedServers: ["control", "models"],
+    });
+    assert.equal(ok.status, "OK");
+    assert.match(ok.detail, /pid 100 \(2 servers\)/);
+
+    const restarted = readHubRow({
+      health: { pid: 101, port: 47821, servers: ["control", "models"] },
+      listener: { listening: true, pid: 101 },
+      restarted: true,
+      expectedServers: ["control", "models"],
+    });
+    assert.equal(restarted.status, "OK");
+    assert.match(restarted.detail, /restarted.*resumed sessions/i);
+
+    const missingRoute = readHubRow({
+      health: { pid: 102, port: 47821, servers: ["control"] },
+      listener: { listening: true, pid: 102 },
+      expectedServers: ["control", "models"],
+    });
+    assert.equal(missingRoute.status, "WARN");
+    assert.match(missingRoute.detail, /missing route\(s\): models/);
+    assert.match(missingRoute.fix ?? "", /ops serve --restart/);
+
+    const occupied = readHubRow({
+      health: undefined,
+      listener: { listening: true, pid: 555 },
+    });
+    assert.equal(occupied.status, "FAIL");
+    assert.match(occupied.fix ?? "", /ops serve --restart/);
+
+    const down = readHubRow({
+      health: undefined,
+      listener: { listening: false },
+    });
+    assert.equal(down.status, "WARN");
+    assert.match(down.detail, /connection refused.*idle timeout.*resumed session/i);
+    assert.match(down.fix ?? "", /ops serve --background/);
   });
 });
