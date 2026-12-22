@@ -25,6 +25,7 @@ const MAX_LOG = 1_000_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export const serveLogPath = () => join(opsHome(), "serve.log");
+export const routerMetricsPath = () => join(opsHome(), "router-metrics.jsonl");
 
 const DEFAULT_HUB_IDLE_TIMEOUT_MS = "900000";
 
@@ -62,6 +63,10 @@ export function serveCommandArgs(
   if (skillMode) args.push("--skill-mode", skillMode);
   const adapterHint = env.OPS_ADAPTER_HINT?.trim();
   if (adapterHint) args.push("--adapter-hint", adapterHint);
+  const metricsFile = env.OPS_ROUTER_METRICS_FILE?.trim();
+  if (metricsFile !== "0") {
+    args.push("--metrics-file", metricsFile || routerMetricsPath());
+  }
   return args;
 }
 
