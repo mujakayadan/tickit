@@ -24,6 +24,78 @@
     }
   },
   {
+    "name": "resume list is a read",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-yarba-read",
+      "mcpTool": "yarba_resume_list",
+      "toolInput": "{\"limit\":5}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "application list is a read",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-yarba-read",
+      "mcpTool": "yarba_application_list",
+      "toolInput": "{\"limit\":10}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "resume create write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-yarba-write",
+      "mcpTool": "yarba_resume_create",
+      "toolInput": "{\"jobDescription\":\"Senior TypeScript engineer building MCP tooling.\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "resume fit pages write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-yarba-write",
+      "mcpTool": "yarba_resume_fit_pages",
+      "toolInput": "{\"resumeId\":\"507f1f77bcf86cd799439011\",\"targetPages\":1}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "cover letter create write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-yarba-write",
+      "mcpTool": "yarba_cover_letter_create",
+      "toolInput": "{\"resumeId\":\"507f1f77bcf86cd799439011\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "resume pdf save write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-yarba-write",
+      "mcpTool": "yarba_resume_pdf_save",
+      "toolInput": "{\"resumeId\":\"507f1f77bcf86cd799439011\",\"outPath\":\"/tmp/resume.pdf\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
     "name": "unknown yarba tool denied",
     "event": "beforeMcp",
     "input": {

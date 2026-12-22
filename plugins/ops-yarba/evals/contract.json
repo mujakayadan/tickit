@@ -1,0 +1,21 @@
+[
+  { "name": "resume list rejects limit below 1", "server": "read", "tool": "yarba_resume_list", "arguments": { "limit": 0 }, "expectError": "must be >= 1" },
+  { "name": "resume list rejects limit above 50", "server": "read", "tool": "yarba_resume_list", "arguments": { "limit": 51 }, "expectError": "must be <= 50" },
+  { "name": "resume list rejects empty searchTerm", "server": "read", "tool": "yarba_resume_list", "arguments": { "searchTerm": "" }, "expectError": "too short" },
+  { "name": "resume get rejects malformed resumeId", "server": "read", "tool": "yarba_resume_get", "arguments": { "resumeId": "../secret" }, "expectError": "Invalid arguments" },
+  { "name": "resume pdf rejects malformed resumeId", "server": "read", "tool": "yarba_resume_pdf", "arguments": { "resumeId": "short" }, "expectError": "Invalid arguments" },
+  { "name": "application list rejects limit above 50", "server": "read", "tool": "yarba_application_list", "arguments": { "limit": 51 }, "expectError": "must be <= 50" },
+  { "name": "application list rejects invalid status", "server": "read", "tool": "yarba_application_list", "arguments": { "status": "../bad" }, "expectError": "Invalid arguments" },
+  { "name": "resume create rejects short jobDescription", "server": "write", "tool": "yarba_resume_create", "arguments": { "jobDescription": "short" }, "expectError": "too short" },
+  { "name": "resume create rejects invalid templateId", "server": "write", "tool": "yarba_resume_create", "arguments": { "jobDescription": "Senior engineer building distributed systems.", "templateId": "fancy" }, "expectError": "must be one of" },
+  { "name": "resume create rejects invalid targetPages", "server": "write", "tool": "yarba_resume_create", "arguments": { "jobDescription": "Senior engineer building distributed systems.", "targetPages": 3 }, "expectError": "must be <= 2" },
+  { "name": "resume create rejects non-http jobDescriptionUrl", "server": "write", "tool": "yarba_resume_create", "arguments": { "jobDescription": "Senior engineer building distributed systems.", "jobDescriptionUrl": "ftp://example.com/job" }, "expectError": "Invalid arguments" },
+  { "name": "resume create rejects unknown arguments", "server": "write", "tool": "yarba_resume_create", "arguments": { "jobDescription": "Senior engineer building distributed systems.", "extra": true }, "expectError": "is not allowed" },
+  { "name": "resume fit pages rejects malformed resumeId", "server": "write", "tool": "yarba_resume_fit_pages", "arguments": { "resumeId": "../bad", "targetPages": 1 }, "expectError": "Invalid arguments" },
+  { "name": "resume fit pages rejects targetPages below 1", "server": "write", "tool": "yarba_resume_fit_pages", "arguments": { "resumeId": "507f1f77bcf86cd799439011", "targetPages": 0 }, "expectError": "must be >= 1" },
+  { "name": "cover letter create rejects malformed resumeId", "server": "write", "tool": "yarba_cover_letter_create", "arguments": { "resumeId": "../bad" }, "expectError": "Invalid arguments" },
+  { "name": "resume pdf save rejects missing outPath", "server": "write", "tool": "yarba_resume_pdf_save", "arguments": { "resumeId": "507f1f77bcf86cd799439011" }, "expectError": "outPath is required" },
+  { "name": "resume pdf save rejects relative outPath", "server": "write", "tool": "yarba_resume_pdf_save", "arguments": { "resumeId": "507f1f77bcf86cd799439011", "outPath": "relative/resume.pdf" }, "expectError": "must be absolute" },
+  { "name": "resume pdf save rejects parent traversal in outPath", "server": "write", "tool": "yarba_resume_pdf_save", "arguments": { "resumeId": "507f1f77bcf86cd799439011", "outPath": "/tmp/../etc/passwd" }, "expectError": "must not contain '..'" },
+  { "name": "resume pdf save rejects unknown arguments", "server": "write", "tool": "yarba_resume_pdf_save", "arguments": { "resumeId": "507f1f77bcf86cd799439011", "outPath": "/tmp/resume.pdf", "extra": true }, "expectError": "is not allowed" }
+]

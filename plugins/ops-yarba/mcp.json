@@ -5,6 +5,14 @@
       "headers": {
         "Authorization": "Bearer ${env:OPS_MCP_TOKEN}"
       }
+    },
+    "ops-yarba-write": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/lib/core/run-mcp.ts",
+        "--tier",
+        "write"
+      ]
     }
   }
 }
