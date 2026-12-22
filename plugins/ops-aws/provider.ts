@@ -1,6 +1,9 @@
-import { readFileSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import {
+  bool,
   freeform,
   int,
   list,
@@ -36,6 +39,38 @@ const stackName = str("CloudFormation stack name or id.", {
 const changeSetName = str("Change set name.", { pattern: "^[A-Za-z][A-Za-z0-9-]{0,127}$" });
 const cluster = str("ECS cluster name or ARN.", { pattern: "^[A-Za-z0-9:/_.-]{1,255}$" });
 const service = str("ECS service name or ARN.", { pattern: "^[A-Za-z0-9:/_.-]{1,255}$" });
+
+export const CLOUDFRONT_FUNCTION_MAX_BYTES = 10 * 1024;
+export const CLOUDFRONT_INVALIDATION_MAX_PATHS = 50;
+
+const cloudFrontDistributionId = str("CloudFront distribution ID (e.g. E1234567890ABC).", {
+  pattern: "^[A-Z0-9]{10,25}$",
+});
+const cloudFrontFunctionName = str(
+  "CloudFront Function name (1-64 chars: letters, digits, hyphens, underscores).",
+  { pattern: "^[A-Za-z0-9_-]{1,64}$" },
+);
+const cloudFrontFunctionArn = str(
+  "Published CloudFront Function ARN (arn:aws:cloudfront::<account>:function/<name>).",
+  { pattern: "^arn:aws[a-z-]*:cloudfront::[0-9]{12}:function/[A-Za-z0-9_-]{1,64}$" },
+);
+const cloudFrontEventType = oneOf(
+  ["viewer-request", "viewer-response"],
+  "CloudFront viewer event type for the default cache behavior.",
+);
+const cloudFrontRuntime = oneOf(
+  ["cloudfront-js-2.0", "cloudfront-js-1.0"],
+  "CloudFront Functions JavaScript runtime.",
+  "cloudfront-js-2.0",
+);
+const cloudFrontStage = oneOf(["DEVELOPMENT", "LIVE"], "CloudFront Function stage.");
+const cloudFrontEtag = str("Expected CloudFront ETag for optimistic concurrency control.", {
+  pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+});
+const cloudFrontInvalidationPath = str(
+  "Invalidation path starting with '/' (e.g. '/*' or '/assets/*'; '*' wildcard only allowed at the end).",
+  { pattern: "^/[^\\s]{0,1023}$", minLength: 1, maxLength: 1024 },
+);
 
 const READ_OPERATION = /^(describe|list|get|lookup|search|batch-get|head)-/;
 const SECRET_OPERATIONS = [
@@ -92,6 +127,244 @@ interface CostResponse {
   ResultsByTime?: {
     Groups?: { Keys: string[]; Metrics: { UnblendedCost: { Amount: string } } }[];
   }[];
+}
+
+type CloudFrontEventType = "viewer-request" | "viewer-response";
+
+interface CloudFrontFunctionAssociation {
+  FunctionARN: string;
+  EventType: CloudFrontEventType;
+}
+
+interface CloudFrontLambdaAssociation {
+  LambdaFunctionARN?: string;
+  EventType?: string;
+}
+
+interface CloudFrontDefaultCacheBehavior extends JsonObject {
+  TargetOriginId?: string;
+  ViewerProtocolPolicy?: string;
+  FunctionAssociations?: {
+    Quantity: number;
+    Items?: CloudFrontFunctionAssociation[];
+  };
+  LambdaFunctionAssociations?: {
+    Quantity: number;
+    Items?: CloudFrontLambdaAssociation[];
+  };
+}
+
+export interface CloudFrontDistributionConfig extends JsonObject {
+  Comment?: string;
+  Enabled?: boolean;
+  DefaultRootObject?: string;
+  Aliases?: { Quantity: number; Items?: string[] };
+  DefaultCacheBehavior?: CloudFrontDefaultCacheBehavior;
+}
+
+interface CloudFrontDistributionSummary {
+  Id?: string;
+  ARN?: string;
+  DomainName?: string;
+  Status?: string;
+  Enabled?: boolean;
+  Comment?: string;
+  LastModifiedTime?: string;
+  Aliases?: { Quantity?: number; Items?: string[] };
+  DefaultCacheBehavior?: CloudFrontDefaultCacheBehavior;
+}
+
+interface CloudFrontKeyValueStoreAssociations {
+  Quantity: number;
+  Items?: { KeyValueStoreARN: string }[];
+}
+
+interface CloudFrontFunctionConfig {
+  Comment: string;
+  Runtime: "cloudfront-js-2.0" | "cloudfront-js-1.0";
+  KeyValueStoreAssociations?: CloudFrontKeyValueStoreAssociations;
+}
+
+interface CloudFrontFunctionSummary {
+  Name?: string;
+  Status?: string;
+  FunctionConfig?: CloudFrontFunctionConfig;
+  FunctionMetadata?: {
+    FunctionARN?: string;
+    Stage?: string;
+    CreatedTime?: string;
+    LastModifiedTime?: string;
+  };
+}
+
+interface CloudFrontFunctionResponse {
+  ETag?: string;
+  Location?: string;
+  FunctionSummary?: CloudFrontFunctionSummary;
+}
+
+interface CloudFrontDistributionConfigResponse {
+  ETag?: string;
+  DistributionConfig?: CloudFrontDistributionConfig;
+}
+
+interface CloudFrontUpdateDistributionResponse {
+  ETag?: string;
+  Distribution?: {
+    Id?: string;
+    ARN?: string;
+    Status?: string;
+    DomainName?: string;
+    LastModifiedTime?: string;
+  };
+}
+
+interface CloudFrontInvalidationResponse {
+  Location?: string;
+  Invalidation?: {
+    Id?: string;
+    Status?: string;
+    CreateTime?: string;
+    InvalidationBatch?: {
+      Paths?: { Quantity?: number; Items?: string[] };
+      CallerReference?: string;
+    };
+  };
+}
+
+function assertTypedConfirm(actual: string, expected: string): void {
+  if (actual !== expected) {
+    throw new ToolError(
+      `Confirmation mismatch. Re-run with confirm="${expected}" only after the user explicitly approves this exact target.`,
+    );
+  }
+}
+
+export function validateCloudFrontFunctionCode(code: string): number {
+  if (!code.trim()) {
+    throw new ToolError("CloudFront Function code must not be empty.");
+  }
+  const bytes = Buffer.byteLength(code, "utf8");
+  if (bytes > CLOUDFRONT_FUNCTION_MAX_BYTES) {
+    throw new ToolError(
+      `CloudFront Function code is ${bytes} bytes, exceeding the ${CLOUDFRONT_FUNCTION_MAX_BYTES}-byte (10 KiB) CloudFront limit.`,
+    );
+  }
+  return bytes;
+}
+
+export function validateInvalidationPaths(paths: readonly string[]): string[] {
+  if (paths.length === 0) {
+    throw new ToolError("Provide at least one invalidation path (e.g. '/*').");
+  }
+  if (paths.length > CLOUDFRONT_INVALIDATION_MAX_PATHS) {
+    throw new ToolError(
+      `Too many invalidation paths (${paths.length}); maximum is ${CLOUDFRONT_INVALIDATION_MAX_PATHS}.`,
+    );
+  }
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const p of paths) {
+    if (!p.startsWith("/")) {
+      throw new ToolError(`Invalidation path "${p}" must start with "/".`);
+    }
+    if (p.length > 1024) {
+      throw new ToolError(`Invalidation path "${p.slice(0, 40)}..." exceeds 1024 characters.`);
+    }
+    if (/\s/.test(p)) {
+      throw new ToolError(`Invalidation path "${p}" must not contain whitespace.`);
+    }
+    for (let i = 0; i < p.length; i++) {
+      const code = p.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        throw new ToolError("Invalidation path must not contain control characters.");
+      }
+    }
+    const starIdx = p.indexOf("*");
+    if (starIdx !== -1 && starIdx !== p.length - 1) {
+      throw new ToolError(
+        `Invalidation path "${p}" may only use "*" wildcard at the end of the path.`,
+      );
+    }
+    if (!seen.has(p)) {
+      seen.add(p);
+      unique.push(p);
+    }
+  }
+  return unique;
+}
+
+export function attachFunctionToDistributionConfig(
+  config: CloudFrontDistributionConfig,
+  functionArn: string,
+  eventType: CloudFrontEventType,
+): {
+  updatedConfig: CloudFrontDistributionConfig;
+  previousFunctionArn: string | null;
+  functionAssociations: CloudFrontFunctionAssociation[];
+  changed: boolean;
+} {
+  const defaultBehavior = config.DefaultCacheBehavior;
+  if (!defaultBehavior || typeof defaultBehavior !== "object") {
+    throw new ToolError("DistributionConfig is missing DefaultCacheBehavior.");
+  }
+  const lambdaConflicts = (defaultBehavior.LambdaFunctionAssociations?.Items ?? []).filter(
+    (item) => item.EventType === eventType,
+  );
+  if (lambdaConflicts.length > 0) {
+    throw new ToolError(
+      `DefaultCacheBehavior already has a Lambda@Edge association for "${eventType}". CloudFront does not allow both Lambda@Edge and a CloudFront Function on the same event type.`,
+    );
+  }
+  const existing = defaultBehavior.FunctionAssociations?.Items ?? [];
+  const previous = existing.find((item) => item.EventType === eventType);
+  const previousFunctionArn = previous?.FunctionARN ?? null;
+  if (previousFunctionArn === functionArn) {
+    return {
+      updatedConfig: structuredClone(config),
+      previousFunctionArn,
+      functionAssociations: existing.map((item) => ({ ...item })),
+      changed: false,
+    };
+  }
+  const nextItems: CloudFrontFunctionAssociation[] = [
+    ...existing.filter((item) => item.EventType !== eventType).map((item) => ({ ...item })),
+    { FunctionARN: functionArn, EventType: eventType },
+  ];
+  const updatedConfig = structuredClone(config);
+  updatedConfig.DefaultCacheBehavior = {
+    ...updatedConfig.DefaultCacheBehavior,
+    FunctionAssociations: {
+      Quantity: nextItems.length,
+      Items: nextItems,
+    },
+  };
+  return {
+    updatedConfig,
+    previousFunctionArn,
+    functionAssociations: nextItems,
+    changed: true,
+  };
+}
+
+function isNoSuchFunctionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\bNoSuchFunctionExists\b/i.test(msg);
+}
+
+async function withTempFile<T>(
+  filename: string,
+  content: string,
+  fn: (filePath: string) => Promise<T>,
+): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), "ops-aws-cf-"));
+  const filePath = join(dir, filename);
+  try {
+    writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600 });
+    return await fn(filePath);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function regionArgs(a: { region?: string }, pcfg: ProviderConfig): string[] {
@@ -483,6 +756,101 @@ const tools = [
     },
   }),
   tool({
+    name: "aws_cloudfront_distributions",
+    title: "List or inspect CloudFront distributions",
+    tier: "read",
+    description:
+      "List CloudFront distributions or inspect one distribution's ETag and default cache behavior function associations (omits origin custom headers).",
+    input: obj({
+      distributionId: cloudFrontDistributionId,
+    }),
+    scope,
+    run: async (a, { cli }) => {
+      if (a.distributionId) {
+        const res = await cli<CloudFrontDistributionConfigResponse>(
+          ["cloudfront", "get-distribution-config", "--id", a.distributionId],
+          { parse: "json" },
+        );
+        const cfg = res.DistributionConfig;
+        return {
+          id: a.distributionId,
+          etag: res.ETag,
+          enabled: cfg?.Enabled,
+          comment: cfg?.Comment,
+          aliases: cfg?.Aliases?.Items ?? [],
+          defaultRootObject: cfg?.DefaultRootObject,
+          defaultCacheBehavior: {
+            targetOriginId: cfg?.DefaultCacheBehavior?.TargetOriginId,
+            viewerProtocolPolicy: cfg?.DefaultCacheBehavior?.ViewerProtocolPolicy,
+            functionAssociations: cfg?.DefaultCacheBehavior?.FunctionAssociations?.Items ?? [],
+            lambdaFunctionAssociations:
+              cfg?.DefaultCacheBehavior?.LambdaFunctionAssociations?.Items ?? [],
+          },
+        };
+      }
+      const res = await cli<{ DistributionList?: { Items?: CloudFrontDistributionSummary[] } }>(
+        ["cloudfront", "list-distributions"],
+        { parse: "json" },
+      );
+      return (res.DistributionList?.Items ?? []).map((d) => ({
+        id: d.Id,
+        arn: d.ARN,
+        domainName: d.DomainName,
+        aliases: d.Aliases?.Items ?? [],
+        status: d.Status,
+        enabled: d.Enabled,
+        comment: d.Comment,
+        lastModified: d.LastModifiedTime,
+        defaultBehaviorFunctions: d.DefaultCacheBehavior?.FunctionAssociations?.Items ?? [],
+      }));
+    },
+  }),
+  tool({
+    name: "aws_cloudfront_functions",
+    title: "List or describe CloudFront Functions",
+    tier: "read",
+    description:
+      "List CloudFront Functions or describe one function's ARN, stage, runtime, and ETag for safe updates and publishing.",
+    input: obj({
+      name: cloudFrontFunctionName,
+      stage: cloudFrontStage,
+    }),
+    scope,
+    run: async (a, { cli }) => {
+      if (a.name) {
+        const args = ["cloudfront", "describe-function", "--name", a.name];
+        if (a.stage) args.push("--stage", a.stage);
+        const res = await cli<CloudFrontFunctionResponse>(args, { parse: "json" });
+        const summary = res.FunctionSummary;
+        return {
+          name: summary?.Name ?? a.name,
+          arn: summary?.FunctionMetadata?.FunctionARN,
+          status: summary?.Status,
+          stage: summary?.FunctionMetadata?.Stage,
+          runtime: summary?.FunctionConfig?.Runtime,
+          comment: summary?.FunctionConfig?.Comment,
+          etag: res.ETag,
+          createdTime: summary?.FunctionMetadata?.CreatedTime,
+          lastModifiedTime: summary?.FunctionMetadata?.LastModifiedTime,
+        };
+      }
+      const args = ["cloudfront", "list-functions"];
+      if (a.stage) args.push("--stage", a.stage);
+      const res = await cli<{ FunctionList?: { Items?: CloudFrontFunctionSummary[] } }>(args, {
+        parse: "json",
+      });
+      return (res.FunctionList?.Items ?? []).map((f) => ({
+        name: f.Name,
+        arn: f.FunctionMetadata?.FunctionARN,
+        status: f.Status,
+        stage: f.FunctionMetadata?.Stage,
+        runtime: f.FunctionConfig?.Runtime,
+        comment: f.FunctionConfig?.Comment,
+        lastModifiedTime: f.FunctionMetadata?.LastModifiedTime,
+      }));
+    },
+  }),
+  tool({
     name: "aws_readonly_call",
     title: "AWS read-only API call",
     tier: "read",
@@ -810,6 +1178,335 @@ const tools = [
       );
     },
   }),
+  tool({
+    name: "aws_cloudfront_function_upsert",
+    title: "Create or update CloudFront Function",
+    tier: "write",
+    description:
+      "Create or ETag-safely update a CloudFront Function (<= 10 KiB UTF-8, cloudfront-js-2.0 or cloudfront-js-1.0) and optionally publish it to LIVE. Requires user approval and typed confirm matching 'upsert:<name>'.",
+    input: obj(
+      {
+        name: cloudFrontFunctionName,
+        code: str(
+          "JavaScript source code for the CloudFront Function (UTF-8, max 10 KiB / 10240 bytes).",
+          { minLength: 1, maxLength: CLOUDFRONT_FUNCTION_MAX_BYTES },
+        ),
+        runtime: cloudFrontRuntime,
+        comment: str("Optional function comment (max 128 chars; preserved on update if omitted).", {
+          maxLength: 128,
+        }),
+        publish: bool("Publish the function from DEVELOPMENT to LIVE after create/update.", true),
+        ifMatch: cloudFrontEtag,
+        confirm: str('Typed confirmation string. Must equal "upsert:<name>" after user approval.', {
+          minLength: 1,
+          maxLength: 128,
+        }),
+      },
+      ["name", "code", "confirm"],
+    ),
+    scope,
+    summarize: (a) => {
+      const runtime = a.runtime ?? "cloudfront-js-2.0";
+      const bytes = typeof a.code === "string" ? Buffer.byteLength(a.code, "utf8") : 0;
+      const pub = a.publish ?? true;
+      return `upsert CloudFront Function ${a.name} (${runtime}, ${bytes} bytes${pub ? ", publish to LIVE" : ", DEVELOPMENT only"})`;
+    },
+    run: async (a, { cli }) => {
+      assertTypedConfirm(a.confirm, `upsert:${a.name}`);
+      const codeBytes = validateCloudFrontFunctionCode(a.code);
+
+      let existing: CloudFrontFunctionResponse | undefined;
+      try {
+        existing = await cli<CloudFrontFunctionResponse>(
+          ["cloudfront", "describe-function", "--name", a.name, "--stage", "DEVELOPMENT"],
+          { parse: "json" },
+        );
+      } catch (err) {
+        if (!isNoSuchFunctionError(err)) throw err;
+      }
+
+      if (!existing && a.ifMatch) {
+        throw new ToolError(
+          `Cannot apply ifMatch="${a.ifMatch}": CloudFront Function "${a.name}" does not exist.`,
+        );
+      }
+
+      if (existing) {
+        if (!existing.ETag) {
+          throw new ToolError(
+            `CloudFront describe-function for "${a.name}" did not return an ETag.`,
+          );
+        }
+        if (a.ifMatch && existing.ETag !== a.ifMatch) {
+          throw new ToolError(
+            `ETag mismatch for CloudFront Function "${a.name}": expected "${a.ifMatch}", got "${existing.ETag}". Re-read the function before retrying.`,
+          );
+        }
+      }
+
+      const existingConfig = existing?.FunctionSummary?.FunctionConfig;
+      const functionConfig: CloudFrontFunctionConfig = {
+        Comment: a.comment ?? existingConfig?.Comment ?? "",
+        Runtime: a.runtime,
+      };
+      const kvs = existingConfig?.KeyValueStoreAssociations;
+      if (kvs && kvs.Quantity > 0 && kvs.Items?.length) {
+        functionConfig.KeyValueStoreAssociations = kvs;
+      }
+
+      const action: "created" | "updated" = existing ? "updated" : "created";
+      const written = await withTempFile("function.js", a.code, (codePath) => {
+        const args = existing
+          ? [
+              "cloudfront",
+              "update-function",
+              "--name",
+              a.name,
+              "--if-match",
+              a.ifMatch ?? existing.ETag ?? "",
+              "--function-config",
+              JSON.stringify(functionConfig),
+              "--function-code",
+              `fileb://${codePath}`,
+            ]
+          : [
+              "cloudfront",
+              "create-function",
+              "--name",
+              a.name,
+              "--function-config",
+              JSON.stringify(functionConfig),
+              "--function-code",
+              `fileb://${codePath}`,
+            ];
+        return cli<CloudFrontFunctionResponse>(args, { parse: "json" });
+      });
+
+      const etag = written.ETag;
+      if (!etag) {
+        throw new ToolError(
+          `CloudFront ${action === "created" ? "create-function" : "update-function"} for "${a.name}" did not return an ETag.`,
+        );
+      }
+
+      let finalSummary = written.FunctionSummary;
+      if (a.publish) {
+        const published = await cli<CloudFrontFunctionResponse>(
+          ["cloudfront", "publish-function", "--name", a.name, "--if-match", etag],
+          { parse: "json" },
+        );
+        finalSummary = published.FunctionSummary ?? finalSummary;
+      }
+
+      return {
+        action,
+        name: finalSummary?.Name ?? a.name,
+        arn: finalSummary?.FunctionMetadata?.FunctionARN,
+        runtime: finalSummary?.FunctionConfig?.Runtime ?? a.runtime,
+        stage: finalSummary?.FunctionMetadata?.Stage ?? (a.publish ? "LIVE" : "DEVELOPMENT"),
+        status: finalSummary?.Status,
+        published: a.publish,
+        etag,
+        codeBytes,
+      };
+    },
+  }),
+  tool({
+    name: "aws_cloudfront_function_publish",
+    title: "Publish CloudFront Function to LIVE",
+    tier: "write",
+    description:
+      "Publish an existing DEVELOPMENT CloudFront Function to LIVE with ETag concurrency protection. Requires user approval and typed confirm matching 'publish:<name>'.",
+    input: obj(
+      {
+        name: cloudFrontFunctionName,
+        ifMatch: cloudFrontEtag,
+        confirm: str(
+          'Typed confirmation string. Must equal "publish:<name>" after user approval.',
+          { minLength: 1, maxLength: 128 },
+        ),
+      },
+      ["name", "confirm"],
+    ),
+    scope,
+    summarize: (a) => `publish CloudFront Function ${a.name} to LIVE`,
+    run: async (a, { cli }) => {
+      assertTypedConfirm(a.confirm, `publish:${a.name}`);
+      const described = await cli<CloudFrontFunctionResponse>(
+        ["cloudfront", "describe-function", "--name", a.name, "--stage", "DEVELOPMENT"],
+        { parse: "json" },
+      );
+      if (!described.ETag) {
+        throw new ToolError(`CloudFront describe-function for "${a.name}" did not return an ETag.`);
+      }
+      if (a.ifMatch && described.ETag !== a.ifMatch) {
+        throw new ToolError(
+          `ETag mismatch for CloudFront Function "${a.name}": expected "${a.ifMatch}", got "${described.ETag}". Re-read the function before retrying.`,
+        );
+      }
+      const etag = a.ifMatch ?? described.ETag;
+      const published = await cli<CloudFrontFunctionResponse>(
+        ["cloudfront", "publish-function", "--name", a.name, "--if-match", etag],
+        { parse: "json" },
+      );
+      const summary = published.FunctionSummary;
+      return {
+        name: summary?.Name ?? a.name,
+        arn: summary?.FunctionMetadata?.FunctionARN,
+        runtime: summary?.FunctionConfig?.Runtime,
+        stage: summary?.FunctionMetadata?.Stage ?? "LIVE",
+        status: summary?.Status,
+        etag,
+      };
+    },
+  }),
+  tool({
+    name: "aws_cloudfront_function_attach",
+    title: "Attach CloudFront Function to distribution",
+    tier: "write",
+    description:
+      "Attach a published CloudFront Function ARN to a distribution's DefaultCacheBehavior (viewer-request or viewer-response) via ETag-guarded get-distribution-config + update-distribution. Requires user approval and typed confirm matching 'attach:<distributionId>:<eventType>'.",
+    input: obj(
+      {
+        distributionId: cloudFrontDistributionId,
+        functionArn: cloudFrontFunctionArn,
+        eventType: cloudFrontEventType,
+        ifMatch: cloudFrontEtag,
+        confirm: str(
+          'Typed confirmation string. Must equal "attach:<distributionId>:<eventType>" after user approval.',
+          { minLength: 1, maxLength: 128 },
+        ),
+      },
+      ["distributionId", "functionArn", "eventType", "confirm"],
+    ),
+    scope,
+    summarize: (a) => `attach ${a.functionArn} to CloudFront ${a.distributionId} (${a.eventType})`,
+    run: async (a, { cli }) => {
+      assertTypedConfirm(a.confirm, `attach:${a.distributionId}:${a.eventType}`);
+      const current = await cli<CloudFrontDistributionConfigResponse>(
+        ["cloudfront", "get-distribution-config", "--id", a.distributionId],
+        { parse: "json" },
+      );
+      if (!current.ETag || !current.DistributionConfig) {
+        throw new ToolError(
+          `CloudFront get-distribution-config for "${a.distributionId}" did not return ETag and DistributionConfig.`,
+        );
+      }
+      if (a.ifMatch && current.ETag !== a.ifMatch) {
+        throw new ToolError(
+          `ETag mismatch for distribution "${a.distributionId}": expected "${a.ifMatch}", got "${current.ETag}". Re-read the distribution config before retrying.`,
+        );
+      }
+      const merged = attachFunctionToDistributionConfig(
+        current.DistributionConfig,
+        a.functionArn,
+        a.eventType,
+      );
+      if (!merged.changed) {
+        return {
+          distributionId: a.distributionId,
+          eventType: a.eventType,
+          functionArn: a.functionArn,
+          previousFunctionArn: merged.previousFunctionArn,
+          changed: false,
+          etag: current.ETag,
+          functionAssociations: merged.functionAssociations,
+        };
+      }
+      const updated = await withTempFile(
+        "distribution-config.json",
+        JSON.stringify(merged.updatedConfig),
+        (configPath) =>
+          cli<CloudFrontUpdateDistributionResponse>(
+            [
+              "cloudfront",
+              "update-distribution",
+              "--id",
+              a.distributionId,
+              "--if-match",
+              current.ETag ?? "",
+              "--distribution-config",
+              `file://${configPath}`,
+            ],
+            { parse: "json" },
+          ),
+      );
+      return {
+        distributionId: a.distributionId,
+        eventType: a.eventType,
+        functionArn: a.functionArn,
+        previousFunctionArn: merged.previousFunctionArn,
+        changed: true,
+        status: updated.Distribution?.Status,
+        etag: updated.ETag,
+        domainName: updated.Distribution?.DomainName,
+        functionAssociations: merged.functionAssociations,
+      };
+    },
+  }),
+  tool({
+    name: "aws_cloudfront_invalidation_create",
+    title: "Create CloudFront cache invalidation",
+    tier: "write",
+    description:
+      "Create a CloudFront cache invalidation for a validated distribution ID and bounded path list (1-50 paths, e.g. '/*' or '/assets/*'). Requires user approval and typed confirm matching 'invalidate:<distributionId>'.",
+    input: obj(
+      {
+        distributionId: cloudFrontDistributionId,
+        paths: list(
+          cloudFrontInvalidationPath,
+          "Paths to invalidate (1 to 50 paths; each must start with '/').",
+          { minItems: 1, maxItems: CLOUDFRONT_INVALIDATION_MAX_PATHS },
+        ),
+        callerReference: str(
+          "Optional unique caller reference for idempotency (defaults to an auto-generated UUID).",
+          { pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" },
+        ),
+        confirm: str(
+          'Typed confirmation string. Must equal "invalidate:<distributionId>" after user approval.',
+          { minLength: 1, maxLength: 128 },
+        ),
+      },
+      ["distributionId", "paths", "confirm"],
+    ),
+    scope,
+    summarize: (a) => {
+      const paths = Array.isArray(a.paths) ? a.paths : [];
+      return `invalidate ${paths.length} path(s) on CloudFront ${a.distributionId}: ${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ", ..." : ""}`;
+    },
+    run: async (a, { cli }) => {
+      assertTypedConfirm(a.confirm, `invalidate:${a.distributionId}`);
+      const uniquePaths = validateInvalidationPaths(a.paths);
+      const callerReference = a.callerReference ?? `ops-aws-${randomUUID()}`;
+      const batch = {
+        Paths: {
+          Quantity: uniquePaths.length,
+          Items: uniquePaths,
+        },
+        CallerReference: callerReference,
+      };
+      const res = await cli<CloudFrontInvalidationResponse>(
+        [
+          "cloudfront",
+          "create-invalidation",
+          "--distribution-id",
+          a.distributionId,
+          "--invalidation-batch",
+          JSON.stringify(batch),
+        ],
+        { parse: "json" },
+      );
+      return {
+        distributionId: a.distributionId,
+        invalidationId: res.Invalidation?.Id,
+        status: res.Invalidation?.Status,
+        createTime: res.Invalidation?.CreateTime,
+        callerReference,
+        paths: uniquePaths,
+        location: res.Location,
+      };
+    },
+  }),
 
   tool({
     name: "aws_ec2_stop_instances",
@@ -942,7 +1639,7 @@ const shellRules: ShellRule[] = [
     id: "aws-mutation",
     decision: "ask",
     re: new RegExp(
-      `${aws}\\S+\\s+(create|update|put|modify|stop|start|reboot|execute|invoke|run|attach|detach|authorize|revoke)-`,
+      `${aws}\\S+\\s+(create|update|put|modify|publish|stop|start|reboot|execute|invoke|run|attach|detach|authorize|revoke)-`,
       "i",
     ),
     reason: "Mutating AWS API call.",
@@ -972,9 +1669,9 @@ const provider: Provider = {
   baseArgs: ["--output", "json", "--no-cli-pager"],
   baseEnv: { AWS_PAGER: "", AWS_CLI_AUTO_PROMPT: "off" },
   instructions: {
-    read: "Read-only AWS access (EC2, S3 metadata, Lambda, CloudWatch, CloudFormation, ECS, Cost Explorer) plus a guarded generic read gateway.",
+    read: "Read-only AWS access (EC2, S3 metadata, Lambda, CloudWatch, CloudFormation, ECS, CloudFront, Cost Explorer) plus a guarded generic read gateway.",
     write:
-      "AWS write access. Every call requires user approval; privileged tools require typed confirmation. No delete/terminate tools exist by design.",
+      "AWS write access (ECS, EC2, CloudFormation change sets, CloudFront Functions and invalidations). Every call requires user approval; CloudFront write tools and privileged tools require typed confirmation.",
   },
   tools,
   shellRules,

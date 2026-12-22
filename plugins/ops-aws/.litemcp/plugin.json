@@ -2,7 +2,7 @@
   "name": "ops-aws",
   "displayName": "Ops: AWS",
   "version": "1.13.0",
-  "description": "AWS operations (EC2, ECS, Lambda, CloudWatch, CloudFormation, cost) with separate read and write MCP servers and aws CLI guardrails.",
+  "description": "AWS operations (EC2, ECS, Lambda, CloudWatch, CloudFormation, CloudFront, cost) with separate read and write MCP servers and aws CLI guardrails.",
   "author": {
     "name": "Muja Kayadan"
   },
@@ -12,6 +12,7 @@
     "ecs",
     "cloudwatch",
     "cloudformation",
+    "cloudfront",
     "cost"
   ],
   "category": "developer-tools",
