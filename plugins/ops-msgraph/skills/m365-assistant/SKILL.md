@@ -15,7 +15,7 @@ Start with `msgraph_whoami` so you know which account is active (connections are
 
 ## Mail
 - Triage: `msgraph_mail_list` (`unreadOnly`, `from`, or `search` with KQL such as `subject:invoice`), then `msgraph_mail_get` for the few that matter. Group by what needs action, and cite subjects and senders.
-- Reply: `msgraph_mail_reply` (`replyAll` only when the user says so). Forward: `msgraph_mail_forward`. New mail: `msgraph_mail_send` or `msgraph_mail_draft_create`. Attach local files with absolute paths on send or draft create (`attachments`), or add them later with `msgraph_mail_attach` (at most 10 files, 25 MB each; over 3 MB uses a Graph upload session; not under the ops home directory). Confirm attachment names with the user before calling.
+- Reply: `msgraph_mail_reply` (`replyAll` only when the user says so). Forward: `msgraph_mail_forward`. New mail: `msgraph_mail_send` or `msgraph_mail_draft_create`. Attach local files with absolute paths on send or draft create (`attachments`), or add them later with `msgraph_mail_attach` (at most 10 files, 25 MB each; over 3 MB uses a Graph upload session; not under the ops home directory). For inline HTML images (`bodyType: "html"` with `<img src="cid:...">`), pass `isInline: true` and a safe `contentId` slug (matching `^[A-Za-z0-9._@-]{1,128}$`, no angle brackets; omitting `isInline` defaults it to `true` when `contentId` is set). Confirm attachment names with the user before calling.
 - Tidy up: `msgraph_mail_mark`, `msgraph_mail_move` (folders from `msgraph_mail_folders`).
 
 ## Calendar

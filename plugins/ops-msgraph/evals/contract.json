@@ -12,5 +12,7 @@
   { "name": "unknown arguments rejected", "tool": "msgraph_mail_list", "server": "read", "arguments": { "folder": "inbox", "extra": true }, "expectError": "is not allowed" },
   { "name": "write tool rejects unknown arguments", "tool": "msgraph_mail_send", "server": "write", "arguments": { "to": ["ana@contoso.com"], "subject": "Hi", "body": "x", "extra": true }, "expectError": "is not allowed" },
   { "name": "mail wait verification rejects timeout above 50", "tool": "msgraph_mail_wait_verification", "server": "read", "arguments": { "fromDomain": "example.com", "timeoutSeconds": 60 }, "expectError": "must be <= 50" },
-  { "name": "mail wait verification rejects malformed domain", "tool": "msgraph_mail_wait_verification", "server": "read", "arguments": { "fromDomain": "bad domain!" }, "expectError": "Invalid arguments" }
+  { "name": "mail wait verification rejects malformed domain", "tool": "msgraph_mail_wait_verification", "server": "read", "arguments": { "fromDomain": "bad domain!" }, "expectError": "Invalid arguments" },
+  { "name": "draft create rejects angle brackets in contentId", "tool": "msgraph_mail_draft_create", "server": "write", "arguments": { "body": "<img src='cid:logo'>", "bodyType": "html", "attachments": [{ "path": "C:/tmp/logo.png", "isInline": true, "contentId": "<logo@example>" }] }, "expectError": "Invalid arguments" },
+  { "name": "attach rejects whitespace or control chars in contentId", "tool": "msgraph_mail_attach", "server": "write", "arguments": { "id": "AAMkAGI2", "attachments": [{ "path": "C:/tmp/logo.png", "contentId": "bad id\n" }] }, "expectError": "Invalid arguments" }
 ]

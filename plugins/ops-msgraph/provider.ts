@@ -8,6 +8,7 @@ import {
   type AttachmentUploadFile,
   assertAttachmentUploadUrl,
   attachFilesToMessage,
+  CONTENT_ID_PATTERN,
   type FetchLike,
   type GraphQuery,
   type GraphRequest,
@@ -16,6 +17,7 @@ import {
   putAttachmentChunks,
   simpleFileAttachment,
   useConnection,
+  validateContentId,
   whoami,
 } from "./client.ts";
 import { opsHome } from "./lib/core/config.ts";
@@ -44,15 +46,19 @@ export {
   ATTACHMENT_MAX_COUNT,
   ATTACHMENT_SIMPLE_MAX_BYTES,
   assertAttachmentUploadUrl,
+  CONTENT_ID_PATTERN,
   type FetchLike,
   type GraphRequest,
   putAttachmentChunks,
   simpleFileAttachment,
+  validateContentId,
 };
 
 export interface MailAttachment {
   path: string;
   name?: string;
+  isInline?: boolean;
+  contentId?: string;
 }
 
 export type ResolvedMailAttachment = AttachmentUploadFile;
@@ -90,9 +96,16 @@ export function resolveMailAttachments(
     if (!name) {
       throw new ToolError(`attachments[${i}] needs a file name`);
     }
+    const contentId =
+      file.contentId !== undefined
+        ? validateContentId(file.contentId, `attachments[${i}].contentId`)
+        : undefined;
+    const isInline = file.isInline ?? (contentId !== undefined ? true : undefined);
     const resolved: ResolvedMailAttachment = { path: real, name, size: st.size };
     const contentType = contentTypeOf(name);
     if (contentType) resolved.contentType = contentType;
+    if (isInline !== undefined) resolved.isInline = isInline;
+    if (contentId !== undefined) resolved.contentId = contentId;
     return resolved;
   });
 }
@@ -137,6 +150,8 @@ function contentTypeOf(name: string): string | undefined {
       return "image/gif";
     case "webp":
       return "image/webp";
+    case "svg":
+      return "image/svg+xml";
     case "zip":
       return "application/zip";
     default:
@@ -177,6 +192,13 @@ const mailAttachment = obj(
       minLength: 1,
       maxLength: 255,
     }),
+    isInline: bool(
+      'Attach inline for HTML cid: references (e.g. <img src="cid:...">). Defaults to true when contentId is provided.',
+    ),
+    contentId: str(
+      "Content-ID for inline cid: references (safe slug matching ^[A-Za-z0-9._@-]{1,128}$, without angle brackets).",
+      { pattern: CONTENT_ID_PATTERN, minLength: 1, maxLength: 128 },
+    ),
   },
   ["path"],
 );
@@ -388,7 +410,12 @@ function withAttachments(message: JsonObject, attachments: JsonObject[]): JsonOb
 
 function attachmentSummary(files: MailAttachment[] | undefined): string {
   if (!files?.length) return "";
-  const names = files.map((f) => f.name?.trim() || basename(f.path));
+  const names = files.map((f) => {
+    const label = f.name?.trim() || basename(f.path);
+    const inline = f.isInline ?? Boolean(f.contentId);
+    if (!inline) return label;
+    return f.contentId ? `${label} [inline cid:${f.contentId}]` : `${label} [inline]`;
+  });
   return `, ${files.length} attachment${files.length === 1 ? "" : "s"} (${names.join(", ")})`;
 }
 
@@ -653,7 +680,7 @@ const tools = [
     title: "Send mail",
     tier: "write",
     description:
-      "Send a new email as the signed-in user. Optional local file attachments (at most 10 files, 25 MB each; not under the ops home directory). Files over 3 MB use a Graph upload session via a draft (always saved to Sent Items). Show the user the recipients, subject, body and attachment names before calling; prefer msgraph_mail_draft_create when they want to review it in Outlook.",
+      "Send a new email as the signed-in user. Optional local file attachments (at most 10 files, 25 MB each; not under the ops home directory; optional isInline/contentId for HTML cid: images). Files over 3 MB use a Graph upload session via a draft (always saved to Sent Items). Show the user the recipients, subject, body and attachment names before calling; prefer msgraph_mail_draft_create when they want to review it in Outlook.",
     input: obj(
       {
         to: emails("Recipients.", 1),
@@ -733,7 +760,7 @@ const tools = [
     title: "Create a draft",
     tier: "write",
     description:
-      "Save a new email in Drafts without sending it. Optional local file attachments (at most 10 files, 25 MB each; not under the ops home directory). Files over 3 MB use a Graph upload session. Returns the draft id and an Outlook link so the user can review it; send later with msgraph_mail_draft_send. Add more files later with msgraph_mail_attach.",
+      "Save a new email in Drafts without sending it. Optional local file attachments (at most 10 files, 25 MB each; not under the ops home directory; optional isInline/contentId for HTML cid: images). Files over 3 MB use a Graph upload session. Returns the draft id and an Outlook link so the user can review it; send later with msgraph_mail_draft_send. Add more files later with msgraph_mail_attach.",
     input: obj(
       {
         to: emails("Recipients."),
@@ -788,7 +815,7 @@ const tools = [
     title: "Attach files to a draft",
     tier: "write",
     description:
-      "Add local file attachments to an existing draft (at most 10 files, 25 MB each; not under the ops home directory). Files over 3 MB use a Graph upload session. Use after msgraph_mail_draft_create when documents are ready later.",
+      "Add local file attachments to an existing draft (at most 10 files, 25 MB each; not under the ops home directory; optional isInline/contentId for HTML cid: images). Files over 3 MB use a Graph upload session. Use after msgraph_mail_draft_create when documents are ready later.",
     input: obj(
       {
         id: graphId("Draft message"),
