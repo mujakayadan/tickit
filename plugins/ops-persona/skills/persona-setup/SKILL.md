@@ -62,7 +62,7 @@ To avoid cloud billing or run 3D Gaussian Splatting (`mode: "3d"`), point `OPS_P
 - `POST /voice/synthesize` (JSON `{ voiceId, text, modelId, speed }`) → `{ "audioBase64": "...", "durationMs": 4200, "wordTimings": [...] }`
 - `POST /avatar/enroll` (multipart `name`, `mode`, `files`) → `{ "avatarId": "..." }`
 - `POST /avatar/render` (multipart `avatarId`, `framing`, `background`, `audio`) → `{ "jobId": "..." }`
-- `GET /avatar/jobs/:id` → `{ "status": "queued|running|done|failed", "videoBase64": "...", "durationMs": 4200 }`
+- `GET /avatar/jobs/:id` → `{ "status": "queued|running|done|failed", "videoBase64": "...", "durationMs": 4200, "error": { "code": "...", "message": "...", "detail": "..." } }`
 
 ## 6. Optional local background removal
 

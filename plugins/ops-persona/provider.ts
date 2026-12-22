@@ -24,6 +24,7 @@ import {
   tool,
 } from "./lib/core/schema-helpers.ts";
 import type { Provider, ProviderConfig, ShellRule } from "./lib/core/types.ts";
+import { sanitizeProviderJobError } from "./providers/job-error.ts";
 import { getAvatarProvider, getVoiceProvider, providerReadiness } from "./providers/registry.ts";
 import type {
   AvatarBackground,
@@ -97,7 +98,10 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function refreshJob(jobId: string): Promise<AvatarJobResult> {
+export async function refreshJob(
+  jobId: string,
+  fetchImpl?: typeof fetch,
+): Promise<AvatarJobResult> {
   const rec = getJobRecord(jobId);
   if (!rec) {
     throw new ToolError(`unknown persona jobId "${jobId}"`);
@@ -113,9 +117,14 @@ async function refreshJob(jobId: string): Promise<AvatarJobResult> {
       cached: true,
     };
   }
-  const provider = getAvatarProvider(rec.provider);
+  const provider = getAvatarProvider(rec.provider, fetchImpl);
   const cacheVideoPath = join(cacheEntryDir(rec.cacheKey), "avatar.mp4");
   const live = await provider.getJob(rec.jobId, cacheVideoPath);
+  const error =
+    live.status === "failed"
+      ? (sanitizeProviderJobError(live.error) ??
+        (rec.status === "failed" ? sanitizeProviderJobError(rec.error) : undefined))
+      : undefined;
   const updated: JobRecord = {
     ...rec,
     status: live.status,
@@ -123,7 +132,7 @@ async function refreshJob(jobId: string): Promise<AvatarJobResult> {
     videoPath: live.videoPath ?? rec.videoPath,
     videoUrl: live.videoUrl ?? rec.videoUrl,
     durationMs: live.durationMs ?? rec.durationMs,
-    error: live.error,
+    error,
   };
   saveJobRecord(updated);
   if (live.status === "done" && live.videoPath) {
@@ -135,7 +144,12 @@ async function refreshJob(jobId: string): Promise<AvatarJobResult> {
       cachedAt: updated.updatedAt,
     });
   }
-  return live;
+  const result: AvatarJobResult = {
+    ...live,
+    ...(error ? { error } : {}),
+  };
+  if (!error) delete result.error;
+  return result;
 }
 
 const tools = [
@@ -197,7 +211,7 @@ const tools = [
     title: "Check avatar render job status",
     tier: "read",
     description:
-      "Poll the avatar provider once for a submitted render job, update the local job record, and download the finished MP4 into the local content-addressed cache when done.",
+      "Poll the avatar provider once for a submitted render job, update the local job record (preserving sanitized error details on failure), and download the finished MP4 into the local content-addressed cache when done.",
     input: obj(
       {
         jobId: str("Render job ID returned by persona_render_avatar.", {
@@ -214,7 +228,7 @@ const tools = [
     title: "Wait for avatar render job",
     tier: "read",
     description:
-      "Wait for an avatar render job to reach a terminal state (done or failed) by polling at intervalSec up to timeoutSec, downloading the completed video into cache.",
+      "Wait for an avatar render job to reach a terminal state (done or failed) by polling at intervalSec up to timeoutSec, downloading the completed video into cache or returning sanitized provider error details on failure.",
     input: obj(
       {
         jobId: str("Render job ID returned by persona_render_avatar.", {
