@@ -6,6 +6,7 @@ import { request as httpRequest } from "node:http";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
+import { deepMerge, loadConfig } from "../plugins/ops-google/lib/core/config.ts";
 import { callTool } from "../plugins/ops-google/lib/core/mcp-server.ts";
 import { ToolError } from "../plugins/ops-google/lib/core/schema-helpers.ts";
 import google from "../plugins/ops-google/provider.ts";
@@ -154,13 +155,19 @@ it("adds a separate timed Turkish track and refuses duplicates", async () => {
 });
 it("does not release without matching approval, processing and selected captions", async () => {
   await assert.rejects(
-    callTool(google, google.tools, "google_youtube_publish", {
-      channelId,
-      videoId,
-      languages: ["en", "tr"],
-      visibility: "public",
-      confirm: "wrong",
-    }),
+    callTool(
+      google,
+      google.tools,
+      "google_youtube_publish",
+      {
+        channelId,
+        videoId,
+        languages: ["en", "tr"],
+        visibility: "public",
+        confirm: "wrong",
+      },
+      deepMerge(loadConfig(), { providers: { google: { allowPrivileged: true } } }),
+    ),
     /Confirmation mismatch/,
   );
   for (const [v, c, lang] of [

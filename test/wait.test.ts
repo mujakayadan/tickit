@@ -98,12 +98,23 @@ describe("ops wait helpers", () => {
   it("wakes immediately on hub SSE push and publishes terminal event to /events", async () => {
     const published: Array<Record<string, unknown>> = [];
     const sseSockets: Array<import("node:http").ServerResponse> = [];
+    let pendingPush = false;
+    const flushSsePush = () => {
+      if (!pendingPush || sseSockets.length === 0) return;
+      pendingPush = false;
+      for (const sock of sseSockets) {
+        sock.write(
+          `id: 1\nevent: github.check_suite\ndata: ${JSON.stringify({ topic: "github.check_suite" })}\n\n`,
+        );
+      }
+    };
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/events/stream") {
         res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
         res.write(": connected\n\n");
         sseSockets.push(res);
+        setTimeout(flushSsePush, 10);
         return;
       }
       if (req.method === "POST" && url.pathname === "/events") {
@@ -150,13 +161,8 @@ describe("ops wait helpers", () => {
           fetchPrChecks: async () => {
             checksCall += 1;
             if (checksCall === 1) {
-              setTimeout(() => {
-                for (const sock of sseSockets) {
-                  sock.write(
-                    `id: 1\nevent: github.check_suite\ndata: ${JSON.stringify({ topic: "github.check_suite" })}\n\n`,
-                  );
-                }
-              }, 30);
+              pendingPush = true;
+              setTimeout(flushSsePush, 10);
               return [{ name: "ci", state: "IN_PROGRESS", bucket: "pending" }];
             }
             return [{ name: "ci", state: "SUCCESS", bucket: "pass" }];
@@ -357,5 +363,45 @@ describe("ops wait helpers", () => {
     assert.equal(res.summary.status, "pass");
     assert.equal(res.summary.counts.total, 3);
     assert.ok(poll >= 4);
+  });
+
+  it("sends { appId } (not { id }) to digitalocean_app_deployments in waitForDoDeployment (RPT-0060)", async () => {
+    let seenToolName = "";
+    let seenArgs: Record<string, unknown> = {};
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (body.params?.name) {
+        seenToolName = body.params.name;
+        seenArgs = body.params.arguments ?? {};
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify([{ id: "dep_123", phase: "ACTIVE" }]),
+            },
+          ],
+        },
+      });
+    };
+
+    const code = await waitForDoDeployment(
+      { appId: "11111111-2222-3333-4444-555555555555", timeoutSec: 5, intervalSec: 1 },
+      {
+        hubOrigin: "http://127.0.0.1:47821",
+        token: "test-token",
+        fetchImpl,
+        stdout: () => undefined,
+        stderr: () => undefined,
+      },
+    );
+    assert.equal(code, 0);
+    assert.equal(seenToolName, "digitalocean_app_deployments");
+    assert.deepEqual(seenArgs, { appId: "11111111-2222-3333-4444-555555555555" });
   });
 });

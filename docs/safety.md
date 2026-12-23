@@ -24,14 +24,14 @@ flowchart LR
 |---|---|---|---|
 | `read` | `ops-<p>-read` | `allow` | Read-only credentials; generic gateways (`*_api_get`, `aws_readonly_call`) block secret-returning endpoints |
 | `write` | `ops-<p>-write` | `ask` (human `summarize` line) | Write credentials; drafts by default (PRs), preview-only redeploys |
-| `privileged` | `ops-<p>-write` (when opted in) | `deny` unless `allowPrivileged`, then `ask` | `confirm` must match the exact target (for example `acme/app#42`, `promote:dpl_x`) |
+| `privileged` | `ops-<p>-write` (listed as disabled until opted in) | `deny` unless `allowPrivileged`, then `ask` | Server refuses execution until `allowPrivileged: true` (`control_privileged_set`); `confirm` must match the exact target (for example `acme/app#42`, `promote:dpl_x`) |
 
 Deliberately omitted as tools: repo, project, cluster, or database deletion, instance termination, stack deletion, and secret value reads. Shell guards deny the CLI equivalents.
 
 ### Defense in depth
 
 1. **Credential separation.** Read and write tiers use separate CLI identities configured in `~/.ops/config.json`.
-2. **Tool surface.** Read handlers never register write tools, and privileged tools stay unregistered unless `allowPrivileged` is enabled. Read tiers run in one shared loopback HTTP hub (`litemcp serve` loading [`scripts/hub.ts`](../scripts/hub.ts)); write tiers run on per-harness `stdio`.
+2. **Tool surface.** Read handlers never register write tools. Write tiers list privileged tools marked disabled until `allowPrivileged` is enabled so agents can discover them and ask to opt in via `control_privileged_set`; server-side `callTool` and `beforeMcp` hooks refuse execution until `allowPrivileged` is true. Read tiers run in one shared loopback HTTP hub (`litemcp serve` loading [`scripts/hub.ts`](../scripts/hub.ts)); write tiers run on per-harness `stdio`.
 3. **Hooks.** Guarded harnesses evaluate canonical `beforePrompt`, `beforeShell`, and `beforeMcp` hooks via `litemcp dispatch` / `litemcp hook`, failing closed on crash or timeout.
 4. **Server checks.** Every server enforces JSON-schema validation (`additionalProperties: false`, anchored patterns, flag-injection checks), path traversal containment, typed confirmation, and scope allowlists inside `callTool`, across harnesses.
 5. **Output hygiene.** Tokens, keys, URL credentials, and secret fields are redacted and large outputs are truncated.

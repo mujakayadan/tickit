@@ -99,14 +99,14 @@ const tools = [
     tier: "read",
     description:
       "Report the tickit plugin suite: checkout and branch, host harness and compiled bundles, whether the shared read hub is up, every plugin with its version and enabled state, review settings, and which providers have privileged tools enabled.",
-    run: async (_a, { cfg }) => {
+    run: async (_a, { cfg, clientInfo }) => {
       const plugins = suitePlugins(pluginsDir(), cfg.suite.disabledPlugins);
       const suite = { root: REPO_ROOT, ...gitHead(REPO_ROOT) };
       const health = await serveHealth();
       return {
         suite,
         harness: {
-          active: detectHostHarness(),
+          active: detectHostHarness(process.env, { clientInfo }),
           compiled: compiledBundles(),
         },
         readServer: health
@@ -399,7 +399,7 @@ const tools = [
         allowPrivileged: a.allowPrivileged,
         ...(dedupedTags !== undefined ? { protectedTags: dedupedTags } : {}),
         privileged: Object.fromEntries(targets.map((id) => [id, privilegedEnabled(id, next)])),
-        next: "Run `ops serve --restart` and reload your harness session so write MCP servers expose the updated tool list.",
+        next: "Takes effect immediately on the next write/privileged tool call (no restart needed).",
       };
     },
   }),
@@ -437,10 +437,19 @@ const tools = [
           maxLength: 1000,
         }),
         severity: oneOf(REPORT_SEVERITIES, "Severity level (defaults to medium)."),
+        harness: str(
+          "Optional calling harness id if known (e.g. 'antigravity', 'codex', 'cursor', 'claude-code', 'gemini-cli').",
+          { minLength: 1, maxLength: 60 },
+        ),
+        workspace: str(
+          "Optional sanitized project or repo name where the issue occurred (e.g. 'owner/repo' or repo folder name).",
+          { minLength: 1, maxLength: 120 },
+        ),
+        model: str("Optional active model identifier.", { minLength: 1, maxLength: 120 }),
       },
       ["type", "title", "summary"],
     ),
-    run: (a) => submitReport(a),
+    run: (a, ctx) => submitReport(a, { clientInfo: ctx.clientInfo }),
   }),
   tool({
     name: "control_reports",

@@ -8,9 +8,11 @@ import { deepMerge, loadConfig } from "../packages/core/config.ts";
 import { createHandler, render } from "../packages/core/mcp-server.ts";
 import {
   classifyToolName,
+  decideOwnMcp,
   decideThirdPartyMcp,
   evaluateShell,
   ownServerPattern,
+  shellResponse,
   strictest,
 } from "../packages/core/policy.ts";
 import {
@@ -435,5 +437,135 @@ describe("cross-module ToolError handling", () => {
     })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
     assert.equal(reply.result.isError, true);
     assert.equal(reply.result.content[0]?.text, "Clean expected failure");
+  });
+
+  it("advertises privileged tools as disabled by default, refuses execution, and hot-enables without restart (RPT-0059)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ops-core-priv-"));
+    const prevConfig = process.env.OPS_CONFIG;
+    const prevAuditDir = process.env.OPS_AUDIT_DIR;
+    const prevPrivEnv = process.env.OPS_ALLOW_PRIVILEGED;
+    try {
+      const cfgPath = join(dir, "config.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          audit: { enabled: false },
+          providers: { demo: { allowPrivileged: false } },
+        }),
+      );
+      process.env.OPS_CONFIG = cfgPath;
+      process.env.OPS_AUDIT_DIR = join(dir, "audit");
+      delete process.env.OPS_ALLOW_PRIVILEGED;
+      loadConfig({ reload: true });
+
+      const provider: Provider = {
+        id: "demo",
+        displayName: "Demo",
+        version: "1.0.0",
+        bin: "node",
+        tools: [
+          {
+            name: "demo_destroy",
+            title: "Destroy resource",
+            tier: "privileged",
+            description: "Destroys a demo resource.",
+            confirmHint: '"destroy:<id>"',
+            confirm: (a) => `destroy:${String(a.id)}`,
+            input: {
+              type: "object",
+              properties: { id: { type: "string" } },
+              required: ["id"],
+            },
+            run: (a, ctx) => ({ destroyed: a.id, client: ctx.clientInfo?.name ?? null }),
+          },
+        ],
+      };
+      const handle = createHandler(provider, "write");
+      await handle({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          clientInfo: { name: "Antigravity", version: "1.0" },
+        },
+      });
+
+      const listDisabled = (await handle({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/list",
+        params: {},
+      })) as { result: { tools: Array<{ name: string; description: string }> } };
+      assert.equal(listDisabled.result.tools[0]?.name, "demo_destroy");
+      assert.match(
+        listDisabled.result.tools[0]?.description ?? "",
+        /PRIVILEGED — disabled;.*control_privileged_set/,
+      );
+
+      const denied = (await handle({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "demo_destroy", arguments: { id: "42", confirm: "destroy:42" } },
+      })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      assert.equal(denied.result.isError, true);
+      assert.match(denied.result.content[0]?.text ?? "", /control_privileged_set/);
+
+      // Enabling allowPrivileged in config takes effect immediately on the next call (no restart).
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          audit: { enabled: false },
+          providers: { demo: { allowPrivileged: true } },
+        }),
+      );
+      const ok = (await handle({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "demo_destroy", arguments: { id: "42", confirm: "destroy:42" } },
+      })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      assert.notEqual(ok.result.isError, true);
+      assert.deepEqual(JSON.parse(ok.result.content[0]?.text ?? "{}"), {
+        destroyed: "42",
+        client: "Antigravity",
+      });
+
+      // Policy denials include explicit [rule-id] identifiers (RPT-0057).
+      const shellDeny = shellResponse(
+        {
+          permission: "deny",
+          matches: [{ id: "demo-rule", decision: "deny", re: /x/, reason: "Not allowed" }],
+        },
+        "ops-core",
+      );
+      assert.match(shellDeny.reason ?? "", /\[demo-rule\]/);
+      assert.match(shellDeny.agentMessage ?? "", /\[demo-rule\]/);
+
+      const privDeny = decideOwnMcp(
+        provider,
+        {
+          harness: "antigravity",
+          event: "beforeMcp",
+          mcpServer: "ops-demo_write",
+          mcpTool: "demo_destroy",
+          toolInput: { id: "42" },
+        },
+        deepMerge(loadConfig(), { providers: { demo: { allowPrivileged: false } } }),
+      );
+      assert.equal(privDeny?.decision, "deny");
+      assert.match(privDeny?.reason ?? "", /\[own-mcp-privileged-disabled\]/);
+      assert.match(privDeny?.agentMessage ?? "", /control_privileged_set/);
+    } finally {
+      if (prevConfig === undefined) delete process.env.OPS_CONFIG;
+      else process.env.OPS_CONFIG = prevConfig;
+      if (prevAuditDir === undefined) delete process.env.OPS_AUDIT_DIR;
+      else process.env.OPS_AUDIT_DIR = prevAuditDir;
+      if (prevPrivEnv === undefined) delete process.env.OPS_ALLOW_PRIVILEGED;
+      else process.env.OPS_ALLOW_PRIVILEGED = prevPrivEnv;
+      loadConfig({ reload: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
