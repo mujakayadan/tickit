@@ -1,8 +1,27 @@
 // GENERATED from packages/core/schema-helpers.ts by scripts/sync-core.ts. Edit the source, then run `pnpm run sync`.
 import type { Tool } from "./types.ts";
 
+const TOOL_ERROR_BRAND = Symbol.for("tickit.ToolError");
+
 /** An expected, user-facing tool failure (bad input, policy, CLI error). */
-export class ToolError extends Error {}
+export class ToolError extends Error {
+  readonly [TOOL_ERROR_BRAND] = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "ToolError";
+  }
+}
+
+/** True for ToolError instances even across synced plugin/core module boundaries. */
+export function isToolError(err: unknown): err is Error {
+  return (
+    err instanceof Error &&
+    (err instanceof ToolError ||
+      (err as { [TOOL_ERROR_BRAND]?: unknown })[TOOL_ERROR_BRAND] === true ||
+      err.name === "ToolError")
+  );
+}
 
 /** The JSON Schema subset tool inputs use. */
 export interface JsonSchema {

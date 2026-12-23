@@ -641,7 +641,12 @@ export async function waitForVercelDeployment(
   const fetchDep =
     deps.fetchVercelDeployment ??
     ((idOrUrl: string) =>
-      callHubTool<Record<string, unknown>>("vercel", "vercel_deployment_get", { idOrUrl }, deps));
+      callHubTool<Record<string, unknown>>(
+        "vercel",
+        "vercel_deployment_get",
+        { deployment: idOrUrl },
+        deps,
+      ));
 
   const startedAt = nowMs();
   const deadline = startedAt + timeoutSec * 1000;

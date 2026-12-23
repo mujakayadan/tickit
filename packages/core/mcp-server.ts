@@ -6,7 +6,7 @@ import { enrichTransientError } from "./provider-status.ts";
 import { redact, redactDeep } from "./redact.ts";
 import { validate } from "./schema.ts";
 import type { JsonSchema } from "./schema-helpers.ts";
-import { ToolError } from "./schema-helpers.ts";
+import { isToolError, ToolError } from "./schema-helpers.ts";
 import type {
   Args,
   Cli,
@@ -208,8 +208,9 @@ export function createHandler(
             content: [{ type: "text", text: render(result, cfg.execution.maxOutputChars) }],
           });
         } catch (err) {
-          const rawMessage =
-            err instanceof ToolError ? err.message : `Unexpected error: ${(err as Error).message}`;
+          const rawMessage = isToolError(err)
+            ? err.message
+            : `Unexpected error: ${(err as Error).message}`;
           const message = await enrichTransientError(provider.id, rawMessage);
           audit({ ...base, ok: false, error: message, ms: Date.now() - started });
           return reply(id, { content: [{ type: "text", text: redact(message) }], isError: true });

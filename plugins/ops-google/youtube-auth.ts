@@ -712,3 +712,59 @@ export async function ensureYouTubeAccessToken(
   });
   return refreshed.accessToken;
 }
+
+export interface YouTubeAuthStatus {
+  connected: boolean;
+  credentialsPath: string;
+  scopes: string[];
+  hasRefreshToken: boolean;
+  expiresAt?: string;
+  expired?: boolean;
+  canRead: boolean;
+  canUpload: boolean;
+  publicApiKeyConfigured: boolean;
+}
+
+const UPLOAD_SCOPES: ReadonlySet<string> = new Set([
+  YOUTUBE_DEFAULT_SCOPE,
+  "https://www.googleapis.com/auth/youtube.upload",
+  "https://www.googleapis.com/auth/youtube",
+]);
+
+/** Inspect local YouTube OAuth and public API key readiness without throwing when disconnected. */
+export function getYouTubeAuthStatus(
+  env: NodeJS.ProcessEnv = process.env,
+  nowMs: () => number = () => Date.now(),
+): YouTubeAuthStatus {
+  const credentialsPath = youtubeCredentialsPath(env);
+  const publicApiKeyConfigured = Boolean(env.YOUTUBE_API_KEY?.trim());
+  const creds = readYouTubeCredentials(env);
+  if (!creds) {
+    return {
+      connected: false,
+      credentialsPath,
+      scopes: [],
+      hasRefreshToken: false,
+      canRead: false,
+      canUpload: false,
+      publicApiKeyConfigured,
+    };
+  }
+  const expired = creds.expiresAt > 0 && creds.expiresAt <= nowMs();
+  const canUpload = creds.scopes.some((scope) => UPLOAD_SCOPES.has(scope));
+  const canRead =
+    canUpload ||
+    creds.scopes.includes(YOUTUBE_READONLY_SCOPE) ||
+    creds.scopes.includes(YOUTUBE_DEFAULT_SCOPE);
+  return {
+    connected: true,
+    credentialsPath,
+    scopes: creds.scopes,
+    hasRefreshToken: Boolean(creds.refreshToken),
+    ...(creds.expiresAt > 0 ? { expiresAt: new Date(creds.expiresAt).toISOString() } : {}),
+    expired,
+    canRead,
+    canUpload,
+    publicApiKeyConfigured,
+  };
+}

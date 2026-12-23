@@ -1,11 +1,19 @@
 import { openAsBlob } from "node:fs";
 import { ToolError } from "./lib/core/schema-helpers.ts";
-import { ensureYouTubeAccessToken } from "./youtube-auth.ts";
+import {
+  ensureYouTubeAccessToken,
+  getYouTubeAuthStatus,
+  readYouTubeCredentials,
+} from "./youtube-auth.ts";
 
 const origin = "https://www.googleapis.com";
 const api = `${origin}/youtube/v3/`;
+const publicYouTubeOrigin = "https://www.youtube.com";
 const chunkSize = 8 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES = 65_536;
+const MAX_PUBLIC_BODY_BYTES = 262_144;
+const HANDLE_PATTERN = /^@?[A-Za-z0-9._-]{3,30}$/;
+const CHANNEL_ID_PATTERN = /^UC[A-Za-z0-9_-]{22}$/;
 
 export type YouTubeApiErrorReason =
   | "accessNotConfigured"
@@ -257,6 +265,291 @@ export async function youtubeClient() {
       forceRefresh ? ensureYouTubeAccessToken({ forceRefresh: true }) : Promise.resolve(token),
     fetch,
   );
+}
+
+interface PublicChannelItem {
+  id?: string;
+  snippet?: {
+    title?: string;
+    description?: string;
+    customUrl?: string;
+    publishedAt?: string;
+  };
+  statistics?: {
+    viewCount?: string;
+    subscriberCount?: string;
+    videoCount?: string;
+  };
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&apos;", "'");
+}
+
+function extractXmlTag(xml: string, tag: string): string | undefined {
+  const match = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, "i").exec(xml);
+  return match?.[1] ? decodeXmlEntities(match[1].trim()) : undefined;
+}
+
+function extractMetaContent(
+  html: string,
+  attr: "property" | "name",
+  key: string,
+): string | undefined {
+  const pattern = new RegExp(
+    `<meta[^>]+${attr}=["']${key}["'][^>]+content=["']([^"']+)["']|<meta[^>]+content=["']([^"']+)["'][^>]+${attr}=["']${key}["']`,
+    "i",
+  );
+  const match = pattern.exec(html);
+  const raw = match?.[1] ?? match?.[2];
+  return raw ? decodeXmlEntities(raw.trim()) : undefined;
+}
+
+function normalizeHandle(raw: string): string {
+  const trimmed = raw.trim();
+  if (!HANDLE_PATTERN.test(trimmed)) {
+    throw new ToolError(
+      "Invalid YouTube handle. Expected @handle (3-30 letters, digits, ., _, -).",
+    );
+  }
+  return trimmed.startsWith("@") ? trimmed : `@${trimmed}`;
+}
+
+function normalizeChannelId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!CHANNEL_ID_PATTERN.test(trimmed)) {
+    throw new ToolError("Invalid YouTube channel ID. Expected UC followed by 22 characters.");
+  }
+  return trimmed;
+}
+
+function parseAtomFeed(xml: string, fallbackChannelId: string) {
+  const channelId = extractXmlTag(xml, "yt:channelId") ?? fallbackChannelId;
+  const title = extractXmlTag(xml, "title") ?? extractXmlTag(xml, "name");
+  const entries: Array<{ videoId: string; title: string; published?: string }> = [];
+  const entryRe = /<entry>([\s\S]*?)<\/entry>/gi;
+  for (let match = entryRe.exec(xml); match && entries.length < 5; match = entryRe.exec(xml)) {
+    const block = match[1] ?? "";
+    const videoId = extractXmlTag(block, "yt:videoId");
+    const entryTitle = extractXmlTag(block, "title");
+    const published = extractXmlTag(block, "published");
+    if (videoId && entryTitle) {
+      entries.push({ videoId, title: entryTitle, ...(published ? { published } : {}) });
+    }
+  }
+  return {
+    mode: "public" as const,
+    source: "public_feed" as const,
+    channelId,
+    ...(title ? { title } : {}),
+    channelUrl: `${publicYouTubeOrigin}/channel/${channelId}`,
+    latestVideos: entries,
+  };
+}
+
+function formatApiPublicChannel(
+  item: PublicChannelItem,
+  source: "youtube_api_key" | "youtube_oauth",
+) {
+  const id = item.id ?? "";
+  return {
+    mode: "public" as const,
+    source,
+    channelId: id,
+    ...(item.snippet?.title ? { title: item.snippet.title } : {}),
+    ...(item.snippet?.customUrl ? { handle: item.snippet.customUrl } : {}),
+    ...(item.snippet?.description ? { description: item.snippet.description.slice(0, 500) } : {}),
+    ...(item.snippet?.publishedAt ? { publishedAt: item.snippet.publishedAt } : {}),
+    channelUrl: `${publicYouTubeOrigin}/channel/${id}`,
+    ...(item.statistics
+      ? {
+          statistics: {
+            ...(item.statistics.subscriberCount !== undefined
+              ? { subscriberCount: item.statistics.subscriberCount }
+              : {}),
+            ...(item.statistics.videoCount !== undefined
+              ? { videoCount: item.statistics.videoCount }
+              : {}),
+            ...(item.statistics.viewCount !== undefined
+              ? { viewCount: item.statistics.viewCount }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+/** Public read-only YouTube channel lookup by `@handle` or `UC...` channel ID (no upload OAuth required). */
+export async function lookupPublicYouTubeChannel(
+  selector: { handle?: string; channelId?: string },
+  options: {
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+  } = {},
+) {
+  const env = options.env ?? process.env;
+  const request = options.fetchImpl ?? fetch;
+  const handle = selector.handle ? normalizeHandle(selector.handle) : undefined;
+  const channelId = selector.channelId ? normalizeChannelId(selector.channelId) : undefined;
+  if (!handle && !channelId) {
+    throw new ToolError(
+      "Provide either `handle` or `channelId` for public YouTube channel lookup.",
+    );
+  }
+
+  const apiKey = env.YOUTUBE_API_KEY?.trim();
+  const queryParam = channelId
+    ? `id=${encodeURIComponent(channelId)}`
+    : `forHandle=${encodeURIComponent(handle?.slice(1) ?? "")}`;
+
+  if (apiKey) {
+    const url = `${api}channels?part=snippet,statistics&${queryParam}&key=${encodeURIComponent(apiKey)}`;
+    const response = await request(url, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(30_000),
+    }).catch(() => {
+      throw new ToolError("YouTube public API connection interrupted.");
+    });
+    if (!response.ok) {
+      const rawBody = await readBoundedErrorBody(response);
+      throw new ToolError(formatYouTubeApiError(response.status, rawBody));
+    }
+    const payload = (await response.json()) as { items?: PublicChannelItem[] };
+    const item = payload.items?.[0];
+    if (!item?.id) {
+      throw new ToolError(`No public YouTube channel found for ${channelId ?? handle}.`);
+    }
+    return formatApiPublicChannel(item, "youtube_api_key");
+  }
+
+  if (readYouTubeCredentials(env)) {
+    const token = await ensureYouTubeAccessToken({ env });
+    const response = await request(`${api}channels?part=snippet,statistics&${queryParam}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: "manual",
+      signal: AbortSignal.timeout(30_000),
+    }).catch(() => {
+      throw new ToolError("YouTube connection interrupted.");
+    });
+    if (!response.ok) {
+      const rawBody = await readBoundedErrorBody(response);
+      throw new ToolError(formatYouTubeApiError(response.status, rawBody));
+    }
+    const payload = (await response.json()) as { items?: PublicChannelItem[] };
+    const item = payload.items?.[0];
+    if (!item?.id) {
+      throw new ToolError(`No public YouTube channel found for ${channelId ?? handle}.`);
+    }
+    return formatApiPublicChannel(item, "youtube_oauth");
+  }
+
+  if (channelId) {
+    const feedUrl = `${publicYouTubeOrigin}/feeds/videos.xml?channel_id=${encodeURIComponent(channelId)}`;
+    const response = await request(feedUrl, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(30_000),
+    }).catch(() => {
+      throw new ToolError("YouTube public feed connection interrupted.");
+    });
+    if (response.status === 404) {
+      throw new ToolError(`Public YouTube channel ${channelId} was not found.`);
+    }
+    if (!response.ok) {
+      throw new ToolError(`YouTube public feed returned HTTP ${response.status}.`);
+    }
+    const xml = await readBoundedErrorBody(response, MAX_PUBLIC_BODY_BYTES);
+    return parseAtomFeed(xml, channelId);
+  }
+
+  const cleanHandle = handle?.slice(1) ?? "";
+  const pageUrl = `${publicYouTubeOrigin}/@${encodeURIComponent(cleanHandle)}`;
+  const response = await request(pageUrl, {
+    redirect: "manual",
+    headers: { Accept: "text/html", "Accept-Language": "en-US,en;q=0.9" },
+    signal: AbortSignal.timeout(30_000),
+  }).catch(() => {
+    throw new ToolError("YouTube public handle lookup connection interrupted.");
+  });
+  if (response.status === 404) {
+    throw new ToolError(`Public YouTube channel ${handle} was not found.`);
+  }
+  if (!response.ok) {
+    throw new ToolError(
+      `YouTube public handle lookup returned HTTP ${response.status}. Set YOUTUBE_API_KEY or pass a UC... channelId for direct public feed lookup.`,
+    );
+  }
+  const html = await readBoundedErrorBody(response, MAX_PUBLIC_BODY_BYTES);
+  const canonicalMatch =
+    /https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]{22})/.exec(html) ??
+    /"(?:externalId|channelId)"\s*:\s*"(UC[A-Za-z0-9_-]{22})"/.exec(html);
+  const discoveredId = canonicalMatch?.[1];
+  if (!discoveredId) {
+    throw new ToolError(
+      `Could not extract a channel ID from ${handle}. Set YOUTUBE_API_KEY or pass a UC... channelId directly.`,
+    );
+  }
+  const title = extractMetaContent(html, "property", "og:title");
+  const description = extractMetaContent(html, "name", "description");
+  return {
+    mode: "public" as const,
+    source: "public_page" as const,
+    channelId: discoveredId,
+    handle,
+    ...(title ? { title } : {}),
+    ...(description ? { description: description.slice(0, 500) } : {}),
+    channelUrl: `${publicYouTubeOrigin}/channel/${discoveredId}`,
+  };
+}
+
+/** Return YouTube OAuth readiness or, when connected, verify and return the authenticated channel. */
+export async function youtubeChannelReadiness(
+  options: { env?: NodeJS.ProcessEnv; nowMs?: () => number; fetchImpl?: typeof fetch } = {},
+) {
+  const env = options.env ?? process.env;
+  const status = getYouTubeAuthStatus(env, options.nowMs);
+  if (!status.connected) {
+    return {
+      connected: false,
+      credentialsPath: status.credentialsPath,
+      publicApiKeyConfigured: status.publicApiKeyConfigured,
+      publicLookupAvailable: true,
+      setupCommand:
+        "node plugins/ops-google/youtube-login.ts --client-file <path-to-desktop-client.json>",
+      hint: 'YouTube OAuth is not connected. Pass `handle` (e.g. "@channel") or `channelId` ("UC...") to google_youtube_channel for public read-only channel discovery without upload authorization, or run the setup command (add `--readonly` for read-only OAuth scope).',
+    };
+  }
+  const token = await ensureYouTubeAccessToken({
+    env,
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+  });
+  const client = clientFor(
+    (forceRefresh) =>
+      forceRefresh
+        ? ensureYouTubeAccessToken({
+            forceRefresh: true,
+            env,
+            ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+          })
+        : Promise.resolve(token),
+    options.fetchImpl ?? fetch,
+  );
+  const resolved = await client.channel();
+  return {
+    connected: true,
+    ...resolved,
+    scopes: status.scopes,
+    hasRefreshToken: status.hasRefreshToken,
+    ...(status.expiresAt ? { expiresAt: status.expiresAt } : {}),
+    canRead: status.canRead,
+    canUpload: status.canUpload,
+    publicApiKeyConfigured: status.publicApiKeyConfigured,
+  };
 }
 
 export function clientFor(access: AccessTokenProvider, request: typeof fetch) {

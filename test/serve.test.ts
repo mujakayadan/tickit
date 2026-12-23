@@ -83,19 +83,32 @@ describe("litemcp unified read hub", () => {
     }
   });
 
-  it("parses litemcp /health JSON shape { pid, port, servers }", async () => {
+  it("parses litemcp /health JSON shape { pid, port, servers, aliases? }", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(
         async () =>
-          new Response(JSON.stringify({ pid: 4242, port: 47821, servers: ["github", "control"] }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          }),
+          new Response(
+            JSON.stringify({
+              pid: 4242,
+              port: 47821,
+              servers: ["github", "control"],
+              aliases: { "ops-control-read": "control", "ops-github-read": "github" },
+            }),
+            {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            },
+          ),
       ),
     );
     const health = await serveHealth();
-    assert.deepEqual(health, { pid: 4242, port: 47821, servers: ["github", "control"] });
+    assert.deepEqual(health, {
+      pid: 4242,
+      port: 47821,
+      servers: ["github", "control"],
+      aliases: { "ops-control-read": "control", "ops-github-read": "github" },
+    });
   });
 
   it("returns undefined from serveHealth on malformed or failing /health responses", async () => {
