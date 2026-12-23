@@ -945,4 +945,41 @@ describe("ops-control feedback reports", () => {
     assert.equal(parsedTight.occurrences, 1);
     assert.ok(Array.isArray(parsedTight.driftHints));
   });
+
+  it("suitePlugins discovers compiled harness ops-* manifests while ignoring third-party plugins", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "tickit-compiled-suite-"));
+    try {
+      mkdirSync(join(tmp, "ops-google"), { recursive: true });
+      writeFileSync(
+        join(tmp, "ops-google", "plugin.json"),
+        JSON.stringify({ name: "ops-google", version: "1.13.0" }),
+      );
+      writeFileSync(join(tmp, "ops-google", "provider.ts"), "export default {};\n");
+
+      mkdirSync(join(tmp, "ops-github", ".codex-plugin"), { recursive: true });
+      writeFileSync(
+        join(tmp, "ops-github", ".codex-plugin", "plugin.json"),
+        JSON.stringify({ name: "ops-github", version: "1.13.0" }),
+      );
+      writeFileSync(join(tmp, "ops-github", "provider.ts"), "export default {};\n");
+
+      // Third-party plugin in the same compiled directory (e.g. ~/.gemini/config/plugins/figma)
+      mkdirSync(join(tmp, "figma"), { recursive: true });
+      writeFileSync(
+        join(tmp, "figma", "plugin.json"),
+        JSON.stringify({ name: "figma", version: "2.0.0" }),
+      );
+
+      const found = suitePlugins(tmp, []);
+      assert.deepEqual(
+        found.map((p) => ({ name: p.name, version: p.version, provider: p.provider })),
+        [
+          { name: "ops-github", version: "1.13.0", provider: true },
+          { name: "ops-google", version: "1.13.0", provider: true },
+        ],
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
