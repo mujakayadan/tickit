@@ -1001,7 +1001,7 @@ export const SECRET_RULES: ShellRule[] = [
   {
     id: "secret-file-read",
     decision: "ask",
-    re: /\b(?:cat|type|Get-Content|gc|less|more|head|tail|bat|nl|xxd|base64|Copy-Item|cp|scp)\b[^;&|]*(?:\.ssh[\\/]id_|\.ssh[\\/][^\s"']*\.pem|\.aws[\\/]credentials|\.docker[\\/]config\.json|\.kube[\\/]config|\.netrc|\.pgpass|\.git-credentials|\.npmrc|\.pypirc|gcloud[\\/](?:credentials|application_default)|\.azure[\\/](?:accessTokens|msal_token_cache)|\.cli-m365-(?:msal|tokens|msal-cache)\.json|\.ops[\\/]msgraph[\\/])/i,
+    re: /\b(?:cat|type|Get-Content|gc|less|more|head|tail|bat|nl|xxd|base64|Copy-Item|cp|scp)\b[^;&|]*(?:\.ssh[\\/]id_|\.ssh[\\/][^\s"']*\.pem|\.aws[\\/]credentials|\.docker[\\/]config\.json|\.kube[\\/]config|\.netrc|\.pgpass|\.git-credentials|\.npmrc|\.pypirc|gcloud[\\/](?:credentials|application_default)|\.azure[\\/](?:accessTokens|msal_token_cache)|\.cli-m365-(?:msal|tokens|msal-cache)\.json|\.ops[\\/](?:msgraph|google)[\\/])/i,
     reason: "Reading a credential file into the agent context.",
   },
   {

@@ -519,9 +519,8 @@ export async function youtubeChannelReadiness(
       credentialsPath: status.credentialsPath,
       publicApiKeyConfigured: status.publicApiKeyConfigured,
       publicLookupAvailable: true,
-      setupCommand:
-        "node plugins/ops-google/youtube-login.ts --client-file <path-to-desktop-client.json>",
-      hint: 'YouTube OAuth is not connected. Pass `handle` (e.g. "@channel") or `channelId` ("UC...") to google_youtube_channel for public read-only channel discovery without upload authorization, or run the setup command (add `--readonly` for read-only OAuth scope).',
+      setupCommand: "ops google youtube-login",
+      hint: 'YouTube OAuth is not connected. Pass `handle` (e.g. "@channel") or `channelId` ("UC...") to google_youtube_channel for public read-only channel discovery without upload authorization, or run `ops google youtube-login` (reuses gogcli\'s stored OAuth client, or pass `--client-file <path>`; add `--readonly` for read-only OAuth scope).',
     };
   }
   const token = await ensureYouTubeAccessToken({

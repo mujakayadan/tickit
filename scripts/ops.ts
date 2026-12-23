@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveBinary } from "../packages/core/cli.ts";
@@ -21,6 +21,12 @@ import {
   type ReportStatusFilter,
   type ReportType,
 } from "../plugins/ops-control/reports.ts";
+import {
+  defaultGogClientPath,
+  getYouTubeAuthStatus,
+  youtubeCredentialsPath,
+} from "../plugins/ops-google/youtube-auth.ts";
+import { runYouTubeLogin } from "../plugins/ops-google/youtube-login.ts";
 import { inhouseStatus, resolveInhouseToken } from "../plugins/ops-inhouse/client.ts";
 import { formatDuration } from "../plugins/ops-inhouse/login.ts";
 import { dispatchHandoff, meshStatus } from "../plugins/ops-mesh/store.ts";
@@ -64,6 +70,12 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
                           sign in to Microsoft Graph via OAuth2 PKCE and store connections in ~/.ops/msgraph/connections.json
   ops msgraph status [--json]
                           check Microsoft Graph connections, active account, and token expiration metadata
+  ops google login <email> [--with-youtube] [options]
+                          sign in to Google Workspace via gog (and optionally YouTube OAuth)
+  ops google youtube-login [options]
+                          sign in to YouTube via pure-Node OAuth2 PKCE (reuses gogcli client JSON when present)
+  ops google status [--json]
+                          check Google Workspace (gog) accounts and YouTube OAuth readiness
   ops install [--to <harness>] [--out <dir>] [--no-user-env]
                           set up ~/.ops/, the ops command, read hub token, and compile harness bundles
   ops uninstall           remove the ops command and read hub token
@@ -104,6 +116,16 @@ const MSGRAPH_USAGE = `ops msgraph — manage ops-msgraph authentication
   ops msgraph login [options]   sign in via pure-Node OAuth2 PKCE or device code into ~/.ops/msgraph/connections.json
   ops msgraph status [--json]   show active Microsoft Graph connection, account, app id, and token expiration metadata`;
 
+const GOOGLE_USAGE = `ops google — manage ops-google authentication (Workspace + YouTube)
+
+  ops google login <email> [--services <csv>] [--force-consent] [--with-youtube] [--client-file <path>] [--readonly] [--no-open]
+                          authorize Gmail, Calendar, Drive, Contacts, People, and Meet via gog;
+                          pass --with-youtube to also authorize YouTube OAuth in the same flow
+  ops google youtube-login [--client-file <path>] [--readonly] [--scopes <csv>] [--timeoutSec <n>] [--no-open]
+                          authorize YouTube Data API v3 (reuses gogcli credentials.json when --client-file is omitted)
+  ops google status [--json]
+                          show Google Workspace (gog) accounts and YouTube OAuth readiness`;
+
 const MESH_USAGE = `ops mesh — dispatch and inspect cross-agent handoffs
 
   ops mesh dispatch <id> [--target <hint>] [--project-id <id>] [--model <alias>] [--force] [--json]
@@ -128,6 +150,7 @@ type Command =
   | "bitwarden"
   | "inhouse"
   | "msgraph"
+  | "google"
   | "fs"
   | "wait"
   | "mesh"
@@ -145,6 +168,7 @@ const COMMANDS: readonly string[] = [
   "bitwarden",
   "inhouse",
   "msgraph",
+  "google",
   "fs",
   "wait",
   "mesh",
@@ -458,6 +482,289 @@ function msgraphCmd(args: string[]): number {
   }
 }
 
+const DEFAULT_GOOGLE_SERVICES = "gmail,calendar,drive,contacts,people,meet";
+const GOOGLE_EMAIL_RE = /^[^@\s"<>,;]+@[^@\s"<>,;]+\.[^@\s"<>,;]+$/;
+
+interface GogAccountSummary {
+  email: string;
+  valid: boolean;
+  services: string[];
+}
+
+export interface GoogleStatusDeps {
+  probeGogAccounts?: () => {
+    installed: boolean;
+    accounts: GogAccountSummary[];
+    error?: string;
+  };
+}
+
+function defaultProbeGogAccounts(): {
+  installed: boolean;
+  accounts: GogAccountSummary[];
+  error?: string;
+} {
+  let bin: ReturnType<typeof resolveBinary>;
+  try {
+    bin = resolveBinary("gog");
+  } catch {
+    return { installed: false, accounts: [], error: "gog not found on PATH" };
+  }
+  const result = spawnSync(
+    bin.command,
+    [...bin.prefixArgs, "--no-input", "--json", "auth", "list"],
+    {
+      encoding: "utf8",
+      timeout: 10_000,
+    },
+  );
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || "gog auth list failed")
+      .trim()
+      .split(/\r?\n/)[0];
+    return { installed: true, accounts: [], error: detail || "gog auth list failed" };
+  }
+  try {
+    const parsed = JSON.parse(result.stdout || "{}") as {
+      accounts?: Array<{ email?: unknown; valid?: unknown; services?: unknown }>;
+    };
+    const accounts: GogAccountSummary[] = Array.isArray(parsed.accounts)
+      ? parsed.accounts
+          .filter((a) => typeof a?.email === "string" && a.email.includes("@"))
+          .map((a) => ({
+            email: String(a.email),
+            valid: a.valid !== false,
+            services: Array.isArray(a.services)
+              ? a.services.filter((s): s is string => typeof s === "string")
+              : [],
+          }))
+      : [];
+    return { installed: true, accounts };
+  } catch {
+    return { installed: true, accounts: [], error: "could not parse gog auth list JSON" };
+  }
+}
+
+export function formatGoogleStatusReport(
+  env: NodeJS.ProcessEnv = process.env,
+  nowMs = Date.now(),
+  deps: GoogleStatusDeps = {},
+): {
+  json: Record<string, unknown>;
+  lines: string[];
+} {
+  const gogProbe = (deps.probeGogAccounts ?? defaultProbeGogAccounts)();
+  const clientFilePath = defaultGogClientPath(env);
+  const clientFileExists = Boolean(clientFilePath && existsSync(clientFilePath));
+
+  let ytStatus: ReturnType<typeof getYouTubeAuthStatus> | null = null;
+  let ytError: string | undefined;
+  try {
+    ytStatus = getYouTubeAuthStatus(env, () => nowMs);
+  } catch (err) {
+    ytError = err instanceof Error ? err.message : String(err);
+  }
+
+  const lines: string[] = [];
+  if (!gogProbe.installed) {
+    lines.push("workspace  gog not installed (run `ops setup ops-google --yes`)");
+  } else if (gogProbe.error) {
+    lines.push(`workspace  error (${gogProbe.error})`);
+  } else if (gogProbe.accounts.length === 0) {
+    lines.push("workspace  not signed in (run `ops google login <you@gmail.com>`)");
+  } else {
+    const summary = gogProbe.accounts
+      .map((a) => {
+        const svc = a.services.length ? ` [${a.services.join(",")}]` : "";
+        return `${a.email}${a.valid ? "" : " (invalid)"}${svc}`;
+      })
+      .join("; ");
+    lines.push(`workspace  ${summary}`);
+  }
+
+  lines.push(
+    clientFileExists && clientFilePath
+      ? `client     ${clientFilePath} (reused by youtube-login)`
+      : `client     not found${clientFilePath ? ` (${clientFilePath})` : ""}; store with \`gog auth credentials <path>\``,
+  );
+
+  if (ytError) {
+    lines.push(`youtube    invalid (${ytError})`);
+  } else if (!ytStatus?.connected) {
+    lines.push("youtube    not connected (optional; run `ops google youtube-login`)");
+  } else {
+    const shortScopes = ytStatus.scopes.map((s) => s.split("/").pop() ?? s).join(", ");
+    const expiry = ytStatus.expired
+      ? ytStatus.hasRefreshToken
+        ? "access token expired; refresh token stored"
+        : "expired; no refresh token"
+      : ytStatus.expiresAt
+        ? `expires ${ytStatus.expiresAt}`
+        : "connected";
+    lines.push(`youtube    connected (${shortScopes || "youtube"}; ${expiry})`);
+    lines.push(`yt-store   ${ytStatus.credentialsPath}`);
+  }
+
+  const json: Record<string, unknown> = {
+    gog: {
+      installed: gogProbe.installed,
+      accounts: gogProbe.accounts,
+      clientFilePath,
+      clientFileExists,
+      ...(gogProbe.error ? { error: gogProbe.error } : {}),
+    },
+    youtube: ytStatus
+      ? { ...ytStatus }
+      : {
+          connected: false,
+          credentialsPath: youtubeCredentialsPath(env),
+          scopes: [],
+          hasRefreshToken: false,
+          canRead: false,
+          canUpload: false,
+          publicApiKeyConfigured: Boolean(env.YOUTUBE_API_KEY?.trim()),
+          ...(ytError ? { error: ytError } : {}),
+        },
+  };
+  return { json, lines };
+}
+
+async function googleLoginCmd(args: string[]): Promise<number> {
+  let email: string | undefined;
+  let services = DEFAULT_GOOGLE_SERVICES;
+  let forceConsent = false;
+  let withYouTube = false;
+  const youtubeArgs: string[] = [];
+
+  const takeValue = (flag: string, inline: string | undefined, idx: number): [string, number] => {
+    const val = inline ?? args[idx + 1];
+    if (!val || (!inline && val.startsWith("-"))) {
+      throw new Error(`${flag} requires a value.`);
+    }
+    return [val, inline !== undefined ? idx : idx + 1];
+  };
+
+  try {
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i] ?? "";
+      const eqIdx = arg.indexOf("=");
+      const flag = eqIdx > 0 ? arg.slice(0, eqIdx) : arg;
+      const inline = eqIdx > 0 ? arg.slice(eqIdx + 1) : undefined;
+
+      switch (flag) {
+        case "-h":
+        case "--help":
+          console.log(GOOGLE_USAGE);
+          return 0;
+        case "--services": {
+          const [val, nextIdx] = takeValue(flag, inline, i);
+          services = val.trim();
+          i = nextIdx;
+          break;
+        }
+        case "--force-consent":
+          forceConsent = true;
+          break;
+        case "--with-youtube":
+          withYouTube = true;
+          break;
+        case "--client-file":
+        case "--scopes":
+        case "--timeoutSec": {
+          const [val, nextIdx] = takeValue(flag, inline, i);
+          youtubeArgs.push(flag, val.trim());
+          i = nextIdx;
+          break;
+        }
+        case "--readonly":
+        case "--no-open":
+          youtubeArgs.push(flag);
+          break;
+        default:
+          if (!arg.startsWith("-") && !email) {
+            email = arg.trim();
+          } else {
+            throw new Error(`Unknown option or argument "${arg}".`);
+          }
+          break;
+      }
+    }
+  } catch (err) {
+    console.error(`${err instanceof Error ? err.message : String(err)}\n\n${GOOGLE_USAGE}`);
+    return 64;
+  }
+
+  if (!email) {
+    console.error(
+      `Missing Google account email (e.g. ops google login you@gmail.com).\n\n${GOOGLE_USAGE}`,
+    );
+    return 64;
+  }
+  if (!GOOGLE_EMAIL_RE.test(email)) {
+    const hint = email.includes("@") ? "you@gmail.com" : `${email}@gmail.com`;
+    console.error(
+      `Invalid Google account email "${email}". Pass a full email address (e.g. ${hint}).\n\n${GOOGLE_USAGE}`,
+    );
+    return 64;
+  }
+  if (!withYouTube && youtubeArgs.length > 0) {
+    console.error(
+      `YouTube options (${youtubeArgs.filter((a) => a.startsWith("-")).join(", ")}) require --with-youtube (or run \`ops google youtube-login\`).\n\n${GOOGLE_USAGE}`,
+    );
+    return 64;
+  }
+
+  let bin: ReturnType<typeof resolveBinary>;
+  try {
+    bin = resolveBinary("gog");
+  } catch (err) {
+    console.error(
+      `${err instanceof Error ? err.message : String(err)}\nRun \`ops setup ops-google --yes\`.`,
+    );
+    return 1;
+  }
+
+  const gogArgs = [
+    "auth",
+    "add",
+    email,
+    "--services",
+    services,
+    ...(forceConsent ? ["--force-consent"] : []),
+  ];
+  const result = spawnSync(bin.command, [...bin.prefixArgs, ...gogArgs], { stdio: "inherit" });
+  if (result.status !== 0) {
+    return result.status ?? 1;
+  }
+
+  if (withYouTube) {
+    console.error("\nGoogle Workspace sign-in succeeded. Continuing to YouTube OAuth sign-in…");
+    return await runYouTubeLogin(youtubeArgs);
+  }
+  return 0;
+}
+
+async function googleCmd(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  switch (sub) {
+    case "login":
+      return googleLoginCmd(rest);
+    case "youtube-login":
+      return runYouTubeLogin(rest);
+    case "status":
+      return runStatusSubcommand(rest, GOOGLE_USAGE, () => formatGoogleStatusReport());
+    case undefined:
+    case "help":
+    case "--help":
+    case "-h":
+      console.log(GOOGLE_USAGE);
+      return 0;
+    default:
+      console.error(`Unknown google subcommand "${sub}"\n\n${GOOGLE_USAGE}`);
+      return 64;
+  }
+}
+
 const VALID_REPORT_STATUS_FILTERS: readonly string[] = [...REPORT_STATUSES, "active", "all"];
 
 export function formatReportsReport(filter: ListReportsFilter = {}): {
@@ -721,6 +1028,8 @@ async function main(command: Command, args: string[]): Promise<number> {
       return inhouseCmd(args);
     case "msgraph":
       return msgraphCmd(args);
+    case "google":
+      return googleCmd(args);
     case "fs":
       return fsCmd(args);
     case "wait":
@@ -765,8 +1074,16 @@ if (entry && import.meta.url === pathToFileURL(realpathSync(entry)).href) {
   const [command, ...rest] = process.argv.slice(2);
   if (command !== undefined && COMMANDS.includes(command)) {
     process.exitCode = await main(command as Command, rest);
-  } else {
+  } else if (
+    command === undefined ||
+    command === "help" ||
+    command === "--help" ||
+    command === "-h"
+  ) {
     console.log(USAGE);
-    process.exitCode = command === undefined || command === "help" || command === "--help" ? 0 : 64;
+    process.exitCode = 0;
+  } else {
+    console.error(`Unknown command "${command}".\n\n${USAGE}`);
+    process.exitCode = 64;
   }
 }
