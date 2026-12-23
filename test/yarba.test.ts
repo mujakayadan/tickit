@@ -18,6 +18,7 @@ import {
   readTokenFromEnvFile,
   resolveYarbaEndpoint,
   saveResumePdf,
+  updatePortfolio,
   yarbaEnvPath,
   yarbaStatus,
   yarbaTokenPath,
@@ -634,11 +635,153 @@ describe("yarba provider catalog", () => {
       "yarba_application_list",
     ]);
     assert.deepEqual(writeTools, [
+      "yarba_portfolio_update",
       "yarba_resume_create",
       "yarba_resume_fit_pages",
       "yarba_cover_letter_create",
       "yarba_resume_pdf_save",
     ]);
+  });
+
+  it("maps camelCase partial portfolio patches to update_portfolio snake_case args and sanitizes output (RPT-0056)", async () => {
+    await withTempOpsHome(async (home) => {
+      const env = { OPS_HOME: home, YARBA_AGENT_TOKEN: TOKEN };
+      const calls: { name: string; args: Record<string, unknown> }[] = [];
+
+      const mockFetch: typeof fetch = async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as {
+          params: { name: string; arguments: Record<string, unknown> };
+        };
+        calls.push({ name: body.params.name, args: body.params.arguments });
+        return rpcToolResult({
+          personal_information: {
+            full_name: "Ada Lovelace",
+            website: "https://ada.example.com",
+            token: "must-be-dropped",
+          },
+          life_story: "Built analytical engines.",
+          sections: [
+            {
+              id: "experience",
+              type: "timeline",
+              entries: [{ title: "Principal Engineer", bullets: ["Shipped MCP bridge"] }],
+            },
+          ],
+          updated_at: "2026-12-23T15:50:00Z",
+        });
+      };
+
+      const res = await updatePortfolio(
+        {
+          personalInformation: {
+            fullName: "Ada Lovelace",
+            website: "https://ada.example.com",
+            calendlyUrl: "https://cal.example.com/ada",
+          },
+          lifeStory: "Built analytical engines.",
+          sections: [
+            {
+              op: "patch",
+              id: "experience",
+              entryPatches: [
+                {
+                  op: "patch",
+                  index: 0,
+                  startDate: "2024-01",
+                  bulletPatches: [{ op: "append", text: "Shipped MCP bridge" }],
+                },
+              ],
+            },
+            {
+              id: "skills",
+              groupPatches: [
+                {
+                  op: "patch",
+                  matchLabel: "Languages",
+                  addTags: ["TypeScript"],
+                  removeTags: ["CoffeeScript"],
+                },
+              ],
+            },
+          ],
+        },
+        { env, fetchImpl: mockFetch },
+      );
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.name, "update_portfolio");
+      assert.deepEqual(calls[0]?.args, {
+        personal_information: {
+          full_name: "Ada Lovelace",
+          website: "https://ada.example.com",
+          calendly_url: "https://cal.example.com/ada",
+        },
+        life_story: "Built analytical engines.",
+        sections: [
+          {
+            op: "patch",
+            id: "experience",
+            entry_patches: [
+              {
+                op: "patch",
+                index: 0,
+                start_date: "2024-01",
+                bullet_patches: [{ op: "append", text: "Shipped MCP bridge" }],
+              },
+            ],
+          },
+          {
+            id: "skills",
+            group_patches: [
+              {
+                op: "patch",
+                match_label: "Languages",
+                add_tags: ["TypeScript"],
+                remove_tags: ["CoffeeScript"],
+              },
+            ],
+          },
+        ],
+      });
+
+      assert.equal(res.personalInformation.fullName, "Ada Lovelace");
+      assert.equal("token" in res.personalInformation, false);
+      assert.equal(res.lifeStory, "Built analytical engines.");
+      assert.equal(res.updatedAt, "2026-12-23T15:50:00Z");
+
+      await assert.rejects(
+        () => updatePortfolio({}, { env, fetchImpl: mockFetch }),
+        /at least one of personalInformation, lifeStory, or sections/,
+      );
+      await assert.rejects(
+        () => updatePortfolio({ personalInformation: {} }, { env, fetchImpl: mockFetch }),
+        /at least one field/,
+      );
+      await assert.rejects(
+        () => updatePortfolio({ sections: [] }, { env, fetchImpl: mockFetch }),
+        /at least one section patch/,
+      );
+
+      await assert.rejects(
+        () =>
+          updatePortfolio(
+            { lifeStory: "Updated" },
+            {
+              env,
+              fetchImpl: async () =>
+                rpcToolResult(
+                  { error: `Agent token is missing required scope(s): profiles:write (${TOKEN})` },
+                  true,
+                ),
+            },
+          ),
+        (err: Error) => {
+          assert.match(err.message, /profiles:write/);
+          assert.equal(err.message.includes(TOKEN), false);
+          return true;
+        },
+      );
+    });
   });
 
   it("reads YARBA_AGENT_TOKEN from ~/.ops/yarba.env with env > yarba.token > yarba.env precedence (RPT-0051)", async () => {

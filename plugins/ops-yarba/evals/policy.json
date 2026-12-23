@@ -48,6 +48,18 @@
     }
   },
   {
+    "name": "portfolio update write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-yarba-write",
+      "mcpTool": "yarba_portfolio_update",
+      "toolInput": "{\"personalInformation\":{\"website\":\"https://example.com\"}}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
     "name": "resume create write tool asks",
     "event": "beforeMcp",
     "input": {

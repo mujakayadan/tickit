@@ -17,5 +17,9 @@
   { "name": "resume pdf save rejects missing outPath", "server": "write", "tool": "yarba_resume_pdf_save", "arguments": { "resumeId": "507f1f77bcf86cd799439011" }, "expectError": "outPath is required" },
   { "name": "resume pdf save rejects relative outPath", "server": "write", "tool": "yarba_resume_pdf_save", "arguments": { "resumeId": "507f1f77bcf86cd799439011", "outPath": "relative/resume.pdf" }, "expectError": "must be absolute" },
   { "name": "resume pdf save rejects parent traversal in outPath", "server": "write", "tool": "yarba_resume_pdf_save", "arguments": { "resumeId": "507f1f77bcf86cd799439011", "outPath": "/tmp/../etc/passwd" }, "expectError": "must not contain '..'" },
+  { "name": "portfolio update rejects unknown arguments", "server": "write", "tool": "yarba_portfolio_update", "arguments": { "extra": true }, "expectError": "is not allowed" },
+  { "name": "portfolio update rejects empty sections array", "server": "write", "tool": "yarba_portfolio_update", "arguments": { "sections": [] }, "expectError": "needs at least 1" },
+  { "name": "portfolio update rejects invalid section op", "server": "write", "tool": "yarba_portfolio_update", "arguments": { "sections": [{ "op": "drop", "id": "experience" }] }, "expectError": "must be one of" },
+  { "name": "portfolio update rejects invalid bullet patch op", "server": "write", "tool": "yarba_portfolio_update", "arguments": { "sections": [{ "id": "experience", "entryPatches": [{ "index": 0, "bulletPatches": [{ "op": "nuke" }] }] }] }, "expectError": "must be one of" },
   { "name": "resume pdf save rejects unknown arguments", "server": "write", "tool": "yarba_resume_pdf_save", "arguments": { "resumeId": "507f1f77bcf86cd799439011", "outPath": "/tmp/resume.pdf", "extra": true }, "expectError": "is not allowed" }
 ]
