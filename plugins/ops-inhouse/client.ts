@@ -7,6 +7,7 @@ import { ToolError } from "./lib/core/schema-helpers.ts";
 const DEFAULT_API = "https://api.inhouse.ai";
 const TIMEOUT_MS = 60_000;
 const REPLY_TIMEOUT_MS = 45_000;
+const TRIGGER_CONFIRM_TIMEOUT_MS = 8_000;
 const CREATE_THREAD_TIMEOUT_MS = 30_000;
 const ATTACHMENT_POLL_INTERVAL_MS = 1_000;
 const ATTACHMENT_POLL_TIMEOUT_MS = 20_000;
@@ -14,6 +15,7 @@ const WAIT_MIN_SECONDS = 5;
 const WAIT_MAX_SECONDS = 50;
 const WAIT_DEFAULT_SECONDS = 35;
 const WAIT_POLL_INTERVAL_MS = 2_500;
+const WAIT_STALL_POLL_THRESHOLD = 3;
 const UPLOAD_MAX_BYTES = 25 * 1024 * 1024;
 const REPLY_MAX_CHARS = 16_000;
 const STORAGE_ID_MAX = 20;
@@ -721,6 +723,7 @@ export interface InhouseThreadStatus {
 export interface WaitForThreadResult {
   threadId: string;
   completed: boolean;
+  stalled?: boolean;
   action: string | null;
   threadStatus: string | null;
   aiProcessing: boolean;
@@ -763,9 +766,18 @@ function isThreadReady(status: InhouseThreadStatus): boolean {
   return !status.aiProcessing && status.action?.toUpperCase() !== "WAIT";
 }
 
+function isThreadStalled(status: InhouseThreadStatus): boolean {
+  return (
+    status.aiProcessing &&
+    status.action?.toUpperCase() === "RECONNECT" &&
+    (status.threadStatus === null || status.threadStatus.toLowerCase() === "unknown")
+  );
+}
+
 /**
  * Poll GET /api/thread/{id}/status until AI processing completes or the clamped timeout
- * (5..50s, default 35s) elapses. Returns messages when ready, or completed: false on timeout.
+ * (5..50s, default 35s) elapses. Returns messages when ready, detects stalled RECONNECT threads,
+ * or returns completed: false on timeout.
  */
 export async function waitForThread(
   threadId: string,
@@ -782,6 +794,7 @@ export async function waitForThread(
       `Inhouse thread ${id} failed (action=${status.action ?? "none"}, status=${status.threadStatus ?? "none"})`,
     );
   }
+  let stalledPolls = isThreadStalled(status) ? 1 : 0;
 
   while (!isThreadReady(status) && Date.now() < deadline) {
     await sleep(Math.min(WAIT_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())));
@@ -790,6 +803,18 @@ export async function waitForThread(
       throw new ToolError(
         `Inhouse thread ${id} failed (action=${status.action ?? "none"}, status=${status.threadStatus ?? "none"})`,
       );
+    }
+    stalledPolls = isThreadStalled(status) ? stalledPolls + 1 : 0;
+    if (stalledPolls >= WAIT_STALL_POLL_THRESHOLD) {
+      return {
+        threadId: id,
+        completed: false,
+        stalled: true,
+        action: status.action,
+        threadStatus: status.threadStatus,
+        aiProcessing: status.aiProcessing,
+        hint: `Inhouse thread ${id} appears stalled in aiProcessing/RECONNECT (status=${status.threadStatus ?? "unknown"}) without starting AI generation. Re-trigger the response or inspect the thread in https://platform.inhouse.app.`,
+      };
     }
   }
 
@@ -1395,6 +1420,107 @@ export function buildCreateThreadFrame(
   };
 }
 
+export interface TriggerAiResponseFrame {
+  action: "chat/trigger-ai-response";
+  payload: {
+    thread_id: string;
+    last_message_id: string;
+    button_click_type: string | null;
+    local_time: string;
+    timezone?: string;
+  };
+  trigger_ws_message_id: string;
+}
+
+function formatLocalIsoTime(now: Date = new Date()): string {
+  const offsetMin = -now.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const pad = (n: number) => String(Math.floor(Math.abs(n))).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}${sign}${pad(offsetMin / 60)}:${pad(offsetMin % 60)}`;
+}
+
+/** Build the SPA websocket frame that triggers AI generation after `message_added`. */
+export function buildTriggerAiResponseFrame(
+  threadId: string,
+  lastMessageId: string,
+  buttonClickType: string | null = null,
+  id: string = triggerId(),
+  now: Date = new Date(),
+): TriggerAiResponseFrame {
+  let timeZone: string | undefined;
+  try {
+    timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    timeZone = undefined;
+  }
+  return {
+    action: "chat/trigger-ai-response",
+    payload: {
+      thread_id: threadId,
+      last_message_id: lastMessageId,
+      button_click_type: buttonClickType,
+      local_time: formatLocalIsoTime(now),
+      ...(timeZone ? { timezone: timeZone } : {}),
+    },
+    trigger_ws_message_id: id,
+  };
+}
+
+function extractLastUserMessageId(messages: unknown): string | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+  const candidates = messages
+    .filter((item): item is Record<string, unknown> => {
+      if (!isRecord(item)) return false;
+      const id = optionalString(item.id);
+      if (!id) return false;
+      return item.is_user_message === true || item.message_type === "attachment";
+    })
+    .sort((a, b) => {
+      const ta = typeof a.created_at === "string" ? Date.parse(a.created_at) : 0;
+      const tb = typeof b.created_at === "string" ? Date.parse(b.created_at) : 0;
+      return (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
+    });
+  const latest = candidates[candidates.length - 1];
+  return latest ? optionalString(latest.id) : null;
+}
+
+function extractLastMessageIdFromAck(data: Record<string, unknown>): string | null {
+  const payload = isRecord(data.payload) ? data.payload : null;
+  if (!payload) return null;
+  const fromNew = extractLastUserMessageId(payload.new_messages);
+  if (fromNew) return fromNew;
+  return optionalString(payload.message_id) ?? optionalString(payload.last_message_id);
+}
+
+function isAiProgressFrame(
+  data: Record<string, unknown>,
+  action: string,
+  payloadType: string,
+  triggerIdValue: string,
+): boolean {
+  if (
+    action === "chat/new-message-available" ||
+    action === "chat/trigger-ai-response" ||
+    payloadType === "trigger_ai_response"
+  ) {
+    return true;
+  }
+  const msgTrigger =
+    typeof data.trigger_ws_message_id === "string" ? data.trigger_ws_message_id : "";
+  if (msgTrigger === triggerIdValue) return true;
+  const payload = isRecord(data.payload) ? data.payload : null;
+  const newMessages = payload && Array.isArray(payload.new_messages) ? payload.new_messages : [];
+  return newMessages.some(
+    (m) =>
+      isRecord(m) &&
+      (m.trigger_id === triggerIdValue ||
+        m.message_type === "update_loading_message" ||
+        m.message_type === "text_delta" ||
+        m.message_type === "document" ||
+        m.is_user_message === false),
+  );
+}
+
 export interface AddMessageFrame {
   action: "chat/add-message";
   payload: {
@@ -1502,6 +1628,8 @@ interface WsRequestContext<T> {
   failed: boolean;
   trigger: string;
   ep: Endpoint;
+  send: (frame: object) => void;
+  resetTimeout: (ms: number, onTimeout?: () => T) => void;
   finish: (value: T) => void;
   fail: (err: Error) => void;
 }
@@ -1528,6 +1656,7 @@ async function sendWsFrame<T>(opts: WsRequestOptions<T>): Promise<T> {
     let settled = false;
     let opened = false;
     let sent = false;
+    let customTimeoutFallback: (() => T) | undefined;
     const ws = new WebSocket(url);
 
     const closeWs = () => {
@@ -1554,13 +1683,35 @@ async function sendWsFrame<T>(opts: WsRequestOptions<T>): Promise<T> {
       reject(err);
     };
 
-    const timer = setTimeout(() => {
+    const onTimer = () => {
+      if (customTimeoutFallback) {
+        finish(customTimeoutFallback());
+        return;
+      }
       if (sent && opts.onAfterSendTimeout) {
         finish(opts.onAfterSendTimeout(trigger));
         return;
       }
       fail(new ToolError(`websocket ${opts.timeoutLabel} timed out after ${opts.timeoutMs}ms`));
-    }, opts.timeoutMs);
+    };
+
+    let timer = setTimeout(onTimer, opts.timeoutMs);
+
+    const resetTimeout = (ms: number, onTimeout?: () => T) => {
+      if (settled) return;
+      clearTimeout(timer);
+      customTimeoutFallback = onTimeout;
+      timer = setTimeout(onTimer, ms);
+    };
+
+    const sendFrame = (nextFrame: object) => {
+      if (settled) return;
+      try {
+        ws.send(JSON.stringify(nextFrame));
+      } catch (err) {
+        fail(new ToolError(`websocket send failed: ${(err as Error).message}`));
+      }
+    };
 
     ws.addEventListener("open", () => {
       opened = true;
@@ -1593,6 +1744,8 @@ async function sendWsFrame<T>(opts: WsRequestOptions<T>): Promise<T> {
         failed,
         trigger: msgTrigger,
         ep,
+        send: sendFrame,
+        resetTimeout,
         finish,
         fail,
       });
@@ -1717,26 +1870,70 @@ export interface ThreadReplyResult {
   triggerId: string;
   acknowledged: boolean;
   ackAction: string | null;
+  lastMessageId?: string | null;
+  aiTriggered?: boolean;
+  triggerResponseId?: string | null;
 }
 
-async function messageAppearsInThread(
+async function findMessageInThread(
   threadId: string,
   needle: string,
   env: NodeJS.ProcessEnv,
-): Promise<boolean> {
+): Promise<{ found: boolean; lastMessageId: string | null }> {
   try {
     const raw = await fetchMessages(threadId, "ops", env);
-    return JSON.stringify(raw).includes(needle);
+    if (!JSON.stringify(raw).includes(needle)) {
+      return { found: false, lastMessageId: null };
+    }
+    const messages = isRecord(raw) && Array.isArray(raw.messages) ? raw.messages : raw;
+    return { found: true, lastMessageId: extractLastUserMessageId(messages) };
   } catch {
-    return false;
+    return { found: false, lastMessageId: null };
   }
 }
 
 /**
+ * Send `chat/trigger-ai-response` for an existing saved user/attachment message so the Inhouse
+ * backend starts AI generation instead of remaining in `messaging_disabled` / `RECONNECT`.
+ */
+export async function triggerAiResponse(
+  threadId: string,
+  lastMessageId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ triggered: boolean; triggerResponseId: string }> {
+  const id = requireSafeId(threadId, "threadId");
+  const msgId = requireSafeId(lastMessageId, "lastMessageId");
+  const frame = buildTriggerAiResponseFrame(id, msgId);
+  const done = () => ({ triggered: true, triggerResponseId: frame.trigger_ws_message_id });
+  return sendWsFrame<{ triggered: boolean; triggerResponseId: string }>({
+    env,
+    frame,
+    timeoutMs: TRIGGER_CONFIRM_TIMEOUT_MS,
+    timeoutLabel: "trigger-ai-response",
+    onAfterSendClose: done,
+    onAfterSendTimeout: done,
+    onMessage: (data, { action, payloadType, failed, trigger, ep, finish, fail }) => {
+      const err = frameError(data);
+      if (
+        err &&
+        (trigger === frame.trigger_ws_message_id || action === "chat/trigger-ai-response")
+      ) {
+        const suffix = authErrorSuffix(err, ep.source, wsStatusCode(data));
+        fail(new ToolError(`Inhouse rejected trigger-ai-response: ${err}${suffix}`));
+        return;
+      }
+      if (!failed && isAiProgressFrame(data, action, payloadType, frame.trigger_ws_message_id)) {
+        finish(done());
+      }
+    },
+  });
+}
+
+/**
  * Post a user message into an existing Inhouse thread over the SPA websocket
- * (`wss://…/ws?token=`), matching chat/add-message. Optional storage ids from
- * inhouse_upload become reference_doc_storage_ids on the same frame.
- * Prefers a websocket chat/message-added ack; falls back to list-messages.
+ * (`wss://…/ws?token=`), matching `chat/add-message`, and immediately send
+ * `chat/trigger-ai-response` with the saved message id on the same websocket so
+ * AI generation starts instead of leaving the thread wedged in `RECONNECT`.
  */
 export async function replyToThread(
   threadId: string,
@@ -1762,22 +1959,52 @@ export async function replyToThread(
   const frame = buildAddMessageFrame(id, text, ids.length ? ids : undefined);
   const needle = text.length > 80 ? text.slice(0, 80) : text;
 
-  const fallbackResult = (triggerIdValue: string): ThreadReplyResult => ({
-    threadId: id,
-    triggerId: triggerIdValue,
-    acknowledged: false,
-    ackAction: null,
-  });
+  let ackedEvent: string | null = null;
+  let ackedLastMessageId: string | null = null;
+  let triggerResponseId: string | null = null;
+
+  const currentResult = (triggerIdValue: string): ThreadReplyResult =>
+    ackedEvent !== null
+      ? {
+          threadId: id,
+          triggerId: triggerIdValue,
+          acknowledged: true,
+          ackAction: ackedEvent,
+          lastMessageId: ackedLastMessageId,
+          aiTriggered: triggerResponseId !== null,
+          triggerResponseId,
+        }
+      : {
+          threadId: id,
+          triggerId: triggerIdValue,
+          acknowledged: false,
+          ackAction: null,
+        };
 
   const wsResult = await sendWsFrame<ThreadReplyResult>({
     env,
     frame,
     timeoutMs: REPLY_TIMEOUT_MS,
     timeoutLabel: "reply",
-    onAfterSendClose: fallbackResult,
-    onAfterSendTimeout: fallbackResult,
-    onMessage: (data, { action, payloadType, event, failed, trigger, ep, finish, fail }) => {
+    onAfterSendClose: currentResult,
+    onAfterSendTimeout: currentResult,
+    onMessage: (
+      data,
+      { action, payloadType, event, failed, trigger, ep, send, resetTimeout, finish, fail },
+    ) => {
       const err = frameError(data);
+      if (triggerResponseId !== null) {
+        if (err && (trigger === triggerResponseId || action === "chat/trigger-ai-response")) {
+          const suffix = authErrorSuffix(err, ep.source, wsStatusCode(data));
+          fail(new ToolError(`Inhouse rejected trigger-ai-response: ${err}${suffix}`));
+          return;
+        }
+        if (!failed && isAiProgressFrame(data, action, payloadType, triggerResponseId)) {
+          finish(currentResult(frame.trigger_ws_message_id));
+        }
+        return;
+      }
+
       if (err && (trigger === frame.trigger_ws_message_id || action === "chat/add-message")) {
         const suffix = authErrorSuffix(err, ep.source, wsStatusCode(data));
         fail(new ToolError(`Inhouse rejected the reply: ${err}${suffix}`));
@@ -1793,12 +2020,16 @@ export async function replyToThread(
           payloadType === "message_added" ||
           payloadType === "new_message");
       if (acked) {
-        finish({
-          threadId: id,
-          triggerId: frame.trigger_ws_message_id,
-          acknowledged: true,
-          ackAction: event,
-        });
+        ackedEvent = event;
+        ackedLastMessageId = extractLastMessageIdFromAck(data);
+        if (!ackedLastMessageId) {
+          finish(currentResult(frame.trigger_ws_message_id));
+          return;
+        }
+        const triggerFrame = buildTriggerAiResponseFrame(id, ackedLastMessageId);
+        triggerResponseId = triggerFrame.trigger_ws_message_id;
+        send(triggerFrame);
+        resetTimeout(TRIGGER_CONFIRM_TIMEOUT_MS, () => currentResult(frame.trigger_ws_message_id));
       }
     },
   });
@@ -1806,11 +2037,23 @@ export async function replyToThread(
   if (wsResult.acknowledged) return wsResult;
 
   for (let i = 0; i < 8; i++) {
-    if (await messageAppearsInThread(id, needle, env)) {
+    const found = await findMessageInThread(id, needle, env);
+    if (found.found) {
+      let fallbackTriggerId: string | null = null;
+      if (found.lastMessageId) {
+        try {
+          const triggered = await triggerAiResponse(id, found.lastMessageId, env);
+          fallbackTriggerId = triggered.triggerResponseId;
+        } catch {
+          // Message is persisted; caller can inspect status via inhouse_thread_wait.
+        }
+      }
       return {
         ...wsResult,
         acknowledged: true,
         ackAction: wsResult.ackAction ?? "list-messages",
+        ...(found.lastMessageId ? { lastMessageId: found.lastMessageId } : {}),
+        ...(fallbackTriggerId ? { aiTriggered: true, triggerResponseId: fallbackTriggerId } : {}),
       };
     }
     await sleep(750);

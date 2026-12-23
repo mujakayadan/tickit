@@ -310,4 +310,52 @@ describe("ops wait helpers", () => {
     assert.equal(seenToolName, "vercel_deployment_get");
     assert.deepEqual(seenArgs, { deployment: "dpl_abc123" });
   });
+
+  it("holds PASS across passSettleSec so delayed PR checks are caught before returning PASS (RPT-0054)", async () => {
+    let clock = 10_000;
+    let poll = 0;
+    const res = await waitForPrChecks(
+      {
+        repo: "acme/app",
+        number: 54,
+        timeoutSec: 60,
+        intervalSec: 5,
+        passSettleSec: 10,
+      },
+      {
+        token: "",
+        nowMs: () => clock,
+        sleepMs: async (ms) => {
+          clock += ms;
+        },
+        stdout: () => undefined,
+        stderr: () => undefined,
+        fetchPrChecks: async () => {
+          poll += 1;
+          if (poll === 1) {
+            return [
+              { name: "pr-policy", state: "SUCCESS", bucket: "pass" },
+              { name: "vercel", state: "SUCCESS", bucket: "pass" },
+            ];
+          }
+          if (poll === 2) {
+            return [
+              { name: "pr-policy", state: "SUCCESS", bucket: "pass" },
+              { name: "vercel", state: "SUCCESS", bucket: "pass" },
+              { name: "ci-build", state: "IN_PROGRESS", bucket: "pending" },
+            ];
+          }
+          return [
+            { name: "pr-policy", state: "SUCCESS", bucket: "pass" },
+            { name: "vercel", state: "SUCCESS", bucket: "pass" },
+            { name: "ci-build", state: "SUCCESS", bucket: "pass" },
+          ];
+        },
+      },
+    );
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.summary.status, "pass");
+    assert.equal(res.summary.counts.total, 3);
+    assert.ok(poll >= 4);
+  });
 });

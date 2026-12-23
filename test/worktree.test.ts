@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { describe, it } from "vitest";
-import { assertWorkBranch, worktreeBaseDir, worktreePath } from "../scripts/worktree.ts";
+import {
+  assertWorkBranch,
+  cleanWorktreeLeftovers,
+  removeUnregisteredWorktreeDir,
+  worktreeBaseDir,
+  worktreePath,
+} from "../scripts/worktree.ts";
 
 describe("ops worktree paths", () => {
   it("places linked checkouts under the configured worktree root", () => {
@@ -42,5 +50,62 @@ describe("ops worktree paths", () => {
     assert.throws(() => assertWorkBranch("dev"), /must be/);
     assert.throws(() => assertWorkBranch("octocat/feature/x"), /must be/);
     assert.throws(() => assertWorkBranch("octocat/feat/Health"), /must be/);
+  });
+
+  it("safely cleans unregistered leftover worktree dirs while refusing active worktrees and outside paths (RPT-0055)", () => {
+    const base = mkdtempSync(join(tmpdir(), "tickit-wt-clean-"));
+    try {
+      const repoDir = join(base, "demo-repo");
+      const wtRoot = join(base, "ops-worktrees");
+      mkdirSync(repoDir, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], {
+        cwd: repoDir,
+        stdio: "ignore",
+      });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "ignore" });
+      writeFileSync(join(repoDir, "README.md"), "# demo\n");
+      execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+      // Create an active registered worktree and an unregistered leftover dir with nested node_modules
+      const activeWt = worktreePath(repoDir, "alice/feat/active", wtRoot);
+      execFileSync("git", ["worktree", "add", "-b", "alice/feat/active", activeWt, "main"], {
+        cwd: repoDir,
+        stdio: "ignore",
+      });
+
+      const leftoverWt = worktreePath(repoDir, "alice/fix/stale", wtRoot);
+      mkdirSync(join(leftoverWt, "node_modules", ".pnpm", "nested-dep"), { recursive: true });
+      writeFileSync(
+        join(leftoverWt, "node_modules", ".pnpm", "nested-dep", "index.js"),
+        "module.exports = {};\n",
+      );
+
+      // Refuses outside path and active registered worktree
+      assert.throws(() => removeUnregisteredWorktreeDir(repoDir, repoDir, wtRoot), /outside/);
+      assert.throws(
+        () => removeUnregisteredWorktreeDir(activeWt, repoDir, wtRoot),
+        /still registered/,
+      );
+
+      // Dry-run lists leftover without deleting
+      const dry = cleanWorktreeLeftovers(repoDir, { worktreeRoot: wtRoot, dryRun: true });
+      assert.deepEqual(dry, [leftoverWt]);
+      assert.equal(existsSync(leftoverWt), true);
+
+      // Clean deletes only unregistered leftover while preserving active worktree
+      const cleaned = cleanWorktreeLeftovers(repoDir, { worktreeRoot: wtRoot });
+      assert.deepEqual(cleaned, [leftoverWt]);
+      assert.equal(existsSync(leftoverWt), false);
+      assert.equal(existsSync(activeWt), true);
+
+      execFileSync("git", ["worktree", "remove", "--force", activeWt], {
+        cwd: repoDir,
+        stdio: "ignore",
+      });
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

@@ -57,7 +57,7 @@ const tools = [
     title: "YARBA MCP status",
     tier: "read",
     description:
-      "Check YARBA Agent Token readiness (YARBA_AGENT_TOKEN or ~/.ops/yarba.token), resolved Streamable HTTP MCP endpoint, and optional live GET /mcp discovery metadata. Never returns the token or account data.",
+      "Check YARBA Agent Token readiness (YARBA_AGENT_TOKEN, ~/.ops/yarba.token, or ~/.ops/yarba.env), resolved Streamable HTTP MCP endpoint, and optional live GET /mcp discovery metadata. Never returns the token or account data.",
     input: obj(
       {
         probe: bool("Probe GET /mcp for live discovery metadata (default true).", true),
