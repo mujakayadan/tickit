@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
+import { loadConfig, providerConfig } from "../packages/core/config.ts";
+import type { Cli } from "../packages/core/types.ts";
 import { extractVerificationFromMessage } from "../packages/core/verification-mail.ts";
-import { parseGogMessage } from "../plugins/ops-google/provider.ts";
+import google, { parseGogMessage } from "../plugins/ops-google/provider.ts";
 
 describe("gog gmail message parsing for verification emails", () => {
   it("parses nested gog gmail get JSON with numeric internalDate and subdomain OTP", () => {
@@ -47,5 +49,51 @@ describe("gog gmail message parsing for verification emails", () => {
     assert.equal(parsed.subject, "Verify email");
     assert.equal(parsed.body, "Your verification code: 739104");
     assert.equal(parsed.timestampMs, 1797303424000);
+  });
+
+  it("google_whoami falls back via --check past an expired alphabetically-first account", async () => {
+    const whoami = google.tools.find((t) => t.name === "google_whoami");
+    assert.ok(whoami);
+    const seenArgs: string[][] = [];
+    const cli = (async (args: string[]) => {
+      seenArgs.push(args);
+      if (args.includes("auth") && args.includes("list") && !args.includes("--check")) {
+        return {
+          accounts: [
+            { email: "alpha-expired@example.com", services: ["gmail"] },
+            { email: "beta-valid@example.com", services: ["gmail"] },
+          ],
+        };
+      }
+      if (args.includes("auth") && args.includes("list") && args.includes("--check")) {
+        return {
+          accounts: [
+            { email: "alpha-expired@example.com", valid: false, services: ["gmail"] },
+            { email: "beta-valid@example.com", valid: true, services: ["gmail"] },
+          ],
+        };
+      }
+      if (args.includes("--account") && args.includes("alpha-expired@example.com")) {
+        throw new Error("gog exited with code 4: OAuth token expired or revoked (invalid_grant)");
+      }
+      if (args.includes("--account") && args.includes("beta-valid@example.com")) {
+        return { email: "beta-valid@example.com", name: "Beta User" };
+      }
+      throw new Error(`Unexpected gog args: ${args.join(" ")}`);
+    }) as Cli;
+
+    const cfg = loadConfig();
+    const res = (await whoami.run(
+      {},
+      { tier: "read", cfg, provider: providerConfig("google", cfg), cli },
+    )) as {
+      account: string;
+      email: string;
+      accounts: Array<{ email?: string; valid?: boolean }>;
+    };
+    assert.equal(res.account, "beta-valid@example.com");
+    assert.equal(res.email, "beta-valid@example.com");
+    assert.equal(res.accounts.find((a) => a.email === "alpha-expired@example.com")?.valid, false);
+    assert.ok(seenArgs.some((a) => a.includes("--check")));
   });
 });

@@ -89,18 +89,18 @@ export const youtubeTools = [
   }),
   tool({
     name: "google_youtube_publish",
-    title: "Release an approved YouTube video",
+    title: "Change YouTube video visibility",
     tier: "privileged",
     description:
-      "Only on separate explicit publication approval, change a processed private video to public or unlisted. Every requested manual caption must be serving.",
+      "Only on separate explicit visibility approval, change an unscheduled video's visibility to public, unlisted, or private. Public and unlisted releases require a processed video and every requested manual caption serving.",
     input: obj(
       {
         channelId,
         videoId,
-        visibility: oneOf(["public", "unlisted"], "Approved visibility."),
+        visibility: oneOf(["public", "unlisted", "private"], "Approved visibility."),
         languages: list(
           language,
-          "Required manual captions. Use [] only for an explicitly caption-free release.",
+          "Required manual captions for public/unlisted release. Use [] for private visibility or an explicitly caption-free release.",
           { maxItems: 12 },
         ),
       },
@@ -110,7 +110,7 @@ export const youtubeTools = [
     confirm: (a) =>
       `publish:${a.channelId}:${a.videoId}:${a.visibility}:${a.languages.join(",") || "none"}`,
     summarize: (a) =>
-      `release ${a.channelId}/${a.videoId} as ${a.visibility} with ${a.languages.join(",") || "no required captions"}`,
+      `set ${a.channelId}/${a.videoId} visibility to ${a.visibility} with ${a.languages.join(",") || "no required captions"}`,
     run: async (a) =>
       (await youtubeClient()).release(a.channelId, a.videoId, a.visibility, a.languages),
   }),

@@ -748,27 +748,31 @@ export function clientFor(access: AccessTokenProvider, request: typeof fetch) {
     async release(
       channelId: string,
       videoId: string,
-      visibility: "public" | "unlisted",
+      visibility: "public" | "unlisted" | "private",
       languages: string[],
     ) {
       const { status, tracks } = await inspect(channelId, videoId);
-      if (
-        status.privacyStatus !== "private" ||
-        status.publishAt ||
-        status.uploadStatus !== "processed"
-      )
-        throw new ToolError("Release requires an unscheduled, processed private video");
-      for (const lang of languages)
-        if (
-          !tracks.some(
-            (t) =>
-              t.language === lang &&
-              t.kind === "standard" &&
-              t.status === "serving" &&
-              t.draft === false,
-          )
-        )
-          throw new ToolError(`Missing ready caption track for ${lang}`);
+      if (status.publishAt) {
+        throw new ToolError("Visibility change requires an unscheduled video");
+      }
+      if (visibility !== "private") {
+        if (status.uploadStatus !== "processed") {
+          throw new ToolError("Release requires a processed video");
+        }
+        for (const lang of languages) {
+          if (
+            !tracks.some(
+              (t) =>
+                t.language === lang &&
+                t.kind === "standard" &&
+                t.status === "serving" &&
+                t.draft === false,
+            )
+          ) {
+            throw new ToolError(`Missing ready caption track for ${lang}`);
+          }
+        }
+      }
       const {
         license,
         embeddable,

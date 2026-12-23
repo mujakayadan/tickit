@@ -88,25 +88,50 @@ export interface SuitePlugin {
   provider: boolean;
 }
 
+const COMPILED_MANIFEST_RELPATHS: readonly string[] = [
+  "plugin.json",
+  join(".cursor-plugin", "plugin.json"),
+  join(".codex-plugin", "plugin.json"),
+  join(".claude-plugin", "plugin.json"),
+  "gemini-extension.json",
+];
+
+function findSuiteManifest(dirPath: string, dirName: string): string | undefined {
+  const canonical = join(dirPath, ".litemcp", "plugin.json");
+  if (existsSync(canonical)) return canonical;
+  if (!dirName.startsWith("ops-")) return undefined;
+  for (const rel of COMPILED_MANIFEST_RELPATHS) {
+    const candidate = join(dirPath, rel);
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export function suitePlugins(pluginsDir: string, disabledPlugins: string[]): SuitePlugin[] {
   if (!existsSync(pluginsDir)) return [];
   const disabled = new Set(disabledPlugins);
-  return readdirSync(pluginsDir, { withFileTypes: true })
-    .filter(
-      (d) => d.isDirectory() && existsSync(join(pluginsDir, d.name, ".litemcp", "plugin.json")),
-    )
-    .map((d) => {
-      const path = join(pluginsDir, d.name);
-      const manifest = JSON.parse(readFileSync(join(path, ".litemcp", "plugin.json"), "utf8")) as {
-        version: string;
-      };
-      return {
-        name: d.name,
-        version: manifest.version,
-        path,
-        enabled: ALWAYS_ON.includes(d.name) || !disabled.has(d.name),
-        provider: existsSync(join(path, "provider.ts")),
-      };
-    })
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const out: SuitePlugin[] = [];
+  for (const d of readdirSync(pluginsDir, { withFileTypes: true })) {
+    if (!d.isDirectory()) continue;
+    const path = join(pluginsDir, d.name);
+    const manifestPath = findSuiteManifest(path, d.name);
+    if (!manifestPath) continue;
+    let version = "0.0.0";
+    try {
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { version?: unknown };
+      if (typeof manifest.version === "string" && manifest.version.trim()) {
+        version = manifest.version.trim();
+      }
+    } catch {
+      // Keep default version when a compiled manifest is unreadable.
+    }
+    out.push({
+      name: d.name,
+      version,
+      path,
+      enabled: ALWAYS_ON.includes(d.name) || !disabled.has(d.name),
+      provider: existsSync(join(path, "provider.ts")),
+    });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
 }

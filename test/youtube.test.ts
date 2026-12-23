@@ -175,7 +175,7 @@ it("does not release without matching approval, processing and selected captions
     assert.equal(calls.length, 3);
   }
 });
-it("releases only the selected private video and preserves status fields", async () => {
+it("releases and updates visibility between private, unlisted, and public while preserving status fields", async () => {
   const { client, calls } = mock(
     channel(),
     video(),
@@ -186,6 +186,32 @@ it("releases only the selected private video and preserves status fields", async
   assert.deepEqual(JSON.parse(String(calls[3]?.options.body)), {
     id: videoId,
     status: { privacyStatus: "unlisted", embeddable: true },
+  });
+
+  // Unlisted -> public promotion works while preserving status fields
+  const promo = mock(
+    channel(),
+    video({ privacyStatus: "unlisted" }),
+    tracks(),
+    Response.json({ id: videoId, status: { privacyStatus: "public" } }),
+  );
+  await promo.client.release(channelId, videoId, "public", ["en"]);
+  assert.deepEqual(JSON.parse(String(promo.calls[3]?.options.body)), {
+    id: videoId,
+    status: { privacyStatus: "public", embeddable: true },
+  });
+
+  // Public -> private revert works without requiring captions
+  const revert = mock(
+    channel(),
+    video({ privacyStatus: "public" }),
+    tracks("syncing"),
+    Response.json({ id: videoId, status: { privacyStatus: "private" } }),
+  );
+  await revert.client.release(channelId, videoId, "private", []);
+  assert.deepEqual(JSON.parse(String(revert.calls[3]?.options.body)), {
+    id: videoId,
+    status: { privacyStatus: "private", embeddable: true },
   });
 });
 
