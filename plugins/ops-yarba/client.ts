@@ -80,11 +80,104 @@ export interface PortfolioSection {
   [key: string]: unknown;
 }
 
+export const PORTFOLIO_SECTION_OPS = ["patch", "create", "upsert", "delete"] as const;
+export type PortfolioSectionOp = (typeof PORTFOLIO_SECTION_OPS)[number];
+
+export const PORTFOLIO_SECTION_LAYOUTS = [
+  "summary",
+  "grouped_tags",
+  "timeline",
+  "bullets",
+] as const;
+export type PortfolioSectionLayout = (typeof PORTFOLIO_SECTION_LAYOUTS)[number];
+
+export const PORTFOLIO_ITEM_OPS = ["patch", "replace", "append", "insert", "delete"] as const;
+export type PortfolioItemOp = (typeof PORTFOLIO_ITEM_OPS)[number];
+
+export const PORTFOLIO_BULLET_OPS = ["append", "insert", "replace", "delete"] as const;
+export type PortfolioBulletOp = (typeof PORTFOLIO_BULLET_OPS)[number];
+
 export interface PortfolioContent {
   personalInformation: PortfolioPersonalInfo;
   lifeStory: string | null;
   sections: PortfolioSection[];
   truncated: boolean;
+}
+
+export interface PortfolioUpdateResult extends PortfolioContent {
+  updatedAt: string | null;
+}
+
+export interface PortfolioPersonalInfoPatch {
+  fullName?: string | undefined;
+  email?: string | undefined;
+  phone?: string | undefined;
+  address?: string | undefined;
+  linkedin?: string | undefined;
+  github?: string | undefined;
+  website?: string | undefined;
+  calendlyUrl?: string | undefined;
+}
+
+export interface PortfolioGroupInput {
+  label?: string | undefined;
+  tags?: string[] | undefined;
+}
+
+export interface PortfolioEntryInput {
+  title?: string | undefined;
+  subtitle?: string | undefined;
+  location?: string | undefined;
+  period?: string | undefined;
+  startDate?: string | undefined;
+  endDate?: string | undefined;
+  current?: boolean | undefined;
+  url?: string | undefined;
+  meta?: string | undefined;
+  description?: string | undefined;
+  bullets?: string[] | undefined;
+}
+
+export interface PortfolioBulletPatch {
+  op: PortfolioBulletOp;
+  index?: number | undefined;
+  text?: string | undefined;
+}
+
+export interface PortfolioEntryPatch extends PortfolioEntryInput {
+  op?: PortfolioItemOp | undefined;
+  index?: number | undefined;
+  bulletPatches?: PortfolioBulletPatch[] | undefined;
+}
+
+export interface PortfolioGroupPatch {
+  op?: PortfolioItemOp | undefined;
+  index?: number | undefined;
+  matchLabel?: string | undefined;
+  label?: string | undefined;
+  tags?: string[] | undefined;
+  addTags?: string[] | undefined;
+  removeTags?: string[] | undefined;
+}
+
+export interface PortfolioSectionPatch {
+  op?: PortfolioSectionOp | undefined;
+  id?: string | undefined;
+  title?: string | undefined;
+  layout?: PortfolioSectionLayout | undefined;
+  order?: number | undefined;
+  enabled?: boolean | undefined;
+  text?: string | undefined;
+  groups?: PortfolioGroupInput[] | undefined;
+  entries?: PortfolioEntryInput[] | undefined;
+  entryPatches?: PortfolioEntryPatch[] | undefined;
+  groupPatches?: PortfolioGroupPatch[] | undefined;
+}
+
+export interface UpdatePortfolioParams {
+  personalInformation?: PortfolioPersonalInfoPatch | undefined;
+  lifeStory?: string | undefined;
+  sections?: PortfolioSectionPatch[] | undefined;
 }
 
 export interface CallYarbaOptions {
@@ -720,6 +813,123 @@ export async function getPortfolio(options: CallYarbaOptions = {}): Promise<Port
     },
   );
   return parsePortfolio(raw);
+}
+
+function mapPersonalInfoPatch(patch: PortfolioPersonalInfoPatch): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (patch.fullName !== undefined) out.full_name = patch.fullName;
+  if (patch.email !== undefined) out.email = patch.email;
+  if (patch.phone !== undefined) out.phone = patch.phone;
+  if (patch.address !== undefined) out.address = patch.address;
+  if (patch.linkedin !== undefined) out.linkedin = patch.linkedin;
+  if (patch.github !== undefined) out.github = patch.github;
+  if (patch.website !== undefined) out.website = patch.website;
+  if (patch.calendlyUrl !== undefined) out.calendly_url = patch.calendlyUrl;
+  return out;
+}
+
+function mapEntryFields(entry: PortfolioEntryInput): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (entry.title !== undefined) out.title = entry.title;
+  if (entry.subtitle !== undefined) out.subtitle = entry.subtitle;
+  if (entry.location !== undefined) out.location = entry.location;
+  if (entry.period !== undefined) out.period = entry.period;
+  if (entry.startDate !== undefined) out.start_date = entry.startDate;
+  if (entry.endDate !== undefined) out.end_date = entry.endDate;
+  if (entry.current !== undefined) out.current = entry.current;
+  if (entry.url !== undefined) out.url = entry.url;
+  if (entry.meta !== undefined) out.meta = entry.meta;
+  if (entry.description !== undefined) out.description = entry.description;
+  if (entry.bullets !== undefined) out.bullets = entry.bullets;
+  return out;
+}
+
+function mapSectionPatch(section: PortfolioSectionPatch): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (section.op !== undefined) out.op = section.op;
+  if (section.id !== undefined) out.id = section.id;
+  if (section.title !== undefined) out.title = section.title;
+  if (section.layout !== undefined) out.layout = section.layout;
+  if (section.order !== undefined) out.order = section.order;
+  if (section.enabled !== undefined) out.enabled = section.enabled;
+  if (section.text !== undefined) out.text = section.text;
+  if (section.groups !== undefined) {
+    out.groups = section.groups.map((g) => ({
+      ...(g.label !== undefined ? { label: g.label } : {}),
+      ...(g.tags !== undefined ? { tags: g.tags } : {}),
+    }));
+  }
+  if (section.entries !== undefined) {
+    out.entries = section.entries.map(mapEntryFields);
+  }
+  if (section.entryPatches !== undefined) {
+    out.entry_patches = section.entryPatches.map((ep) => ({
+      ...mapEntryFields(ep),
+      ...(ep.op !== undefined ? { op: ep.op } : {}),
+      ...(ep.index !== undefined ? { index: ep.index } : {}),
+      ...(ep.bulletPatches !== undefined
+        ? {
+            bullet_patches: ep.bulletPatches.map((bp) => ({
+              op: bp.op,
+              ...(bp.index !== undefined ? { index: bp.index } : {}),
+              ...(bp.text !== undefined ? { text: bp.text } : {}),
+            })),
+          }
+        : {}),
+    }));
+  }
+  if (section.groupPatches !== undefined) {
+    out.group_patches = section.groupPatches.map((gp) => ({
+      ...(gp.op !== undefined ? { op: gp.op } : {}),
+      ...(gp.index !== undefined ? { index: gp.index } : {}),
+      ...(gp.matchLabel !== undefined ? { match_label: gp.matchLabel } : {}),
+      ...(gp.label !== undefined ? { label: gp.label } : {}),
+      ...(gp.tags !== undefined ? { tags: gp.tags } : {}),
+      ...(gp.addTags !== undefined ? { add_tags: gp.addTags } : {}),
+      ...(gp.removeTags !== undefined ? { remove_tags: gp.removeTags } : {}),
+    }));
+  }
+  return out;
+}
+
+/**
+ * Apply non-destructive partial updates to the YARBA portfolio via `update_portfolio`
+ * (requires YARBA Agent Token scope `profiles:write`).
+ */
+export async function updatePortfolio(
+  params: UpdatePortfolioParams,
+  options: CallYarbaOptions = {},
+): Promise<PortfolioUpdateResult> {
+  const args: Record<string, unknown> = {};
+  if (params.personalInformation !== undefined) {
+    const mapped = mapPersonalInfoPatch(params.personalInformation);
+    if (Object.keys(mapped).length === 0) {
+      throw new ToolError("personalInformation must contain at least one field to update");
+    }
+    args.personal_information = mapped;
+  }
+  if (params.lifeStory !== undefined) {
+    args.life_story = params.lifeStory;
+  }
+  if (params.sections !== undefined) {
+    if (params.sections.length === 0) {
+      throw new ToolError("sections must contain at least one section patch");
+    }
+    args.sections = params.sections.map(mapSectionPatch);
+  }
+  if (Object.keys(args).length === 0) {
+    throw new ToolError(
+      "update_portfolio requires at least one of personalInformation, lifeStory, or sections",
+    );
+  }
+
+  const raw = await callYarbaMcpTool<unknown>("update_portfolio", args, {
+    ...options,
+    timeoutMs: options.timeoutMs ?? WRITE_TIMEOUT_MS,
+  });
+  const parsed = parsePortfolio(raw);
+  const updatedAt = isRecord(raw) ? optionalString(raw.updated_at, 80) : null;
+  return { ...parsed, updatedAt };
 }
 
 /** List available YARBA resume templates via `list_resume_templates`. */
