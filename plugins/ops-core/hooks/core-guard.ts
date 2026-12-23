@@ -29,8 +29,9 @@ const ALLOW: ShellEvaluation = { permission: "allow", matches: [] };
 function secretResponse(kinds: string[], where: string): CanonicalHookResult {
   return {
     decision: "deny",
-    userMessage: `ops guardrail: ${where} contains credential material (${kinds.join(", ")}).`,
-    agentMessage: `Blocked: ${where} contains credentials (${kinds.join(", ")}). Never inline secrets; use CLI profiles, environment variables or a secret manager.`,
+    reason: `ops guardrail [core-secret-guard]: ${where} contains credential material (${kinds.join(", ")}).`,
+    userMessage: `ops guardrail [core-secret-guard]: ${where} contains credential material (${kinds.join(", ")}).`,
+    agentMessage: `Blocked [core-secret-guard]: ${where} contains credentials (${kinds.join(", ")}). Never inline secrets; use CLI profiles, environment variables or a secret manager.`,
   };
 }
 
@@ -78,6 +79,7 @@ runHook(
         audit({
           source: "hook",
           event: "beforeShell",
+          harness: payload.harness,
           command: truncate(payload.command ?? "", 500),
           decision: result.permission,
           rules: result.matches.map((m) => m.id),
@@ -107,6 +109,7 @@ runHook(
         audit({
           source: "hook",
           event: "beforeMcp",
+          harness: payload.harness,
           server: serverName,
           tool: toolName,
           decision,
@@ -122,6 +125,7 @@ runHook(
     afterShell(payload) {
       audit({
         source: "shell",
+        harness: payload.harness,
         command: payload.command,
         output: truncate(payload.output ?? "", 1500),
         conversation: payload.conversationId,
@@ -132,6 +136,7 @@ runHook(
     afterMcp(payload) {
       audit({
         source: "mcp-hook",
+        harness: payload.harness,
         server: payload.mcpServer,
         tool: payload.mcpTool ?? payload.toolName,
         args: payload.toolInput,

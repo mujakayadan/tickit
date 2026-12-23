@@ -11,6 +11,7 @@ import { isToolError, ToolError } from "./schema-helpers.ts";
 import type {
   Args,
   Cli,
+  ClientInfo,
   CliOptions,
   Config,
   Provider,
@@ -27,20 +28,23 @@ export interface RpcMessage {
   jsonrpc?: string;
   id?: string | number | null;
   method?: string;
-  params?: { protocolVersion?: string; name?: string; arguments?: unknown };
+  params?: {
+    protocolVersion?: string;
+    name?: string;
+    arguments?: unknown;
+    clientInfo?: { name?: unknown; version?: unknown };
+  };
 }
 
-/** Tools a server instance for `tier` exposes. The write server also carries privileged tools when enabled. */
-export function toolsForTier(
-  provider: Provider,
-  tier: ServerTier,
-  cfg: Config = loadConfig(),
-): Tool[] {
+/**
+ * Tools a server instance for `tier` exposes.
+ * Write servers always list privileged tools so agents can discover them and ask the user
+ * to enable `allowPrivileged` via `control_privileged_set`; execution stays fail-closed
+ * until enabled.
+ */
+export function toolsForTier(provider: Provider, tier: ServerTier, _cfg?: Config): Tool[] {
   if (tier === "read") return provider.tools.filter((t) => t.tier === "read");
-  const allowPrivileged = privilegedEnabled(provider.id, cfg);
-  return provider.tools.filter(
-    (t) => t.tier === "write" || (t.tier === "privileged" && allowPrivileged),
-  );
+  return provider.tools.filter((t) => t.tier === "write" || t.tier === "privileged");
 }
 
 function inputSchema(tool: Tool): JsonSchema {
@@ -58,11 +62,15 @@ function inputSchema(tool: Tool): JsonSchema {
   return schema;
 }
 
-function describeTool(tool: Tool) {
+function describeTool(tool: Tool, providerId: string, cfg: Config) {
+  const disabledPrivileged = tool.tier === "privileged" && !privilegedEnabled(providerId, cfg);
+  const prefix = disabledPrivileged
+    ? `[PRIVILEGED — disabled; ask the user to enable via control_privileged_set(provider="${providerId}", allowPrivileged=true, confirm="privileged:${providerId}:enable")]`
+    : `[${tool.tier.toUpperCase()}]`;
   return {
     name: tool.name,
     title: tool.title,
-    description: `[${tool.tier.toUpperCase()}] ${tool.description}`,
+    description: `${prefix} ${tool.description}`,
     inputSchema: inputSchema(tool),
     annotations: {
       title: tool.title,
@@ -78,6 +86,7 @@ export function makeContext(
   provider: Provider,
   tool: Tool,
   cfg: Config = loadConfig(),
+  clientInfo?: ClientInfo,
 ): ToolContext {
   const creds = tierCredentials(provider.id, tool.tier, cfg);
   const pcfg = providerConfig(provider.id, cfg);
@@ -112,7 +121,13 @@ export function makeContext(
     }
     return parsed ?? result.stdout;
   };
-  return { tier: tool.tier, cfg, provider: pcfg, cli: run as Cli };
+  return {
+    tier: tool.tier,
+    cfg,
+    provider: pcfg,
+    cli: run as Cli,
+    ...(clientInfo ? { clientInfo } : {}),
+  };
 }
 
 export function render(result: unknown, maxChars: number): string {
@@ -129,9 +144,15 @@ export async function callTool(
   name: string | undefined,
   rawArgs: unknown,
   cfg: Config = loadConfig(),
+  clientInfo?: ClientInfo,
 ): Promise<unknown> {
   const tool = tools.find((t) => t.name === name);
   if (!tool) throw new ToolError(`Tool "${name}" is not available on this server`);
+  if (tool.tier === "privileged" && !privilegedEnabled(provider.id, cfg)) {
+    throw new ToolError(
+      `Privileged action "${tool.name}" is disabled (providers.${provider.id}.allowPrivileged is false). Ask the user to approve enabling it via control_privileged_set(provider: "${provider.id}", allowPrivileged: true, confirm: "privileged:${provider.id}:enable"), then retry with confirm=${tool.confirmHint ?? '"<target>"'}.`,
+    );
+  }
   const { value, errors } = validate(inputSchema(tool), rawArgs ?? {});
   if (errors.length) throw new ToolError(`Invalid arguments: ${errors.join("; ")}`);
   const args = value as Args;
@@ -145,11 +166,23 @@ export async function callTool(
       );
     }
   }
-  const ctx = makeContext(provider, tool, cfg);
+  const ctx = makeContext(provider, tool, cfg, clientInfo);
   const scopeError = await tool.scope?.(args, ctx.provider, ctx);
   if (scopeError) throw new ToolError(`Scope policy: ${scopeError}`);
 
   return tool.run(args, ctx);
+}
+
+function parseClientInfo(raw: RpcMessage["params"]): ClientInfo | undefined {
+  const info = raw?.clientInfo;
+  if (!info || typeof info !== "object") return undefined;
+  const name = typeof info.name === "string" ? info.name.trim().slice(0, 80) : "";
+  if (!name) return undefined;
+  const version =
+    typeof info.version === "string" && info.version.trim()
+      ? info.version.trim().slice(0, 40)
+      : undefined;
+  return version ? { name, version } : { name };
 }
 
 export type RpcReply = { jsonrpc: "2.0"; id: RpcMessage["id"] } & (
@@ -162,8 +195,9 @@ export function createHandler(
   provider: Provider,
   tier: ServerTier,
 ): (msg: RpcMessage) => Promise<RpcReply | undefined> {
-  const tools = toolsForTier(provider, tier, loadConfig());
+  const tools = toolsForTier(provider, tier);
   const serverName = `ops-${provider.id}-${tier}`;
+  let clientInfo: ClientInfo | undefined;
   const reply = (id: RpcMessage["id"], result: object): RpcReply => ({
     jsonrpc: "2.0",
     id,
@@ -174,6 +208,8 @@ export function createHandler(
     const { id, method, params } = msg;
     switch (method) {
       case "initialize": {
+        const parsed = parseClientInfo(params);
+        if (parsed) clientInfo = parsed;
         const requested = params?.protocolVersion;
         return reply(id, {
           protocolVersion:
@@ -187,10 +223,12 @@ export function createHandler(
       }
       case "ping":
         return reply(id, {});
-      case "tools/list":
-        return reply(id, { tools: tools.map(describeTool) });
+      case "tools/list": {
+        const cfg = loadConfig({ reload: true });
+        return reply(id, { tools: tools.map((t) => describeTool(t, provider.id, cfg)) });
+      }
       case "tools/call": {
-        // Long-running servers pick up config edits (credentials, scope) on the next call.
+        // Long-running servers pick up config edits (credentials, scope, allowPrivileged) on the next call.
         const cfg = loadConfig({ reload: true });
         const started = Date.now();
         const name = params?.name;
@@ -203,7 +241,7 @@ export function createHandler(
           args: params?.arguments,
         };
         try {
-          const result = await callTool(provider, tools, name, params?.arguments, cfg);
+          const result = await callTool(provider, tools, name, params?.arguments, cfg, clientInfo);
           audit({ ...base, ok: true, ms: Date.now() - started });
           return reply(id, {
             content: [{ type: "text", text: render(result, cfg.execution.maxOutputChars) }],
