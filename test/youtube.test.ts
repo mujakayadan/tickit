@@ -12,7 +12,9 @@ import google from "../plugins/ops-google/provider.ts";
 import {
   clientFor,
   formatYouTubeApiError,
+  lookupPublicYouTubeChannel,
   parseYouTubeApiError,
+  youtubeChannelReadiness,
 } from "../plugins/ops-google/youtube-api.ts";
 import {
   buildYouTubeAuthorizeUrl,
@@ -757,5 +759,126 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
         }),
       /did not return a refresh_token/,
     );
+  });
+
+  it("reports YouTube readiness cleanly when disconnected and supports public channel discovery without upload OAuth (RPT-0049)", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ops-yt-readiness-"));
+    dirs.push(home);
+    const env: NodeJS.ProcessEnv = { OPS_HOME: home };
+
+    // Disconnected returns structured readiness instead of throwing an unexpected error
+    const readiness = await youtubeChannelReadiness({ env });
+    assert.equal(readiness.connected, false);
+    assert.equal(readiness.publicLookupAvailable, true);
+    assert.equal(readiness.publicApiKeyConfigured, false);
+    assert.match(readiness.setupCommand, /youtube-login\.ts/);
+
+    // Public channel lookup via YOUTUBE_API_KEY works without OAuth and never leaks the key on error
+    let capturedUrl = "";
+    const apiResult = await lookupPublicYouTubeChannel(
+      { handle: "@demo_channel" },
+      {
+        env: { ...env, YOUTUBE_API_KEY: "AIzaSecretKey123456" },
+        fetchImpl: async (url) => {
+          capturedUrl = String(url);
+          return Response.json({
+            items: [
+              {
+                id: channelId,
+                snippet: {
+                  title: "Demo Channel",
+                  customUrl: "@demo_channel",
+                  description: "Hello",
+                },
+                statistics: { subscriberCount: "42", videoCount: "3", viewCount: "1000" },
+              },
+            ],
+          });
+        },
+      },
+    );
+    assert.match(capturedUrl, /forHandle=demo_channel/);
+    assert.equal(apiResult.mode, "public");
+    assert.equal(apiResult.source, "youtube_api_key");
+    assert.equal(apiResult.channelId, channelId);
+    assert.equal(apiResult.title, "Demo Channel");
+
+    await assert.rejects(
+      () =>
+        lookupPublicYouTubeChannel(
+          { channelId },
+          {
+            env: { ...env, YOUTUBE_API_KEY: "AIzaSecretKey123456" },
+            fetchImpl: async () =>
+              new Response(
+                JSON.stringify({
+                  error: {
+                    code: 403,
+                    status: "PERMISSION_DENIED",
+                    errors: [{ reason: "accessNotConfigured" }],
+                  },
+                }),
+                { status: 403 },
+              ),
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ToolError &&
+        err.message.includes("accessNotConfigured") &&
+        !err.message.includes("AIzaSecretKey123456"),
+    );
+
+    // Zero-auth public Atom feed lookup by channelId
+    const feedResult = await lookupPublicYouTubeChannel(
+      { channelId },
+      {
+        env,
+        fetchImpl: async (url) => {
+          assert.equal(
+            String(url),
+            `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`,
+          );
+          return new Response(
+            `<?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015">
+              <yt:channelId>${channelId}</yt:channelId>
+              <title>Feed Channel &amp; Co</title>
+              <entry>
+                <yt:videoId>${videoId}</yt:videoId>
+                <title>Launch Demo</title>
+                <published>2026-12-20T00:00:00Z</published>
+              </entry>
+            </feed>`,
+            { status: 200 },
+          );
+        },
+      },
+    );
+    assert.equal(feedResult.source, "public_feed");
+    assert.equal(feedResult.title, "Feed Channel & Co");
+    assert.equal(feedResult.latestVideos[0]?.videoId, videoId);
+
+    // Zero-auth public handle page discovery
+    const handleResult = await lookupPublicYouTubeChannel(
+      { handle: "demo_handle" },
+      {
+        env,
+        fetchImpl: async (url) => {
+          assert.equal(String(url), "https://www.youtube.com/@demo_handle");
+          return new Response(
+            `<html><head>
+              <link rel="canonical" href="https://www.youtube.com/channel/${channelId}">
+              <meta property="og:title" content="Handle Channel">
+              <meta name="description" content="Public bio">
+            </head></html>`,
+            { status: 200 },
+          );
+        },
+      },
+    );
+    assert.equal(handleResult.source, "public_page");
+    assert.equal(handleResult.channelId, channelId);
+    assert.equal(handleResult.title, "Handle Channel");
+    assert.equal(handleResult.handle, "@demo_handle");
   });
 });

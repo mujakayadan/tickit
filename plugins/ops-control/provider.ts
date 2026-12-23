@@ -116,6 +116,7 @@ const tools = [
               pid: health.pid,
               port: health.port,
               servers: health.servers,
+              ...(health.aliases ? { aliases: health.aliases } : {}),
             }
           : {
               url: SERVE_ORIGIN,

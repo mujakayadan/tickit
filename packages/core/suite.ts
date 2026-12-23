@@ -26,6 +26,7 @@ export interface ServeHealth {
   pid: number;
   port: number;
   servers: string[];
+  aliases?: Record<string, string> | undefined;
 }
 
 export async function serveHealth(timeoutMs = 500): Promise<ServeHealth | undefined> {
@@ -40,7 +41,19 @@ export async function serveHealth(timeoutMs = 500): Promise<ServeHealth | undefi
     ) {
       return undefined;
     }
-    return { pid: data.pid, port: data.port, servers: data.servers };
+    let aliases: Record<string, string> | undefined;
+    if (data.aliases && typeof data.aliases === "object" && !Array.isArray(data.aliases)) {
+      const entries = Object.entries(data.aliases).filter(
+        (pair): pair is [string, string] => typeof pair[1] === "string",
+      );
+      if (entries.length > 0) aliases = Object.fromEntries(entries);
+    }
+    return {
+      pid: data.pid,
+      port: data.port,
+      servers: data.servers,
+      ...(aliases ? { aliases } : {}),
+    };
   } catch {
     return undefined;
   }

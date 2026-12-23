@@ -264,4 +264,50 @@ describe("ops wait helpers", () => {
       /ops serve --background/,
     );
   });
+
+  it("sends { deployment } (not { idOrUrl }) to vercel_deployment_get in waitForVercelDeployment (RPT-0047)", async () => {
+    let seenToolName = "";
+    let seenArgs: Record<string, unknown> | undefined;
+    const mockFetch: typeof fetch = async (url, init) => {
+      const target = String(url);
+      if (target.endsWith("/events")) {
+        return new Response(JSON.stringify({ seq: 1 }), { status: 201 });
+      }
+      if (target.includes("/events/stream")) {
+        return new Response("", { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      seenToolName = body.params?.name ?? "";
+      seenArgs = body.params?.arguments;
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            content: [
+              { type: "text", text: JSON.stringify({ readyState: "READY", url: "ok.vercel.app" }) },
+            ],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const code = await waitForVercelDeployment(
+      { idOrUrl: "dpl_abc123", timeoutSec: 5, intervalSec: 1 },
+      {
+        token: "test-token",
+        fetchImpl: mockFetch,
+        sleepMs: async () => undefined,
+        stdout: () => undefined,
+        stderr: () => undefined,
+      },
+    );
+    assert.equal(code, 0);
+    assert.equal(seenToolName, "vercel_deployment_get");
+    assert.deepEqual(seenArgs, { deployment: "dpl_abc123" });
+  });
 });

@@ -53,7 +53,10 @@ const tools = [
       "Choose the model, effort and subagent id for one task from the account's plan and remaining included usage. routine and parallel work use Composer 2.5. Implementation uses Grok 4.7 at medium effort. Hard work, and frontier work that stays on Grok, raise effort only on Premium and above while more than 40% of the included pool remains. Fast mode is always off; a high-effort subagent id may still be the high-fast slug when that is the only high id allowed. A named third-party model bills from credit only when the CLI lists a third-party model. A missing model list stays on an included model. `taskModel` is null when the subagent should inherit the chat model. Pass the session's subagent allowlist as slug ids in `subagents` (not display names). Reuses the account read for 30 seconds.",
     input: obj(
       {
-        task: oneOf(TASKS, "How heavy the work is."),
+        task: oneOf(
+          TASKS,
+          "Task complexity tier: routine, implementation, parallel, hard, or frontier (not a freeform task description).",
+        ),
         subagents: list(
           str(
             "Subagent or model slug id (e.g. 'grok-4.7-high-fast', 'evp-rd', 'code-reviewer'; letters, digits, hyphens/underscores, '.', ':', '+'; no spaces).",
