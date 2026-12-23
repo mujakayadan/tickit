@@ -148,15 +148,81 @@ function buildSpawnedPrompt(record: HandoffRecord): string {
   return lines.join("\n");
 }
 
+interface AntigravityConversation {
+  id?: string;
+  metadata?: {
+    projectId?: string;
+    environmentId?: string;
+    tags?: string[];
+  };
+  annotations?: {
+    title?: string;
+    tags?: string[];
+  };
+  state?: {
+    summary?: string;
+    runState?: string;
+  };
+}
+
+function matchAntigravityProject(
+  conversations: readonly AntigravityConversation[],
+  needles: readonly string[],
+): { projectId: string; environmentId?: string | undefined } | undefined {
+  const normalizedNeedles = [
+    ...new Set(needles.map((n) => n.trim().toLowerCase()).filter(Boolean)),
+  ];
+  for (const needle of normalizedNeedles) {
+    const slugNeedle = normalizeTargetSlug(needle);
+    const exactTitle = conversations.find((c) => {
+      const pid = c.metadata?.projectId?.trim();
+      const title = c.annotations?.title?.trim().toLowerCase();
+      if (!pid || !title) return false;
+      return title === needle || normalizeTargetSlug(title) === slugNeedle;
+    });
+    if (exactTitle?.metadata?.projectId) {
+      return {
+        projectId: exactTitle.metadata.projectId,
+        ...(exactTitle.metadata.environmentId
+          ? { environmentId: exactTitle.metadata.environmentId }
+          : {}),
+      };
+    }
+
+    const fuzzy = conversations.find((c) => {
+      const pid = c.metadata?.projectId?.trim();
+      if (!pid) return false;
+      const hay = [
+        pid,
+        c.annotations?.title ?? "",
+        c.state?.summary ?? "",
+        ...(c.metadata?.tags ?? []),
+        ...(c.annotations?.tags ?? []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(needle) || (slugNeedle.length > 0 && hay.includes(slugNeedle));
+    });
+    if (fuzzy?.metadata?.projectId) {
+      return {
+        projectId: fuzzy.metadata.projectId,
+        ...(fuzzy.metadata.environmentId ? { environmentId: fuzzy.metadata.environmentId } : {}),
+      };
+    }
+  }
+  return undefined;
+}
+
 /** Spawn a peer conversation in Antigravity via ConversationService/CreateConversation. */
 export async function trySpawnAntigravityConversation(
   record: HandoffRecord,
   opts: {
     model?: string | undefined;
+    targetHint?: string | undefined;
     env?: NodeJS.ProcessEnv;
     fetchImpl?: typeof fetch;
   } = {},
-): Promise<{ spawnedConversationId?: string; note?: string }> {
+): Promise<{ spawnedConversationId?: string; projectId?: string; note?: string }> {
   const env = opts.env ?? process.env;
   const address = env.ANTIGRAVITY_LS_ADDRESS?.trim();
   const csrf = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
@@ -172,6 +238,7 @@ export async function trySpawnAntigravityConversation(
   };
 
   let resolvedProjectId = record.targetProjectId;
+  let resolvedEnvironmentId: string | undefined;
   if (!resolvedProjectId) {
     try {
       const listRes = await fetchFn(
@@ -179,27 +246,20 @@ export async function trySpawnAntigravityConversation(
         {
           method: "POST",
           headers,
-          body: JSON.stringify({ pageSize: 30, includeArchived: false }),
+          body: JSON.stringify({ pageSize: 100, includeArchived: false }),
           signal: AbortSignal.timeout(4_000),
         },
       );
       if (listRes.ok) {
         const listData = (await listRes.json()) as {
-          conversations?: Array<{
-            projectId?: string;
-            title?: string;
-            metadata?: { tags?: string[] };
-          }>;
+          conversations?: AntigravityConversation[];
         };
-        const needle = record.targetSlug;
-        const hit = (listData.conversations ?? []).find((c) => {
-          if (!c.projectId) return false;
-          const hay = [c.projectId, c.title ?? "", ...(c.metadata?.tags ?? [])]
-            .join(" ")
-            .toLowerCase();
-          return hay.includes(needle);
-        });
-        if (hit?.projectId) resolvedProjectId = hit.projectId;
+        const needles = [opts.targetHint ?? "", record.target, record.targetSlug].filter(Boolean);
+        const matched = matchAntigravityProject(listData.conversations ?? [], needles);
+        if (matched) {
+          resolvedProjectId = matched.projectId;
+          resolvedEnvironmentId = matched.environmentId;
+        }
       }
     } catch {
       // Best-effort project lookup; fall through to top-level conversation.
@@ -213,7 +273,10 @@ export async function trySpawnAntigravityConversation(
       tags: ["mesh-handoff", record.targetSlug],
       prompt: [{ text: buildSpawnedPrompt(record) }],
     };
-    if (resolvedProjectId) body.projectId = resolvedProjectId;
+    if (resolvedProjectId) {
+      body.projectId = resolvedProjectId;
+      if (resolvedEnvironmentId) body.environmentId = resolvedEnvironmentId;
+    }
 
     const createRes = await fetchFn(
       `http://${address}/product.v1.ConversationService/CreateConversation`,
@@ -230,11 +293,14 @@ export async function trySpawnAntigravityConversation(
       };
     }
     const created = (await createRes.json()) as {
-      conversation?: { conversationId?: string; id?: string };
+      conversation?: { id?: string };
     };
-    const cid = created.conversation?.conversationId ?? created.conversation?.id;
+    const cid = created.conversation?.id;
     return cid
-      ? { spawnedConversationId: cid }
+      ? {
+          spawnedConversationId: cid,
+          ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+        }
       : { note: "Antigravity CreateConversation succeeded without returning an id." };
   } catch (err) {
     return {
@@ -301,6 +367,7 @@ export async function createHandoff(
     if (spawned.spawnedConversationId) {
       record.dispatchMode = "antigravity";
       record.spawnedConversationId = spawned.spawnedConversationId;
+      if (spawned.projectId) record.targetProjectId = spawned.projectId;
     } else if (spawned.note) {
       record.dispatchNote = spawned.note;
     }
@@ -320,12 +387,103 @@ export async function createHandoff(
     opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {},
   );
 
+  const waitEvent = `ops wait event --topic mesh.reply.${record.id}`;
+  const watchCommand =
+    mode !== "queue" && record.dispatchMode === "queue"
+      ? `ops mesh dispatch ${record.id} && ${waitEvent}`
+      : waitEvent;
+
   return {
     handoff: record,
-    watchCommand: `ops wait event --topic mesh.reply.${record.id}`,
+    watchCommand,
     eventPublished,
     notice: UNTRUSTED_NOTICE,
   };
+}
+
+/**
+ * Dispatch an existing queued handoff natively via Antigravity ConversationService
+ * from a shell process that inherits `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`.
+ * Returns cleanly with `dispatched: false` on non-Antigravity harnesses.
+ */
+export async function dispatchHandoff(
+  id: string,
+  opts: {
+    targetHint?: string | undefined;
+    projectId?: string | undefined;
+    model?: string | undefined;
+    force?: boolean | undefined;
+    home?: string;
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    now?: Date;
+  } = {},
+): Promise<{
+  handoff: HandoffRecord;
+  dispatched: boolean;
+  note?: string | undefined;
+}> {
+  const home = opts.home ?? opsHome();
+  const env = opts.env ?? process.env;
+  const nowIso = (opts.now ?? new Date()).toISOString();
+  const store = loadStore(home);
+  const record = store.handoffs.find((h) => h.id === id);
+  if (!record) throw new ToolError(`Handoff "${id}" not found.`);
+
+  if (record.status === "replied" || record.status === "cancelled") {
+    return {
+      handoff: record,
+      dispatched: false,
+      note: `Handoff ${record.id} is already ${record.status}.`,
+    };
+  }
+  if (record.dispatchMode === "antigravity" && record.spawnedConversationId && !opts.force) {
+    return {
+      handoff: record,
+      dispatched: false,
+      note: `Handoff ${record.id} already dispatched (${record.spawnedConversationId}).`,
+    };
+  }
+  if (!antigravityBridgeAvailable(env)) {
+    return {
+      handoff: record,
+      dispatched: false,
+      note: "Antigravity ConversationService env not present; keeping queued in local mesh inbox.",
+    };
+  }
+
+  if (opts.projectId?.trim()) {
+    record.targetProjectId = opts.projectId.trim();
+  }
+  const spawned = await trySpawnAntigravityConversation(record, {
+    model: opts.model,
+    targetHint: opts.targetHint,
+    env,
+    ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+  });
+  if (spawned.spawnedConversationId) {
+    record.dispatchMode = "antigravity";
+    record.spawnedConversationId = spawned.spawnedConversationId;
+    if (spawned.projectId) record.targetProjectId = spawned.projectId;
+    delete record.dispatchNote;
+    record.updatedAt = nowIso;
+    saveStore(store, home);
+    await publishMeshEvent(
+      `mesh.dispatched.${record.id}`,
+      {
+        id: record.id,
+        target: record.target,
+        spawnedConversationId: record.spawnedConversationId,
+      },
+      opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {},
+    );
+    return { handoff: record, dispatched: true };
+  }
+
+  if (spawned.note) record.dispatchNote = spawned.note;
+  record.updatedAt = nowIso;
+  saveStore(store, home);
+  return { handoff: record, dispatched: false, note: spawned.note };
 }
 
 export async function replyHandoff(

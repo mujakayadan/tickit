@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, it } from "vitest";
 import {
   cancelHandoff,
   createHandoff,
+  dispatchHandoff,
   getHandoff,
   listHandoffs,
   meshStatus,
@@ -77,13 +78,24 @@ describe("ops-mesh cross-agent handoffs", () => {
     assert.equal(workspaceHandoffDigest("/code/demo-backend", tempHome), undefined);
   });
 
-  it("spawns a native Antigravity conversation when ConversationService env is present without leaking CSRF", async () => {
+  it("spawns a native Antigravity conversation using ConversationService metadata/annotations without leaking CSRF", async () => {
     const calls: Array<{ url: string; csrf: string | null; body: Record<string, unknown> }> = [];
     const fetchImpl: typeof fetch = async (url, init) => {
       const urlStr = String(url);
       if (urlStr.includes("/ListConversations")) {
         return Response.json({
-          conversations: [{ projectId: "proj-backend-123", title: "demo-backend work" }],
+          conversations: [
+            {
+              id: "conv-existing-1",
+              metadata: {
+                projectId: "proj-backend-123",
+                environmentId: "env-default-1",
+                tags: ["backend"],
+              },
+              annotations: { title: "demo-backend work" },
+              state: { summary: "Working on demo-backend", runState: "RUN_STATE_IDLE" },
+            },
+          ],
         });
       }
       if (urlStr.includes("/CreateConversation")) {
@@ -93,7 +105,7 @@ describe("ops-mesh cross-agent handoffs", () => {
           csrf: headers.get("x-antigravity-csrf-token"),
           body: JSON.parse(String(init?.body)) as Record<string, unknown>,
         });
-        return Response.json({ conversation: { conversationId: "conv-peer-999" } });
+        return Response.json({ conversation: { id: "conv-peer-999" } });
       }
       return Response.json({ ok: true });
     };
@@ -117,10 +129,90 @@ describe("ops-mesh cross-agent handoffs", () => {
 
     assert.equal(res.handoff.dispatchMode, "antigravity");
     assert.equal(res.handoff.spawnedConversationId, "conv-peer-999");
+    assert.equal(res.handoff.targetProjectId, "proj-backend-123");
+    assert.equal(res.watchCommand, "ops wait event --topic mesh.reply.HND-0001");
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.csrf, "secret-csrf-token-xyz");
     assert.equal(calls[0]?.body.projectId, "proj-backend-123");
+    assert.equal(calls[0]?.body.environmentId, "env-default-1");
     assert.ok(!JSON.stringify(res).includes("secret-csrf-token-xyz"));
+  });
+
+  it("chains ops mesh dispatch in watchCommand when queued on hub and dispatches later by title hint", async () => {
+    const createBodies: Array<Record<string, unknown>> = [];
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.includes("/ListConversations")) {
+        return Response.json({
+          conversations: [
+            {
+              id: "conv-other",
+              metadata: { projectId: "proj-unrelated" },
+              annotations: { title: "other-project" },
+            },
+            {
+              id: "conv-renamed",
+              metadata: { projectId: "proj-target-42", environmentId: "env-42" },
+              annotations: { title: "service-agent" },
+              state: { summary: "Service repo audit" },
+            },
+          ],
+        });
+      }
+      if (urlStr.includes("/CreateConversation")) {
+        createBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Response.json({ conversation: { id: "conv-spawned-42" } });
+      }
+      return Response.json({ ok: true });
+    };
+
+    const queued = await createHandoff(
+      {
+        target: "service-backend",
+        title: "Add write tool",
+        prompt: "Expose update endpoint on /mcp.",
+        mode: "auto",
+      },
+      { home: tempHome, env: {}, fetchImpl },
+    );
+
+    assert.equal(queued.handoff.dispatchMode, "queue");
+    assert.equal(
+      queued.watchCommand,
+      "ops mesh dispatch HND-0001 && ops wait event --topic mesh.reply.HND-0001",
+    );
+
+    const noop = await dispatchHandoff("HND-0001", { home: tempHome, env: {}, fetchImpl });
+    assert.equal(noop.dispatched, false);
+
+    const dispatched = await dispatchHandoff("HND-0001", {
+      home: tempHome,
+      targetHint: "service-agent",
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:41234",
+        ANTIGRAVITY_CSRF_TOKEN: "secret-csrf-token-xyz",
+      },
+      fetchImpl,
+    });
+
+    assert.equal(dispatched.dispatched, true);
+    assert.equal(dispatched.handoff.dispatchMode, "antigravity");
+    assert.equal(dispatched.handoff.spawnedConversationId, "conv-spawned-42");
+    assert.equal(dispatched.handoff.targetProjectId, "proj-target-42");
+    assert.equal(createBodies.length, 1);
+    assert.equal(createBodies[0]?.projectId, "proj-target-42");
+    assert.equal(createBodies[0]?.environmentId, "env-42");
+
+    const again = await dispatchHandoff("HND-0001", {
+      home: tempHome,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:41234",
+        ANTIGRAVITY_CSRF_TOKEN: "secret-csrf-token-xyz",
+      },
+      fetchImpl,
+    });
+    assert.equal(again.dispatched, false);
+    assert.ok(again.note?.includes("already dispatched"));
   });
 
   it("supports cancelling handoffs and reporting mesh status counts", async () => {

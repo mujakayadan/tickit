@@ -23,6 +23,7 @@ import {
 } from "../plugins/ops-control/reports.ts";
 import { inhouseStatus, resolveInhouseToken } from "../plugins/ops-inhouse/client.ts";
 import { formatDuration } from "../plugins/ops-inhouse/login.ts";
+import { dispatchHandoff, meshStatus } from "../plugins/ops-mesh/store.ts";
 import { msgraphStatus } from "../plugins/ops-msgraph/client.ts";
 import { runBenchCommand, runRouterCommand } from "./bench.ts";
 import { fsCmd } from "./fs.ts";
@@ -68,6 +69,8 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
   ops uninstall           remove the ops command and read hub token
   ops wait pr|vercel|do|event|publish …
                           event-driven waiters for CI checks, deployments, and hub events (ops wait --help)
+  ops mesh dispatch|status [options]
+                          dispatch queued handoffs via Antigravity ConversationService or check mesh status (ops mesh --help)
   ops github pr-wait <owner/repo>#<n> [options]
                           wait fail-fast for PR checks via the local hub (alias for ops wait pr)
   ops vercel deploy-wait <id-or-url> [options]
@@ -101,6 +104,13 @@ const MSGRAPH_USAGE = `ops msgraph — manage ops-msgraph authentication
   ops msgraph login [options]   sign in via pure-Node OAuth2 PKCE or device code into ~/.ops/msgraph/connections.json
   ops msgraph status [--json]   show active Microsoft Graph connection, account, app id, and token expiration metadata`;
 
+const MESH_USAGE = `ops mesh — dispatch and inspect cross-agent handoffs
+
+  ops mesh dispatch <id> [--target <hint>] [--project-id <id>] [--model <alias>] [--force] [--json]
+                          dispatch a queued handoff natively via Antigravity ConversationService (no-op on other harnesses)
+  ops mesh status [--json]
+                          show local ops-mesh readiness, native Antigravity bridge availability, and handoff counts`;
+
 const SCRIPTS = {
   setup: "setup.ts",
   doctor: "doctor.ts",
@@ -120,6 +130,7 @@ type Command =
   | "msgraph"
   | "fs"
   | "wait"
+  | "mesh"
   | "github"
   | "vercel"
   | "do"
@@ -136,6 +147,7 @@ const COMMANDS: readonly string[] = [
   "msgraph",
   "fs",
   "wait",
+  "mesh",
   "github",
   "vercel",
   "do",
@@ -576,6 +588,121 @@ async function serve(args: string[]): Promise<number> {
   }
 }
 
+const HANDOFF_ID_RE = /^HND-[0-9]{4,8}$/;
+
+async function meshCmd(args: string[]): Promise<number> {
+  const [sub, ...rest] = args;
+  switch (sub) {
+    case "status": {
+      let jsonFlag = false;
+      for (const arg of rest) {
+        if (arg === "--json") jsonFlag = true;
+        else if (arg === "--help" || arg === "-h") {
+          console.log(MESH_USAGE);
+          return 0;
+        } else {
+          console.error(`Unknown option "${arg}"\n\n${MESH_USAGE}`);
+          return 64;
+        }
+      }
+      const st = meshStatus();
+      if (jsonFlag) {
+        console.log(JSON.stringify(st, null, 2));
+      } else {
+        const counts = st.counts as Record<string, number>;
+        console.log(
+          `bridge  ${st.antigravityNativeDispatch ? "antigravity native" : "queue only (no ConversationService env)"}`,
+        );
+        console.log(`hub     ${String(st.hubOrigin)}`);
+        console.log(
+          `counts  pending=${counts.pending ?? 0} claimed=${counts.claimed ?? 0} replied=${counts.replied ?? 0} cancelled=${counts.cancelled ?? 0}`,
+        );
+      }
+      return 0;
+    }
+    case "dispatch": {
+      let id: string | undefined;
+      let targetHint: string | undefined;
+      let projectId: string | undefined;
+      let model: string | undefined;
+      let force = false;
+      let jsonFlag = false;
+      const nextValue = (i: number, flag: string): string | null => {
+        const val = rest[i + 1];
+        if (!val || val.startsWith("-")) {
+          console.error(`${flag} requires a value\n\n${MESH_USAGE}`);
+          return null;
+        }
+        return val;
+      };
+      for (let i = 0; i < rest.length; i += 1) {
+        const arg = rest[i] ?? "";
+        if (arg === "--help" || arg === "-h") {
+          console.log(MESH_USAGE);
+          return 0;
+        }
+        if (arg === "--json") {
+          jsonFlag = true;
+        } else if (arg === "--force") {
+          force = true;
+        } else if (arg === "--target") {
+          const val = nextValue(i, arg);
+          if (!val) return 64;
+          targetHint = val;
+          i += 1;
+        } else if (arg === "--project-id") {
+          const val = nextValue(i, arg);
+          if (!val) return 64;
+          projectId = val;
+          i += 1;
+        } else if (arg === "--model") {
+          const val = nextValue(i, arg);
+          if (!val) return 64;
+          model = val;
+          i += 1;
+        } else if (!arg.startsWith("-") && !id) {
+          id = arg;
+        } else {
+          console.error(`Unknown argument "${arg}"\n\n${MESH_USAGE}`);
+          return 64;
+        }
+      }
+      if (!id || !HANDOFF_ID_RE.test(id)) {
+        console.error(`Valid handoff id (HND-0001) required\n\n${MESH_USAGE}`);
+        return 64;
+      }
+      try {
+        const res = await dispatchHandoff(id, { targetHint, projectId, model, force });
+        if (jsonFlag) {
+          console.log(JSON.stringify(res, null, 2));
+        } else if (res.dispatched) {
+          const proj = res.handoff.targetProjectId
+            ? ` (project ${res.handoff.targetProjectId})`
+            : "";
+          console.log(
+            `dispatched ${res.handoff.id} -> conversation ${res.handoff.spawnedConversationId}${proj}`,
+          );
+        } else {
+          console.log(res.note ?? `${res.handoff.id} kept in queue`);
+        }
+        return 0;
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+    case undefined:
+    case "help":
+    case "--help":
+    case "-h":
+      console.log(MESH_USAGE);
+      return 0;
+    default:
+      console.error(`Unknown mesh subcommand "${sub}"\n\n${MESH_USAGE}`);
+      return 64;
+  }
+}
+
 async function main(command: Command, args: string[]): Promise<number> {
   switch (command) {
     case "status":
@@ -598,6 +725,8 @@ async function main(command: Command, args: string[]): Promise<number> {
       return fsCmd(args);
     case "wait":
       return runWaitCommand(args);
+    case "mesh":
+      return meshCmd(args);
     case "github": {
       const [sub, ...rest] = args;
       if (sub === "pr-wait") return runWaitCommand(["pr", ...rest]);
