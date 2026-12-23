@@ -165,18 +165,18 @@ export function shellResponse(
   label: string,
 ): CanonicalHookResult {
   if (permission === "allow") return { decision: "allow" };
-  const reasons = matches
-    .filter((m) => m.decision === permission)
-    .map((m) => `- ${m.reason} [${m.id}]`)
-    .join("\n");
+  const matched = matches.filter((m) => m.decision === permission);
+  const reasons = matched.map((m) => `- ${m.reason} [${m.id}]`).join("\n");
+  const ruleIds = matched.map((m) => m.id).join(", ");
   const verb = permission === "deny" ? "blocked" : "requires approval";
   return {
     decision: permission,
+    reason: `${label} guardrail [${ruleIds}]: ${reasons}`,
     userMessage: `${label} guardrail: this command ${verb}.\n${reasons}`,
     agentMessage:
       permission === "deny"
-        ? `Blocked by ${label} policy:\n${reasons}\nDo not retry or work around this. Explain the block to the user and propose a safer alternative.`
-        : `${label} policy requires explicit user approval:\n${reasons}`,
+        ? `Blocked by ${label} policy [${ruleIds}]:\n${reasons}\nDo not retry or work around this. Explain the block to the user and propose a safer alternative.`
+        : `${label} policy [${ruleIds}] requires explicit user approval:\n${reasons}`,
   };
 }
 
@@ -222,15 +222,17 @@ export function decideOwnMcp(
   if (!tool) {
     return {
       decision: "deny",
-      userMessage: `${label}: unknown tool "${toolName}" on ${server}.`,
-      agentMessage: "Unknown tool for this server; blocked by policy.",
+      reason: `${label}: unknown tool "${toolName}" on ${server} [own-mcp-unknown-tool].`,
+      userMessage: `${label}: unknown tool "${toolName}" on ${server} [own-mcp-unknown-tool].`,
+      agentMessage: "Unknown tool for this server; blocked by policy [own-mcp-unknown-tool].",
     };
   }
   if (serverTier === "read" && tool.tier !== "read") {
     return {
       decision: "deny",
-      userMessage: `${label}: ${tool.name} is not a read tool.`,
-      agentMessage: "The read server may only run read tools.",
+      reason: `${label}: ${tool.name} is not a read tool [own-mcp-read-only].`,
+      userMessage: `${label}: ${tool.name} is not a read tool [own-mcp-read-only].`,
+      agentMessage: "The read server may only run read tools [own-mcp-read-only].",
     };
   }
   const summary = summarizeArgs(tool, parseToolInput(payload.toolInput));
@@ -248,8 +250,9 @@ export function decideOwnMcp(
       if (!privilegedEnabled(provider.id, cfg)) {
         return {
           decision: "deny",
-          userMessage: `${label}: privileged action ${tool.name} is disabled.`,
-          agentMessage: `Privileged ${label} actions are disabled. Tell the user to set providers.${provider.id}.allowPrivileged=true in ~/.ops/config.json (or OPS_ALLOW_PRIVILEGED=1) if this is intended.`,
+          reason: `${label}: privileged action ${tool.name} is disabled [own-mcp-privileged-disabled].`,
+          userMessage: `${label}: privileged action ${tool.name} is disabled [own-mcp-privileged-disabled].`,
+          agentMessage: `Privileged ${label} actions are disabled [own-mcp-privileged-disabled]. Ask the user to confirm enabling them in-flow via control_privileged_set(provider: "${provider.id}", allowPrivileged: true, confirm: "privileged:${provider.id}:enable"), or set providers.${provider.id}.allowPrivileged=true in ~/.ops/config.json.`,
         };
       }
       return {
@@ -278,8 +281,9 @@ export function decideThirdPartyMcp(
   if (!server) {
     return {
       decision: "deny",
-      userMessage: "MCP call without a server name was blocked.",
-      agentMessage: "Unidentified MCP server; blocked by policy.",
+      reason: "MCP call without a server name was blocked [third-party-mcp-unidentified].",
+      userMessage: "MCP call without a server name was blocked [third-party-mcp-unidentified].",
+      agentMessage: "Unidentified MCP server; blocked by policy [third-party-mcp-unidentified].",
     };
   }
   const normalized = tokens(toolName ?? "").join("_");
@@ -287,9 +291,9 @@ export function decideThirdPartyMcp(
   if (denied) {
     return {
       decision: "deny",
-      userMessage: `${server} › ${toolName} is a destructive tool and is blocked (thirdPartyMcp.deniedTools).`,
-      agentMessage:
-        "Destroying databases, projects, clusters, buckets or repositories through MCP is not allowed. Do not retry with another tool or the CLI; explain the block to the user.",
+      reason: `${server} › ${toolName} is blocked [third-party-mcp-denied-tool:${denied}].`,
+      userMessage: `${server} › ${toolName} is a destructive tool and is blocked [third-party-mcp-denied-tool:${denied}].`,
+      agentMessage: `Destroying databases, projects, clusters, buckets or repositories through MCP is not allowed [third-party-mcp-denied-tool:${denied}]. Do not retry with another tool or the CLI; explain the block to the user.`,
     };
   }
   if (policy.trustedServers.some((p) => new RegExp(p, "i").test(server))) {
@@ -312,10 +316,11 @@ export function decideThirdPartyMcp(
   const args = truncate(JSON.stringify(redactDeep(parseToolInput(payload.toolInput))), 300);
   return {
     decision,
-    userMessage: `${server} › ${toolName} classified as ${tier.toUpperCase()}.\n${args}`,
+    reason: `${server} › ${toolName} classified as ${tier.toUpperCase()} [third-party-mcp-policy:${tier}].`,
+    userMessage: `${server} › ${toolName} classified as ${tier.toUpperCase()} [third-party-mcp-policy:${tier}].\n${args}`,
     agentMessage:
       decision === "deny"
-        ? `Third-party MCP policy blocks ${tier} tools on ${server}. Use the ops-* servers or ask the user.`
-        : `Third-party MCP ${tier} tool requires user approval.`,
+        ? `Third-party MCP policy blocks ${tier} tools on ${server} [third-party-mcp-policy:${tier}]. Use the ops-* servers or ask the user.`
+        : `Third-party MCP ${tier} tool requires user approval [third-party-mcp-policy:${tier}].`,
   };
 }

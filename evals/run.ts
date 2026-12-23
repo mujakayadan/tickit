@@ -268,17 +268,40 @@ async function runContract(): Promise<void> {
       p("write server exposes no read tools"),
       write.tools.every((t) => tiers.get(t.name) !== "read"),
     );
+    const writeDefaultPriv = write.tools.filter((t) => tiers.get(t.name) === "privileged");
     record(
       "contract",
-      p("privileged tools hidden by default"),
-      write.tools.every((t) => tiers.get(t.name) !== "privileged"),
+      p("privileged tools advertised as disabled by default"),
+      writeDefaultPriv.every(
+        (t) =>
+          t.description.includes("[PRIVILEGED — disabled;") &&
+          t.inputSchema.required.includes("confirm") &&
+          t.annotations.destructiveHint === true,
+      ),
     );
+    for (const t of writeDefaultPriv) {
+      const known = cases.find((c) => c.tool === t.name)?.arguments ?? {};
+      const res = await write.client.request("tools/call", {
+        name: t.name,
+        arguments: { ...known, confirm: "anything" },
+      });
+      const msg = errorText(res);
+      record(
+        "contract",
+        p(`${t.name} refused when allowPrivileged is false`),
+        /allowPrivileged|control_privileged_set|disabled/i.test(msg),
+        msg || JSON.stringify(res).slice(0, 200),
+      );
+    }
     const priv = writePriv.tools.filter((t) => tiers.get(t.name) === "privileged");
     record(
       "contract",
       p("privileged tools require typed confirm when enabled"),
       priv.every(
-        (t) => t.inputSchema.required.includes("confirm") && t.annotations.destructiveHint === true,
+        (t) =>
+          t.description.startsWith("[PRIVILEGED] ") &&
+          t.inputSchema.required.includes("confirm") &&
+          t.annotations.destructiveHint === true,
       ),
     );
 

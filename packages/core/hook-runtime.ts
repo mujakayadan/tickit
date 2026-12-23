@@ -75,7 +75,7 @@ export async function runHook(
       const denied: CanonicalHookResult = {
         decision: "deny",
         continue: false,
-        reason: "Hook failed closed due to an internal error.",
+        reason: `Hook failed closed due to an internal error [ops-hook-error:${event}].`,
       };
       process.stdout.write(JSON.stringify(denied));
       process.exitCode = 2;

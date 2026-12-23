@@ -102,11 +102,17 @@ export interface Cli {
   <T = unknown>(args: string[], options?: CliOptions): Promise<T>;
 }
 
+export interface ClientInfo {
+  name: string;
+  version?: string | undefined;
+}
+
 export interface ToolContext {
   tier: Tier;
   cfg: Config;
   provider: ProviderConfig;
   cli: Cli;
+  clientInfo?: ClientInfo | undefined;
 }
 
 export interface Tool<A extends object = Args> {

@@ -750,7 +750,7 @@ export async function waitForDoDeployment(
     (async (appId: string) => {
       const res = await callHubTool<
         Array<Record<string, unknown>> | { deployments?: Array<Record<string, unknown>> }
-      >("digitalocean", "digitalocean_app_deployments", { id: appId }, deps);
+      >("digitalocean", "digitalocean_app_deployments", { appId }, deps);
       return Array.isArray(res) ? res : (res.deployments ?? []);
     });
 

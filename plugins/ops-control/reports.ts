@@ -12,7 +12,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { auditDir } from "./lib/core/audit.ts";
-import { loadConfig, opsHome } from "./lib/core/config.ts";
+import { loadConfig, opsHome, privilegedEnabled } from "./lib/core/config.ts";
 import { redact, redactDeep, truncate } from "./lib/core/redact.ts";
 import { ToolError } from "./lib/core/schema-helpers.ts";
 import {
@@ -22,7 +22,7 @@ import {
   serveHealth,
   suitePlugins,
 } from "./lib/core/suite.ts";
-import type { Config } from "./lib/core/types.ts";
+import type { ClientInfo, Config } from "./lib/core/types.ts";
 
 export const REPORT_TYPES = [
   "bug",
@@ -87,10 +87,19 @@ export const UNTRUSTED_NOTICE =
 const PLUGINS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = join(PLUGINS_DIR, "..");
 
+export interface ReportCaller {
+  harness?: string | undefined;
+  clientName?: string | undefined;
+  clientVersion?: string | undefined;
+  workspace?: string | undefined;
+  model?: string | undefined;
+}
+
 export interface ReportDiagnostics {
   capturedAt: string;
   suite: { root: string; branch: string | null; head: string | null };
   harness: { active: string | null; compiled: { target: string; dir: string }[] };
+  caller?: ReportCaller | undefined;
   readServer: {
     url: string;
     running: boolean;
@@ -120,6 +129,7 @@ export interface FeedbackReport {
   expected?: string;
   actual?: string;
   suggestedFix?: string;
+  caller?: ReportCaller;
   occurrences: number;
   createdAt: string;
   updatedAt: string;
@@ -150,6 +160,9 @@ export interface SubmitReportInput {
   actual?: string | undefined;
   suggestedFix?: string | undefined;
   severity?: ReportSeverity | undefined;
+  harness?: string | undefined;
+  workspace?: string | undefined;
+  model?: string | undefined;
 }
 
 export interface SubmitReportResult {
@@ -188,6 +201,7 @@ export interface DiagnosticsOptions {
   repoRoot?: string;
   nodeVersion?: string;
   now?: Date;
+  clientInfo?: ClientInfo | undefined;
   probeHealth?: () => Promise<ServeHealth | undefined>;
 }
 
@@ -195,16 +209,67 @@ export function reportsPath(): string {
   return join(opsHome(), "feedback", "reports.json");
 }
 
-export function detectHostHarness(env: NodeJS.ProcessEnv = process.env): string | null {
-  const explicit = env.LITEMCP_HARNESS?.trim();
+function normalizeHarnessName(raw: string | undefined): string | null {
+  const val = raw?.trim().toLowerCase();
+  if (!val) return null;
+  if (val.includes("antigravity") || val.includes("agy")) return "antigravity";
+  if (val.includes("claude")) return "claude-code";
+  if (val.includes("cursor")) return "cursor";
+  if (val.includes("codex")) return "codex";
+  if (val.includes("gemini")) return "gemini-cli";
+  if (val.includes("opencode")) return "opencode";
+  if (val.includes("copilot")) return "copilot";
+  return val.slice(0, 40);
+}
+
+function inferHarnessFromAudit(
+  recentAudit: readonly Record<string, unknown>[],
+  toolName?: string,
+): string | null {
+  for (let i = recentAudit.length - 1; i >= 0; i -= 1) {
+    const entry = recentAudit[i];
+    if (!entry) continue;
+    const explicit = typeof entry.harness === "string" ? normalizeHarnessName(entry.harness) : null;
+    if (explicit && explicit !== "canonical") return explicit;
+    if (
+      entry.source === "mcp-hook" &&
+      typeof entry.server === "string" &&
+      /^ops-[a-z0-9-]+_(read|write)$/i.test(entry.server)
+    ) {
+      return "antigravity";
+    }
+  }
+  if (toolName === "exec_command") return "codex";
+  return null;
+}
+
+export function detectHostHarness(
+  env: NodeJS.ProcessEnv = process.env,
+  hints: {
+    explicitHarness?: string | undefined;
+    clientInfo?: ClientInfo | undefined;
+    recentAudit?: readonly Record<string, unknown>[] | undefined;
+    toolName?: string | undefined;
+  } = {},
+): string | null {
+  const explicitArg = normalizeHarnessName(hints.explicitHarness);
+  if (explicitArg) return explicitArg;
+  const fromClient = normalizeHarnessName(hints.clientInfo?.name);
+  if (fromClient) return fromClient;
+  const explicit = normalizeHarnessName(env.LITEMCP_HARNESS);
   if (explicit) return explicit;
-  if (env.ANTIGRAVITY_AGENT || env.ANTIGRAVITY_CLI) return "antigravity";
+  if (env.ANTIGRAVITY_AGENT || env.ANTIGRAVITY_CLI || env.ANTIGRAVITY_LS_ADDRESS) {
+    return "antigravity";
+  }
   if (env.CLAUDECODE || env.CLAUDE_CODE || env.CLAUDE_PLUGIN_ROOT) return "claude-code";
   if (env.CURSOR_TRACE_ID || env.CURSOR_AGENT) return "cursor";
   if (env.GEMINI_CLI) return "gemini-cli";
   if (env.CODEX_HOME || env.CODEX_SANDBOX) return "codex";
   if (env.OPENCODE) return "opencode";
   if (env.GITHUB_COPILOT) return "copilot";
+  if (hints.recentAudit?.length || hints.toolName) {
+    return inferHarnessFromAudit(hints.recentAudit ?? [], hints.toolName);
+  }
   return null;
 }
 
@@ -436,13 +501,36 @@ const STALE_PREFIX_RE = /\bops-([a-z0-9-]+)_ops-\1(?:-[a-z0-9_*-]+)?\b/i;
 const HUB_CONN_REFUSED_RE = /\bECONNREFUSED\b|connection refused/i;
 const HUB_CONTEXT_RE =
   /127\.0\.0\.1:47821|\bread[- ]hub\b|\/mcp\/|ops-[a-z0-9-]+[-_]read|\bmodels_(?:route|account)\b/i;
+const PRIVILEGED_INTENT_RE =
+  /\b(?:delete|destroy|remove|terminate|reboot|power[- ]?off|rollback|promote|visibility|public|private|privileged)\b/i;
+
+function readProviderPrivilegedTools(pluginsDir: string, pluginName: string): string[] {
+  const file = join(pluginsDir, pluginName, "provider.ts");
+  if (!existsSync(file)) return [];
+  let source: string;
+  try {
+    source = readFileSync(file, "utf8");
+  } catch {
+    return [];
+  }
+  const names: string[] = [];
+  for (const chunk of source.split("tool({").slice(1)) {
+    const head = chunk.slice(0, 600);
+    if (!/\btier:\s*"privileged"/.test(head)) continue;
+    const nameMatch = /\bname:\s*"([a-z0-9_]+)"/.exec(head);
+    if (nameMatch?.[1]) names.push(nameMatch[1]);
+  }
+  return names;
+}
 
 function computeDriftHints(params: {
   input: Partial<SubmitReportInput>;
   diagnostics: Omit<ReportDiagnostics, "driftHints">;
   matchedPlugin: string | null;
+  cfg: Config;
+  pluginsDir: string;
 }): string[] {
-  const { input, diagnostics, matchedPlugin } = params;
+  const { input, diagnostics, matchedPlugin, cfg, pluginsDir } = params;
   const hints: string[] = [];
   const corpus = [
     input.title,
@@ -486,6 +574,20 @@ function computeDriftHints(params: {
     hints.push(
       `Plugin "${matchedPlugin}" is disabled in ~/.ops/config.json. Enable it with \`control_plugin_set\` (plugin: "${matchedPlugin}", enabled: true), then recompile (\`litemcp compile\`) and reload.`,
     );
+  }
+  if (matchedPlugin && diagnostics.pluginEnabled !== false) {
+    const providerId = matchedPlugin.replace(/^ops-/, "");
+    if (!privilegedEnabled(providerId, cfg)) {
+      const privTools = readProviderPrivilegedTools(pluginsDir, matchedPlugin);
+      const corpusLower = corpus.toLowerCase();
+      const mentioned = privTools.filter((name) => corpusLower.includes(name.toLowerCase()));
+      if (mentioned.length > 0 || (privTools.length > 0 && PRIVILEGED_INTENT_RE.test(corpus))) {
+        const listed = (mentioned.length > 0 ? mentioned : privTools).slice(0, 4).join(", ");
+        hints.push(
+          `Provider "${providerId}" already defines privileged tool(s) (${listed}), currently disabled (allowPrivileged: false). Ask the user to enable via \`control_privileged_set(provider: "${providerId}", allowPrivileged: true, confirm: "privileged:${providerId}:enable")\`.`,
+        );
+      }
+    }
   }
   if (
     RAW_GH_RE.test(corpus) ||
@@ -548,6 +650,7 @@ export function boundSubmitReportResult(
           dir: truncate(c.dir, MAX_SHORT_FIELD),
         })),
       },
+      ...(diag.caller ? { caller: diag.caller } : {}),
       readServer: {
         url: truncate(diag.readServer.url, 120),
         running: diag.readServer.running,
@@ -627,7 +730,6 @@ export async function collectDiagnostics(
   const nodeVersion = opts.nodeVersion ?? process.versions.node;
 
   const head = gitHead(repoRoot);
-  const activeHarness = detectHostHarness(env);
   const compiled = compiledBundles(home).map((c) => ({
     target: c.target,
     dir: scrubHomePaths(c.dir, extraHomes, env),
@@ -639,6 +741,28 @@ export async function collectDiagnostics(
   const pluginEnabled = pluginRecord ? pluginRecord.enabled : null;
   const today = now.toISOString().slice(0, 10);
   const recentAudit = readTodayAuditTail(cfg, today, extraHomes, env);
+  const activeHarness = detectHostHarness(env, {
+    explicitHarness: input.harness,
+    clientInfo: opts.clientInfo,
+    recentAudit,
+    toolName: input.toolName,
+  });
+
+  const caller: ReportCaller = {};
+  if (activeHarness) caller.harness = activeHarness;
+  if (opts.clientInfo?.name) {
+    caller.clientName = sanitizeText(opts.clientInfo.name, 80, extraHomes, env);
+  }
+  if (opts.clientInfo?.version) {
+    caller.clientVersion = sanitizeText(opts.clientInfo.version, 40, extraHomes, env);
+  }
+  if (input.workspace) {
+    caller.workspace = sanitizeText(input.workspace, 120, extraHomes, env);
+  }
+  if (input.model) {
+    caller.model = sanitizeText(input.model, 120, extraHomes, env);
+  }
+  const hasCaller = Object.keys(caller).length > 0;
 
   const base: Omit<ReportDiagnostics, "driftHints"> = {
     capturedAt: now.toISOString(),
@@ -651,6 +775,7 @@ export async function collectDiagnostics(
       active: activeHarness,
       compiled,
     },
+    ...(hasCaller ? { caller } : {}),
     readServer: health
       ? {
           url: SERVE_ORIGIN,
@@ -669,7 +794,13 @@ export async function collectDiagnostics(
   };
   return {
     ...base,
-    driftHints: computeDriftHints({ input, diagnostics: base, matchedPlugin }),
+    driftHints: computeDriftHints({
+      input,
+      diagnostics: base,
+      matchedPlugin,
+      cfg,
+      pluginsDir: pDir,
+    }),
   };
 }
 
@@ -828,6 +959,7 @@ export async function submitReport(
     ...(expected ? { expected } : {}),
     ...(actual ? { actual } : {}),
     ...(suggestedFix ? { suggestedFix } : {}),
+    ...(diagnostics.caller ? { caller: diagnostics.caller } : {}),
     occurrences: 1,
     createdAt: nowIso,
     updatedAt: nowIso,

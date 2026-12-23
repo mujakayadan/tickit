@@ -982,4 +982,71 @@ describe("ops-control feedback reports", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("populates caller metadata, infers harness without env vars, and flags disabled privileged tools (RPT-0059)", async () => {
+    const cfg = loadConfig({ reload: true });
+    const now = new Date("2026-12-23T16:00:00.000Z");
+
+    const fromClientInfo = await submitReport(
+      {
+        type: "feature_request",
+        component: "ops-digitalocean",
+        title: "Add digitalocean_droplet_delete tool",
+        summary: "Need droplet destroy to stop GPU droplet billing.",
+        workspace: "example/genoformer",
+        model: "gemini-pro",
+      },
+      {
+        cfg,
+        env: {},
+        home: dir,
+        pluginsDir: join(REPO_ROOT, "plugins"),
+        now,
+        clientInfo: { name: "Antigravity", version: "1.4.0" },
+        probeHealth: async () => ({ pid: 10, port: 47821, servers: ["digitalocean"] }),
+      },
+    );
+
+    assert.equal(fromClientInfo.diagnostics.harness.active, "antigravity");
+    assert.deepEqual(fromClientInfo.diagnostics.caller, {
+      harness: "antigravity",
+      clientName: "Antigravity",
+      clientVersion: "1.4.0",
+      workspace: "example/genoformer",
+      model: "gemini-pro",
+    });
+    assert.ok(
+      fromClientInfo.driftHints.some(
+        (h) =>
+          h.includes("digitalocean_droplet_delete") &&
+          h.includes("control_privileged_set") &&
+          h.includes("privileged:digitalocean:enable"),
+      ),
+      `Expected disabled-privileged driftHint, got: ${JSON.stringify(fromClientInfo.driftHints)}`,
+    );
+
+    // Falls back to audit-tail harness inference when neither env nor clientInfo is present.
+    mkdirSync(join(dir, "audit"), { recursive: true });
+    writeFileSync(
+      join(dir, "audit", `${now.toISOString().slice(0, 10)}.jsonl`),
+      `${JSON.stringify({ source: "hook", harness: "codex", event: "beforeShell", decision: "deny" })}\n`,
+    );
+    const fromAudit = await submitReport(
+      {
+        type: "bug",
+        component: "ops-core",
+        title: "Shell policy check without env vars",
+        summary: "Verifies fallback harness inference from recent audit entries.",
+      },
+      {
+        cfg,
+        env: {},
+        home: dir,
+        pluginsDir,
+        now,
+        probeHealth: async () => ({ pid: 10, port: 47821, servers: ["control"] }),
+      },
+    );
+    assert.equal(fromAudit.diagnostics.harness.active, "codex");
+  });
 });

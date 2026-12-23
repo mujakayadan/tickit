@@ -81,7 +81,7 @@ Install any combination of `ops-security`, `ops-performance`, `ops-standards`, a
 | `control_reports` | read | List local feedback reports filtered by `status`, `type`, `component`, and `limit` with an untrusted-data notice |
 | `control_report_update` | write | Update report `status`, `disposition`, linked GitHub issue/PR URLs, `fixCommit`, and `resolutionNote` |
 
-`ops-control` edits only `review` and `suite` in `~/.ops/config.json`, `~/.ops/profile.json`, and `~/.ops/feedback/reports.json`. Guardrail overrides, `allowPrivileged`, credentials, scopes, and third-party MCP policies stay user-managed. Project agents call `control_report` once when hitting suite bugs, gaps, MCP outages, or guardrail issues; the `suite-maintainer` agent (`suite-maintainer` skill) verifies claims against code, audit logs, and tests, files clean `mujakayadan/tickit` GitHub issues, lands PRs to `dev`, and updates report triage state.
+`ops-control` edits `review`, `suite`, and `providers.<id>.allowPrivileged` / `scope.protectedTags` (via typed-confirm `control_privileged_set`) in `~/.ops/config.json`, plus `~/.ops/profile.json` and `~/.ops/feedback/reports.json`. Guardrail overrides, credentials, non-tag scopes, and third-party MCP policies stay user-managed. Project agents call `control_report` once when hitting suite bugs, gaps, MCP outages, or guardrail issues (passing optional `harness`, `workspace`, and `model` metadata); the `suite-maintainer` agent (`suite-maintainer` skill) verifies claims against code, audit logs, and tests, files clean `mujakayadan/tickit` GitHub issues, lands PRs to `dev`, and updates report triage state.
 
 ## User profile, memory, filesystem, and research
 
