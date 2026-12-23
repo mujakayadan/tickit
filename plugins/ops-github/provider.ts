@@ -2430,6 +2430,70 @@ const tools = [
   }),
 
   tool({
+    name: "github_branch_create",
+    title: "Create remote branch",
+    tier: "write",
+    description:
+      "Create a remote Git branch (such as a missing `dev` branch) from an existing branch name or 40-character commit SHA without bootstrapping or modifying repository settings/protection. Idempotent when the branch already exists.",
+    input: obj(
+      {
+        repo,
+        branch: str("New branch name to create (e.g. `dev` or `user/feat/name`).", {
+          minLength: 1,
+          maxLength: 200,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$",
+        }),
+        from: str("Source branch name or 40-char commit SHA (defaults to `main`).", {
+          minLength: 1,
+          maxLength: 200,
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$",
+          default: "main",
+        }),
+      },
+      ["repo", "branch"],
+    ),
+    scope: ownerScope,
+    summarize: (a) => `${a.repo}: create branch ${a.branch} from ${a.from}`,
+    run: async (a, { cli }) => {
+      if (a.branch.includes("..") || a.branch.endsWith(".lock") || a.branch.endsWith("/")) {
+        throw new ToolError(`Invalid branch name "${a.branch}".`);
+      }
+      if (a.from.includes("..")) {
+        throw new ToolError(`Invalid source ref "${a.from}".`);
+      }
+      const api = repoApi(a.repo, cli);
+      const existingSha = await api
+        .text(`git/ref/heads/${encodeURIComponent(a.branch)}`, ".object.sha")
+        .catch(() => "");
+      if (existingSha) {
+        return {
+          created: false,
+          alreadyExists: true,
+          repo: a.repo,
+          branch: a.branch,
+          from: a.from,
+          sha: existingSha,
+        };
+      }
+      const sha = /^[0-9a-fA-F]{40}$/.test(a.from)
+        ? await api.text(`git/commits/${a.from}`, ".sha")
+        : await api.text(`git/ref/heads/${encodeURIComponent(a.from)}`, ".object.sha");
+      if (!sha) {
+        throw new ToolError(`Source ref "${a.from}" was not found in ${a.repo}.`);
+      }
+      await api.post("git/refs", { ref: `refs/heads/${a.branch}`, sha });
+      return {
+        created: true,
+        alreadyExists: false,
+        repo: a.repo,
+        branch: a.branch,
+        from: a.from,
+        sha,
+      };
+    },
+  }),
+
+  tool({
     name: "github_release_create",
     title: "Create release",
     tier: "write",

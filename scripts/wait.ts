@@ -10,12 +10,13 @@ import { formatHubUnavailableError, isHubConnectionRefused } from "./serve-clien
 
 export const DEFAULT_WAIT_TIMEOUT_SEC = 900;
 export const DEFAULT_WAIT_INTERVAL_SEC = 10;
+export const DEFAULT_PASS_SETTLE_SEC = 10;
 export const MAX_BACKOFF_INTERVAL_SEC = 30;
 const PR_REF_RE = /^([A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100})#([1-9][0-9]*)$/;
 
 export const WAIT_USAGE = `ops wait — event-driven waiters for CI checks, deployments, and hub events
 
-  ops wait pr <owner/repo>#<n> | --repo <owner/repo> --pr <n> [--run-id <id>] [--settle <sec>] [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
+  ops wait pr <owner/repo>#<n> | --repo <owner/repo> --pr <n> [--run-id <id>] [--settle <sec>] [--pass-settle <sec>] [--min-checks <n>] [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
   ops wait run <owner/repo> <run-id> [--settle <sec>] [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
   ops wait vercel <deployment-id-or-url> [--timeout <sec>] [--interval <sec>] [--json]
   ops wait do <app-id> [--deployment <id>] [--timeout <sec>] [--interval <sec>] [--json]
@@ -428,6 +429,8 @@ export async function waitForPrChecks(
     number: number;
     runId?: string | undefined;
     settleSec?: number | undefined;
+    passSettleSec?: number | undefined;
+    minChecks?: number | undefined;
     timeoutSec?: number | undefined;
     intervalSec?: number | undefined;
     failFast?: boolean | undefined;
@@ -438,6 +441,8 @@ export async function waitForPrChecks(
   const timeoutSec = Math.max(1, options.timeoutSec ?? DEFAULT_WAIT_TIMEOUT_SEC);
   const baseIntervalSec = Math.max(1, options.intervalSec ?? DEFAULT_WAIT_INTERVAL_SEC);
   const settleSec = Math.max(0, options.settleSec ?? 0);
+  const passSettleSec = Math.max(0, options.passSettleSec ?? 0);
+  const minChecks = Math.max(1, options.minChecks ?? 1);
   const failFast = options.failFast ?? true;
   const nowMs = deps.nowMs ?? (() => Date.now());
   const sleepFn = deps.sleepMs ?? abortableSleep;
@@ -515,6 +520,8 @@ export async function waitForPrChecks(
     mergeStateStatus?: string | undefined;
   } | null = null;
   let lastProgressKey = "";
+  let greenSignature: string | null = null;
+  let greenSinceMs: number | null = null;
 
   const emit = async (status: PrWaitSummary["status"], exitCode: number) => {
     const counts = summarizeChecks(lastChecks);
@@ -605,9 +612,34 @@ export async function waitForPrChecks(
       if (counts.fail > 0 && (failFast || counts.pending === 0)) {
         return await emit("fail", 1);
       }
-      if (counts.total > 0 && counts.pending === 0 && counts.fail === 0) {
-        return await emit("pass", 0);
+      if (counts.total >= minChecks && counts.pending === 0 && counts.fail === 0) {
+        if (passSettleSec <= 0) {
+          return await emit("pass", 0);
+        }
+        const sig = lastChecks
+          .map((c) => `${c.name}:${c.bucket}:${c.state}`)
+          .sort()
+          .join("|");
+        const now = nowMs();
+        if (greenSignature !== sig || greenSinceMs === null) {
+          greenSignature = sig;
+          greenSinceMs = now;
+          stderr(
+            `[ops-wait] ${options.repo}#${options.number}: ${counts.pass}/${counts.total} green; confirming for ${passSettleSec}s in case delayed checks register`,
+          );
+        } else if (now - greenSinceMs >= passSettleSec * 1000) {
+          return await emit("pass", 0);
+        }
+        const remainingMs = deadline - now;
+        if (remainingMs <= 0) {
+          return await emit("pass", 0);
+        }
+        const settleRemainingMs = Math.max(1, passSettleSec * 1000 - (now - greenSinceMs));
+        await sleepFn(Math.min(remainingMs, settleRemainingMs));
+        continue;
       }
+      greenSignature = null;
+      greenSinceMs = null;
 
       const remainingMs = deadline - nowMs();
       if (remainingMs <= 0) {
@@ -884,6 +916,8 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
   let deploymentId: string | undefined;
   let runId: string | undefined;
   let settleSec: number | undefined;
+  let passSettleSec: number | undefined;
+  let minChecks: number | undefined;
   let repoFlag: string | undefined;
   let prFlag: number | undefined;
   const positional: string[] = [];
@@ -943,6 +977,18 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
       const taken = takeFlag(rest, i, "--settle");
       settleSec = parsePositiveInt(taken.value, "--settle");
       i = taken.nextIndex;
+    } else if (arg === "--pass-settle") {
+      const taken = takeFlag(rest, i, "--pass-settle");
+      const parsed = Number(taken.value);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error(`--pass-settle must be a non-negative integer, got "${taken.value}"`);
+      }
+      passSettleSec = parsed;
+      i = taken.nextIndex;
+    } else if (arg === "--min-checks") {
+      const taken = takeFlag(rest, i, "--min-checks");
+      minChecks = parsePositiveInt(taken.value, "--min-checks");
+      i = taken.nextIndex;
     } else if (arg === "--repo" || arg === "-R") {
       const taken = takeFlag(rest, i, arg);
       repoFlag = taken.value;
@@ -970,7 +1016,19 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
       }
       const { repo, number } = parsePrRef(ref);
       const { exitCode } = await waitForPrChecks(
-        { repo, number, runId, settleSec, timeoutSec, intervalSec, failFast, json },
+        {
+          repo,
+          number,
+          runId,
+          settleSec,
+          passSettleSec:
+            passSettleSec ?? (runId || deps.fetchPrChecks ? 0 : DEFAULT_PASS_SETTLE_SEC),
+          minChecks,
+          timeoutSec,
+          intervalSec,
+          failFast,
+          json,
+        },
         deps,
       );
       return exitCode;

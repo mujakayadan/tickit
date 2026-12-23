@@ -49,7 +49,7 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
                           benchmark static tickit context vs litemcp routed meta-hub on this checkout
   ops router stats|config [options]
                           inspect live MoE router telemetry (~/.ops/router-metrics.jsonl) or print /mcp/_router client config
-  ops worktree add|list|remove …
+  ops worktree add|list|remove|clean …
                           linked checkouts for concurrent agents (ops worktree --help)
   ops fs status|refresh [options]
                           maintain the local SQLite + FTS5 filesystem index (ops fs --help)

@@ -44,7 +44,7 @@ const PORTFOLIO_DROPPED_KEYS = new Set([
 export const RESUME_TEMPLATES = ["classic", "editorial", "minimal", "modern", "academic"] as const;
 export type ResumeTemplateId = (typeof RESUME_TEMPLATES)[number];
 export type TargetPages = 1 | 2;
-export type YarbaTokenSource = "env" | "file" | null;
+export type YarbaTokenSource = "env" | "file" | "env_file" | null;
 
 export interface YarbaDiscovery {
   reachable: boolean;
@@ -154,6 +154,11 @@ export function yarbaTokenPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(resolveOpsHome(env), "yarba.token");
 }
 
+/** Path to the dotenv-formatted YARBA file (`~/.ops/yarba.env`, honoring `OPS_HOME`). */
+export function yarbaEnvPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(resolveOpsHome(env), "yarba.env");
+}
+
 function stripBearer(raw: string): string {
   const trimmed = raw.trim();
   const token = trimmed.toLowerCase().startsWith("bearer ") ? trimmed.slice(7).trim() : trimmed;
@@ -175,6 +180,31 @@ function readTokenFile(filePath: string): string {
   }
 }
 
+/** Parse `YARBA_AGENT_TOKEN=...` from a dotenv file (e.g. provisioned by `bitwarden_inject_env`). */
+export function readTokenFromEnvFile(filePath: string): string {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch {
+    return "";
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const match = /^(?:export\s+)?YARBA_AGENT_TOKEN\s*=\s*(.*)$/.exec(trimmed);
+    if (!match) continue;
+    let val = (match[1] ?? "").trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (val) return val;
+  }
+  return "";
+}
+
 function resolveToken(env: NodeJS.ProcessEnv = process.env): {
   token: string | null;
   source: YarbaTokenSource;
@@ -183,6 +213,8 @@ function resolveToken(env: NodeJS.ProcessEnv = process.env): {
   if (envToken) return { token: envToken, source: "env" };
   const fileToken = stripBearer(readTokenFile(yarbaTokenPath(env)));
   if (fileToken) return { token: fileToken, source: "file" };
+  const envFileToken = stripBearer(readTokenFromEnvFile(yarbaEnvPath(env)));
+  if (envFileToken) return { token: envFileToken, source: "env_file" };
   return { token: null, source: null };
 }
 

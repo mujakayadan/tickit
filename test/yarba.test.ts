@@ -15,8 +15,10 @@ import {
   listResumes,
   listResumeTemplates,
   parsePortfolio,
+  readTokenFromEnvFile,
   resolveYarbaEndpoint,
   saveResumePdf,
+  yarbaEnvPath,
   yarbaStatus,
   yarbaTokenPath,
 } from "../plugins/ops-yarba/client.ts";
@@ -637,5 +639,38 @@ describe("yarba provider catalog", () => {
       "yarba_cover_letter_create",
       "yarba_resume_pdf_save",
     ]);
+  });
+
+  it("reads YARBA_AGENT_TOKEN from ~/.ops/yarba.env with env > yarba.token > yarba.env precedence (RPT-0051)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "yarba-env-test-"));
+    try {
+      const env: NodeJS.ProcessEnv = { OPS_HOME: dir };
+      const envFile = yarbaEnvPath(env);
+      writeFileSync(
+        envFile,
+        '# Provisioned via bitwarden_inject_env\nOTHER_KEY="ignored"\nexport YARBA_AGENT_TOKEN="env-file-secret-tok"\n',
+        "utf8",
+      );
+      assert.equal(readTokenFromEnvFile(envFile), "env-file-secret-tok");
+
+      const statusFromEnvFile = await yarbaStatus(env, undefined, { probe: false });
+      assert.equal(statusFromEnvFile.ready, true);
+      assert.equal(statusFromEnvFile.source, "env_file");
+
+      // yarba.token takes precedence over yarba.env
+      writeFileSync(yarbaTokenPath(env), "raw-token-file-tok\n", "utf8");
+      const statusFromFile = await yarbaStatus(env, undefined, { probe: false });
+      assert.equal(statusFromFile.source, "file");
+
+      // process env takes precedence over both files
+      const statusFromEnv = await yarbaStatus(
+        { ...env, YARBA_AGENT_TOKEN: "direct-env-tok" },
+        undefined,
+        { probe: false },
+      );
+      assert.equal(statusFromEnv.source, "env");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

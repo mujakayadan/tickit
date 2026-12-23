@@ -8,6 +8,7 @@ import { callTool, toolsForTier } from "../packages/core/mcp-server.ts";
 import { ToolError as CoreToolError } from "../packages/core/schema-helpers.ts";
 import {
   buildCreateThreadFrame,
+  buildTriggerAiResponseFrame,
   createThread,
   getDocumentText,
   getThreadStatus,
@@ -967,6 +968,177 @@ describe("replyToThread with shared WS helper", () => {
           },
         );
       } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it("sends chat/trigger-ai-response on the same websocket after message_added and detects stalled RECONNECT threads (RPT-0053)", async () => {
+    await withTempDir(async (dir) => {
+      const { env } = makeEnv(dir);
+      const origWs = globalThis.WebSocket;
+      const origFetch = globalThis.fetch;
+      const threadId = "12345678-1234-1234-1234-123456789012";
+      const sentFrames: Array<{
+        action: string;
+        payload: Record<string, unknown>;
+        trigger_ws_message_id: string;
+      }> = [];
+
+      const built = buildTriggerAiResponseFrame(
+        threadId,
+        "msg-user-99",
+        null,
+        "trg99",
+        new Date("2026-12-23T03:30:00.000Z"),
+      );
+      assert.equal(built.action, "chat/trigger-ai-response");
+      assert.equal(built.payload.thread_id, threadId);
+      assert.equal(built.payload.last_message_id, "msg-user-99");
+      assert.equal(built.payload.button_click_type, null);
+      assert.match(
+        built.payload.local_time,
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/,
+      );
+
+      let wsCount = 0;
+      let triggerShouldFail = false;
+
+      class TwoStepWebSocket {
+        private listeners = new Map<string, ((ev: { data?: string }) => void)[]>();
+        constructor() {
+          wsCount += 1;
+          queueMicrotask(() => this.emit("open", {}));
+        }
+        addEventListener(type: string, cb: (ev: { data?: string }) => void): void {
+          const list = this.listeners.get(type) ?? [];
+          list.push(cb);
+          this.listeners.set(type, list);
+        }
+        send(raw: string): void {
+          const frame = JSON.parse(raw) as {
+            action: string;
+            payload: Record<string, unknown>;
+            trigger_ws_message_id: string;
+          };
+          sentFrames.push(frame);
+          queueMicrotask(() => {
+            if (frame.action === "chat/add-message") {
+              this.emit("message", {
+                data: JSON.stringify({
+                  trigger_ws_message_id: frame.trigger_ws_message_id,
+                  status_code: 200,
+                  payload: {
+                    type: "message_added",
+                    thread_id: threadId,
+                    new_messages: [
+                      {
+                        id: "msg-att-1",
+                        is_user_message: false,
+                        message_type: "attachment",
+                        created_at: "2026-12-23T03:30:00.000Z",
+                      },
+                      {
+                        id: "msg-user-2",
+                        is_user_message: true,
+                        message_type: "chat",
+                        created_at: "2026-12-23T03:30:01.000Z",
+                      },
+                    ],
+                  },
+                }),
+              });
+            } else if (frame.action === "chat/trigger-ai-response") {
+              if (triggerShouldFail) {
+                this.emit("message", {
+                  data: JSON.stringify({
+                    trigger_ws_message_id: frame.trigger_ws_message_id,
+                    status_code: 400,
+                    action: "chat/trigger-ai-response",
+                    payload: { error: "AttachmentsStillProcessing" },
+                  }),
+                });
+              } else {
+                this.emit("message", {
+                  data: JSON.stringify({
+                    trigger_ws_message_id: frame.trigger_ws_message_id,
+                    status_code: 200,
+                    payload: {
+                      type: "message_added",
+                      thread_id: threadId,
+                      new_messages: [
+                        {
+                          id: "msg-loading-1",
+                          is_user_message: false,
+                          message_type: "update_loading_message",
+                          trigger_id: frame.trigger_ws_message_id,
+                        },
+                      ],
+                    },
+                  }),
+                });
+              }
+            }
+          });
+        }
+        close(): void {}
+        private emit(type: string, ev: { data?: string }): void {
+          for (const cb of this.listeners.get(type) ?? []) cb(ev);
+        }
+      }
+
+      globalThis.WebSocket = TwoStepWebSocket as unknown as typeof WebSocket;
+      try {
+        const res = await replyToThread(threadId, "Review attached offer letter", ["stor-1"], env);
+        assert.equal(wsCount, 1);
+        assert.equal(sentFrames.length, 2);
+        assert.equal(sentFrames[0]?.action, "chat/add-message");
+        assert.equal(sentFrames[1]?.action, "chat/trigger-ai-response");
+        assert.equal(sentFrames[1]?.payload.thread_id, threadId);
+        assert.equal(sentFrames[1]?.payload.last_message_id, "msg-user-2");
+        assert.equal(sentFrames[1]?.payload.button_click_type, null);
+        assert.equal(res.acknowledged, true);
+        assert.equal(res.lastMessageId, "msg-user-2");
+        assert.equal(res.aiTriggered, true);
+        assert.equal(res.triggerResponseId, sentFrames[1]?.trigger_ws_message_id);
+
+        triggerShouldFail = true;
+        await assert.rejects(
+          () => replyToThread(threadId, "Review attached offer letter", ["stor-1"], env),
+          (err: unknown) =>
+            err instanceof ToolError && err.message.includes("AttachmentsStillProcessing"),
+        );
+
+        // waitForThread detects stalled RECONNECT/unknown threads early instead of burning full timeout
+        let polls = 0;
+        globalThis.fetch = (async () => {
+          polls += 1;
+          return new Response(
+            JSON.stringify({
+              thread_id: threadId,
+              ai_processing: true,
+              action: "RECONNECT",
+              thread_status: "unknown",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }) as typeof fetch;
+
+        vi.useFakeTimers();
+        try {
+          const waitPromise = waitForThread(threadId, 35, env);
+          await vi.advanceTimersByTimeAsync(6000);
+          const stalled = await waitPromise;
+          assert.equal(stalled.completed, false);
+          assert.equal(stalled.stalled, true);
+          assert.equal(stalled.action, "RECONNECT");
+          assert.equal(polls, 3);
+          assert.match(stalled.hint ?? "", /stalled in aiProcessing\/RECONNECT/i);
+        } finally {
+          vi.useRealTimers();
+        }
+      } finally {
+        globalThis.WebSocket = origWs;
         globalThis.fetch = origFetch;
       }
     });
