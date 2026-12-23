@@ -20,6 +20,7 @@ import {
   suitePlugins,
 } from "../packages/core/suite.ts";
 import type { Config, Provider, ServerTier } from "../packages/core/types.ts";
+import { getYouTubeAuthStatus } from "../plugins/ops-google/youtube-auth.ts";
 import { resolveInhouseToken } from "../plugins/ops-inhouse/client.ts";
 import { formatDuration } from "../plugins/ops-inhouse/login.ts";
 import { investigationProbe } from "./investigation.ts";
@@ -93,6 +94,39 @@ export function inhouseTokenRow(env: NodeJS.ProcessEnv = process.env, nowMs = Da
       : ", no exp claim";
   const stale = res.staleEnvIgnored ? "; stale INHOUSE_ACCESS_TOKEN ignored" : "";
   return toRow("inhouse", "inhouse token", true, `valid (${sourceLabel}${ttl}${stale})`);
+}
+
+export function googleYouTubeRow(env: NodeJS.ProcessEnv = process.env, nowMs = Date.now()): Row {
+  try {
+    const st = getYouTubeAuthStatus(env, () => nowMs);
+    if (!st.connected) {
+      return toRow(
+        "google",
+        "youtube oauth",
+        null,
+        "not connected (optional; Gmail/Calendar/Drive unaffected)",
+        "ops google youtube-login",
+      );
+    }
+    if (st.expired && !st.hasRefreshToken) {
+      return toRow(
+        "google",
+        "youtube oauth",
+        false,
+        "expired with no refresh token",
+        "ops google youtube-login",
+      );
+    }
+    const shortScopes = st.scopes.map((s) => s.split("/").pop() ?? s).join(", ");
+    const state = st.expired
+      ? "access token expired; refresh token stored"
+      : st.expiresAt
+        ? `expires ${st.expiresAt}`
+        : "connected";
+    return toRow("google", "youtube oauth", true, `${shortScopes || "youtube"} (${state})`);
+  } catch (err) {
+    return toRow("google", "youtube oauth", false, firstLine(err), "ops google youtube-login");
+  }
 }
 
 /** Pick a human-readable identity out of a whoami-style response. */
@@ -285,7 +319,8 @@ async function checkProvider(
       }
     }),
   );
-  return [...out, ...tiers, privilegedRow(id, cfg)];
+  const extraRows = id === "google" ? [googleYouTubeRow()] : [];
+  return [...out, ...tiers, ...extraRows, privilegedRow(id, cfg)];
 }
 
 async function main(): Promise<void> {

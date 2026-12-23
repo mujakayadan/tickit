@@ -33,10 +33,12 @@ gog auth credentials ~/Downloads/client_secret_*.json
 The user runs this in their own terminal (it opens a browser):
 
 ```powershell
-gog auth add you@gmail.com --services gmail,calendar,drive,contacts,people,meet
+ops google login you@gmail.com
 ```
 
-Then call `google_whoami` to confirm. Add another mailbox the same way (`gog auth add other@gmail.com --services …`). Tools auto-pick an account when several are stored; pass `account` on a tool or set `providers.google.account` to prefer one.
+Pass `--with-youtube` to continue straight into YouTube OAuth in the same command (`ops google login you@gmail.com --with-youtube`), or pass `--force-consent` when refreshing consent. Under the hood, this runs `gog auth add you@gmail.com --services gmail,calendar,drive,contacts,people,meet`.
+
+Then run `ops google status` or call `google_whoami` to confirm. Add another mailbox the same way (`ops google login other@gmail.com`). Tools auto-pick an account when several are stored; pass `account` on a tool or set `providers.google.account` to prefer one.
 
 ## 4. Settings (`~/.ops/config.json`)
 ```json
@@ -48,30 +50,26 @@ Then call `google_whoami` to confirm. Add another mailbox the same way (`gog aut
 
 ## 5. Optional YouTube release access
 
-Enable **YouTube Data API v3** on a Google Cloud project you control and download a **Desktop app** OAuth client JSON (`installed`). Keep the client JSON outside repositories.
+Enable **YouTube Data API v3** on the same Google Cloud project you created in step 2 (or another Google Cloud project you control with a **Desktop app** OAuth client JSON). Keep client JSON files outside repositories.
 
-Run the pure-Node OAuth 2.0 desktop loopback PKCE flow (`plugins/ops-google/youtube-login.ts`) in your own terminal. It binds a loopback callback on `127.0.0.1`, requests only least-privilege YouTube scope (`https://www.googleapis.com/auth/youtube.force-ssl` by default, or pass `--readonly` for `youtube.readonly`; never `cloud-platform`), and stores tokens in `~/.ops/google/youtube/credentials.json` (mode `0600`, or `$OPS_HOME/google/youtube/credentials.json`).
-
-PowerShell
+Run `ops google youtube-login` in your own terminal (or pass `--with-youtube` to `ops google login`). It binds a loopback callback on `127.0.0.1`, automatically reuses `gogcli`'s stored Desktop OAuth client (`credentials.json`) when `--client-file` is omitted, requests only least-privilege YouTube scope (`https://www.googleapis.com/auth/youtube.force-ssl` by default, or pass `--readonly` for `youtube.readonly`; never `cloud-platform`), and stores tokens in `~/.ops/google/youtube/credentials.json` (mode `0600`, or `$OPS_HOME/google/youtube/credentials.json`).
 
 ```powershell
-node plugins/ops-google/youtube-login.ts --client-file "C:/private/youtube-client.json"
+# Reuses gogcli's stored Desktop OAuth client automatically:
+ops google youtube-login
+
+# Or pass a separate Google Cloud Desktop OAuth client JSON explicitly:
+ops google youtube-login --client-file "C:/private/youtube-client.json"
 ```
 
-macOS or Linux
+Pass `--no-open` (or set `OPS_GOOGLE_NO_OPEN=1`) to print `OPS_GOOGLE_YOUTUBE_AUTH_URL=...` without opening the OS browser automatically. This dedicated connection is independent of the gog mailbox (because `gog` only supports read-only YouTube commands, not video/caption uploads or visibility updates) and does not require the Google Cloud CLI (`gcloud`). Access tokens refresh directly against `https://oauth2.googleapis.com/token`. Never paste authorization URLs, codes, `client_secret` JSON, or tokens into chat.
 
-```sh
-node plugins/ops-google/youtube-login.ts --client-file "$HOME/private/youtube-client.json"
-```
-
-Pass `--no-open` (or set `OPS_GOOGLE_NO_OPEN=1`) to print `OPS_GOOGLE_YOUTUBE_AUTH_URL=...` without opening the OS browser automatically. This dedicated connection is independent of the gog mailbox and does not require the Google Cloud CLI (`gcloud`). Access tokens refresh directly against `https://oauth2.googleapis.com/token`. Never paste authorization URLs, codes, `client_secret` JSON, or tokens into chat.
-
-Verify the exact channel or connection readiness with `google_youtube_channel`. Calling `google_youtube_channel` with no arguments returns `{ connected: false, ... }` when YouTube OAuth is not yet configured, or the authenticated channel ID, title, and scopes when connected. For read-only public channel discovery without upload authorization, pass `handle` (e.g. `"@channel"`) or `channelId` (`"UC..."`) — it uses `YOUTUBE_API_KEY` when set, existing YouTube OAuth when connected, or YouTube's public feed/channel metadata with zero credentials. If the authenticated channel differs, re-run `youtube-login.ts` under the intended identity. Enable `providers.google.allowPrivileged` (via `control_privileged_set` with `provider: "google"`, `allowPrivileged: true`, `confirm: "privileged:google:enable"`) to expose `google_youtube_publish`, which changes an unscheduled video's visibility between `public`, `unlisted`, and `private`. Keep `providers.google.scope.allowedRoots` restricted to release assets. Google can [restrict API uploads to private visibility](https://developers.google.com/youtube/v3/docs/videos#status.privacyStatus) until the project passes an audit.
+Verify readiness in the terminal with `ops google status` (or `ops doctor`), and verify the exact channel in chat with `google_youtube_channel`. Calling `google_youtube_channel` with no arguments returns `{ connected: false, ... }` when YouTube OAuth is not yet configured, or the authenticated channel ID, title, and scopes when connected. For read-only public channel discovery without upload authorization, pass `handle` (e.g. `"@channel"`) or `channelId` (`"UC..."`) — it uses `YOUTUBE_API_KEY` when set, existing YouTube OAuth when connected, or YouTube's public feed/channel metadata with zero credentials. If the authenticated channel differs, re-run `ops google youtube-login` under the intended identity. Enable `providers.google.allowPrivileged` (via `control_privileged_set` with `provider: "google"`, `allowPrivileged: true`, `confirm: "privileged:google:enable"`) to expose `google_youtube_publish`, which changes an unscheduled video's visibility between `public`, `unlisted`, and `private`. Keep `providers.google.scope.allowedRoots` restricted to release assets. Google can [restrict API uploads to private visibility](https://developers.google.com/youtube/v3/docs/videos#status.privacyStatus) until the project passes an audit.
 
 ## Troubleshooting
-- `gog is not authorized` / missing refresh token: step 3; if the Cloud app is still in Testing, publish it or re-run `gog auth add … --force-consent` weekly.
-- `403` on `people/me` / missing `profile` scope: include `people` in `--services` (distinct from `contacts`) and re-run step 3 with `--force-consent`.
-- `403` / insufficient scopes: re-run step 3 with the full `--services` list; enable the matching API on the Cloud project.
-- YouTube `403`: `google_youtube_channel` and other YouTube tools report the allowlisted Google error reason (`accessNotConfigured`, `insufficientPermissions`, `quotaExceeded`, `dailyLimitExceeded`, `youtubeSignupRequired`, `forbidden`) with next steps — enable YouTube Data API v3, re-run `node plugins/ops-google/youtube-login.ts --client-file <path>`, confirm the account has a YouTube channel, or wait for daily quota reset.
+- `gog is not authorized` / missing refresh token: step 3; if the Cloud app is still in Testing, publish it or re-run `ops google login <you@gmail.com> --force-consent` weekly.
+- `403` on `people/me` / missing `profile` scope: include `people` in `--services` (distinct from `contacts`) and re-run `ops google login <you@gmail.com> --force-consent`.
+- `403` / insufficient scopes: re-run `ops google login <you@gmail.com> --force-consent`; enable the matching API on the Cloud project.
+- YouTube `403`: `google_youtube_channel` and other YouTube tools report the allowlisted Google error reason (`accessNotConfigured`, `insufficientPermissions`, `quotaExceeded`, `dailyLimitExceeded`, `youtubeSignupRequired`, `forbidden`) with next steps — enable YouTube Data API v3, re-run `ops google youtube-login`, confirm the account has a YouTube channel, or wait for daily quota reset.
 - Meet tools fail on a brand-new project: enable **Google Meet API**; calendar `--with-meet` still works via Calendar API for many personal accounts.
 - Never paste `client_secret` JSON or tokens into chat.

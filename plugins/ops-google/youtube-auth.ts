@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
 import { opsHome } from "./lib/core/config.ts";
 import { redact } from "./lib/core/redact.ts";
@@ -108,6 +109,30 @@ export function youtubeCredentialsPath(env: NodeJS.ProcessEnv = process.env): st
   return join(youtubeCredentialsDir(env), "credentials.json");
 }
 
+/**
+ * Locate gogcli's stored Desktop OAuth client (`credentials.json`) for the active OS.
+ * Returns null when called with a minimal isolated env that sets no home/config directory.
+ */
+export function defaultGogClientPath(
+  env: NodeJS.ProcessEnv = process.env,
+  osPlatform: NodeJS.Platform = platform(),
+): string | null {
+  const gogHome = env.GOG_HOME?.trim();
+  if (gogHome) return join(gogHome, "credentials.json");
+
+  const home =
+    env.HOME?.trim() || env.USERPROFILE?.trim() || (env === process.env ? homedir() : "");
+  if (osPlatform === "win32") {
+    const base = env.APPDATA?.trim() || (home ? join(home, "AppData", "Roaming") : "");
+    return base ? join(base, "gogcli", "credentials.json") : null;
+  }
+  if (osPlatform === "darwin") {
+    return home ? join(home, "Library", "Application Support", "gogcli", "credentials.json") : null;
+  }
+  const base = env.XDG_CONFIG_HOME?.trim() || (home ? join(home, ".config") : "");
+  return base ? join(base, "gogcli", "credentials.json") : null;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -167,7 +192,11 @@ export function validateYouTubeScopes(scopes: readonly string[]): string[] {
   return unique;
 }
 
-/** Parse a downloaded Google Cloud Desktop OAuth client JSON (`installed`). */
+/**
+ * Parse a Google Desktop OAuth client JSON: either Google Cloud Console's
+ * `{ "installed": { "client_id", "client_secret?" } }` or gogcli's flat
+ * `{ "client_id", "client_secret?" }` (`credentials.json`). Rejects Web clients.
+ */
 export function parseDesktopClientJson(raw: string): DesktopOAuthClient {
   let parsed: unknown;
   try {
@@ -178,23 +207,26 @@ export function parseDesktopClientJson(raw: string): DesktopOAuthClient {
   if (!isRecord(parsed)) {
     throw new ToolError("Invalid Google OAuth client JSON file.");
   }
-  if (!isRecord(parsed.installed)) {
-    if (isRecord(parsed.web)) {
-      throw new ToolError(
-        "Expected a Desktop app OAuth client JSON (`installed`), not a Web application client (`web`). Create a Desktop app OAuth client in Google Cloud Console.",
-      );
-    }
+  if (isRecord(parsed.web) && !isRecord(parsed.installed)) {
     throw new ToolError(
-      "Google OAuth client JSON must contain an `installed` Desktop app configuration.",
+      "Expected a Desktop app OAuth client JSON (`installed`), not a Web application client (`web`). Create a Desktop app OAuth client in Google Cloud Console.",
     );
   }
-  const clientId = strOrEmpty(parsed.installed.client_id);
+  const section = isRecord(parsed.installed)
+    ? parsed.installed
+    : typeof parsed.client_id === "string"
+      ? parsed
+      : null;
+  if (!section) {
+    throw new ToolError(
+      "Google OAuth client JSON must contain an `installed` Desktop app configuration or top-level `client_id` (gogcli credentials.json).",
+    );
+  }
+  const clientId = strOrEmpty(section.client_id);
   if (!clientId || /\s/.test(clientId)) {
-    throw new ToolError(
-      "Google Desktop OAuth client JSON is missing a valid `installed.client_id`.",
-    );
+    throw new ToolError("Google Desktop OAuth client JSON is missing a valid `client_id`.");
   }
-  const clientSecret = strOrEmpty(parsed.installed.client_secret) || undefined;
+  const clientSecret = strOrEmpty(section.client_secret) || undefined;
   return clientSecret ? { clientId, clientSecret } : { clientId };
 }
 
@@ -217,12 +249,12 @@ export function readYouTubeCredentials(
     parsed = JSON.parse(raw);
   } catch {
     throw new ToolError(
-      `Invalid YouTube credentials store at ${filePath}. Re-run \`node plugins/ops-google/youtube-login.ts --client-file <path>\` (see google-setup).`,
+      `Invalid YouTube credentials store at ${filePath}. Re-run \`ops google youtube-login\` (see google-setup).`,
     );
   }
   if (!isRecord(parsed)) {
     throw new ToolError(
-      `Invalid YouTube credentials store at ${filePath}. Re-run \`node plugins/ops-google/youtube-login.ts --client-file <path>\` (see google-setup).`,
+      `Invalid YouTube credentials store at ${filePath}. Re-run \`ops google youtube-login\` (see google-setup).`,
     );
   }
   const clientId = strOrEmpty(parsed.clientId);
@@ -230,7 +262,7 @@ export function readYouTubeCredentials(
   const refreshToken = strOrEmpty(parsed.refreshToken);
   if (!clientId || (!accessToken && !refreshToken)) {
     throw new ToolError(
-      `Incomplete YouTube credentials store at ${filePath}. Re-run \`node plugins/ops-google/youtube-login.ts --client-file <path>\` (see google-setup).`,
+      `Incomplete YouTube credentials store at ${filePath}. Re-run \`ops google youtube-login\` (see google-setup).`,
     );
   }
   const clientSecret = strOrEmpty(parsed.clientSecret) || undefined;
@@ -599,8 +631,7 @@ function isTokenUsable(creds: YouTubeCredentials, nowMs: number): boolean {
   return Boolean(creds.accessToken) && creds.expiresAt - nowMs > TOKEN_EXPIRY_BUFFER_MS;
 }
 
-const RELOGIN_HINT =
-  "Re-run `node plugins/ops-google/youtube-login.ts --client-file <path-to-desktop-client.json>` (see google-setup).";
+const RELOGIN_HINT = "Re-run `ops google youtube-login` (see google-setup).";
 
 export async function refreshYouTubeCredentials(
   options: {
