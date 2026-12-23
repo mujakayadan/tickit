@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { platform, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, it } from "vitest";
 import { deepMerge, loadConfig } from "../plugins/ops-google/lib/core/config.ts";
 import { callTool } from "../plugins/ops-google/lib/core/mcp-server.ts";
@@ -20,6 +21,7 @@ import {
 import {
   buildYouTubeAuthorizeUrl,
   createPkceChallenge,
+  defaultGogClientPath,
   ensureYouTubeAccessToken,
   type FetchLike,
   loginYouTubeDesktop,
@@ -39,6 +41,7 @@ import {
   parseYouTubeLoginArgs,
   runYouTubeLogin,
 } from "../plugins/ops-google/youtube-login.ts";
+import { formatGoogleStatusReport } from "../scripts/ops.ts";
 
 const channelId = `UC${"a".repeat(22)}`;
 const videoId = "abcdefghijk";
@@ -482,11 +485,41 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
       ),
       { clientId: "123456.apps.googleusercontent.com" },
     );
+    assert.deepEqual(
+      parseDesktopClientJson(
+        JSON.stringify({
+          client_id: "789012.apps.googleusercontent.com",
+          client_secret: "GOCSPX-gog-flat-secret",
+        }),
+      ),
+      {
+        clientId: "789012.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-gog-flat-secret",
+      },
+    );
     assert.throws(
       () => parseDesktopClientJson(JSON.stringify({ web: { client_id: "web-id" } })),
       /Desktop app OAuth client/,
     );
     assert.throws(() => parseDesktopClientJson("not-json"), /failed to parse JSON/);
+
+    assert.equal(defaultGogClientPath({ OPS_HOME: "/tmp/x" }, "win32"), null);
+    assert.equal(
+      defaultGogClientPath({ GOG_HOME: "/custom/gog" }, "linux"),
+      join("/custom/gog", "credentials.json"),
+    );
+    assert.equal(
+      defaultGogClientPath({ APPDATA: "C:\\Users\\demo\\AppData\\Roaming" }, "win32"),
+      join("C:\\Users\\demo\\AppData\\Roaming", "gogcli", "credentials.json"),
+    );
+    assert.equal(
+      defaultGogClientPath({ HOME: "/Users/demo" }, "darwin"),
+      join("/Users/demo", "Library", "Application Support", "gogcli", "credentials.json"),
+    );
+    assert.equal(
+      defaultGogClientPath({ XDG_CONFIG_HOME: "/home/demo/.cfg" }, "linux"),
+      join("/home/demo/.cfg", "gogcli", "credentials.json"),
+    );
   });
 
   it("builds PKCE S256 authorize URL without cloud-platform scope", () => {
@@ -593,7 +626,7 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
       }),
       0,
     );
-    assert.match(helpOut.join("\n"), /youtube-login\.ts/);
+    assert.match(helpOut.join("\n"), /ops google youtube-login/);
 
     assert.equal(
       await runYouTubeLogin([], {
@@ -683,7 +716,7 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
     // Missing credentials fails fast
     await assert.rejects(
       () => ensureYouTubeAccessToken({ env, nowMs: () => now }),
-      (err: unknown) => err instanceof ToolError && /youtube-login\.ts/.test(err.message),
+      (err: unknown) => err instanceof ToolError && /ops google youtube-login/.test(err.message),
     );
 
     // Valid token returns without hitting network
@@ -769,7 +802,7 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
       (err: unknown) =>
         err instanceof ToolError &&
         err.message.includes("invalid_grant") &&
-        err.message.includes("youtube-login.ts") &&
+        err.message.includes("ops google youtube-login") &&
         !err.message.includes("1//rt-existing") &&
         !err.message.includes("GOCSPX-refresh-secret"),
     );
@@ -804,7 +837,7 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
     assert.equal(readiness.connected, false);
     assert.equal(readiness.publicLookupAvailable, true);
     assert.equal(readiness.publicApiKeyConfigured, false);
-    assert.match(readiness.setupCommand, /youtube-login\.ts/);
+    assert.match(readiness.setupCommand, /ops google youtube-login/);
 
     // Public channel lookup via YOUTUBE_API_KEY works without OAuth and never leaks the key on error
     let capturedUrl = "";
@@ -913,5 +946,131 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
     assert.equal(handleResult.channelId, channelId);
     assert.equal(handleResult.title, "Handle Channel");
     assert.equal(handleResult.handle, "@demo_handle");
+  });
+
+  it("auto-reuses gogcli flat credentials.json in runYouTubeLogin when --client-file is omitted", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ops-yt-gog-reuse-"));
+    dirs.push(home);
+    const gogDir = join(home, "gogcli");
+    await mkdir(gogDir, { recursive: true });
+    await writeFile(
+      join(gogDir, "credentials.json"),
+      JSON.stringify({
+        client_id: "777777.apps.googleusercontent.com",
+        client_secret: "GOCSPX-gog-reused-secret",
+      }),
+    );
+
+    const stderrLines: string[] = [];
+    const exitCode = await runYouTubeLogin(["--no-open", "--timeoutSec", "5"], {
+      env: { OPS_HOME: home, GOG_HOME: gogDir },
+      nowMs: () => 1_750_000_000_000,
+      fetchImpl: async (_url, init) => {
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        assert.equal(params.get("client_id"), "777777.apps.googleusercontent.com");
+        assert.equal(params.get("client_secret"), "GOCSPX-gog-reused-secret");
+        return tokenJsonResponse({
+          access_token: "ya29.gog-reused-access",
+          refresh_token: "1//gog-reused-refresh",
+          expires_in: 3600,
+          scope: YOUTUBE_DEFAULT_SCOPE,
+        });
+      },
+      stdout: (line) => {
+        const m = line.match(/^OPS_GOOGLE_YOUTUBE_AUTH_URL=(.+)$/);
+        if (m?.[1]) {
+          const authUrl = new URL(m[1]);
+          const redirectUri = authUrl.searchParams.get("redirect_uri") ?? "";
+          const state = authUrl.searchParams.get("state") ?? "";
+          void fetch(`${redirectUri}/?code=gog-code&state=${encodeURIComponent(state)}`);
+        }
+      },
+      stderr: (line) => stderrLines.push(line),
+    });
+
+    assert.equal(exitCode, 0);
+    assert.ok(stderrLines.some((l) => l.includes("Reusing Desktop OAuth client from gogcli")));
+    assert.equal(
+      readYouTubeCredentials({ OPS_HOME: home })?.clientId,
+      "777777.apps.googleusercontent.com",
+    );
+  });
+
+  it("formats ops google status and exposes ops google CLI subcommands + unknown command errors", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ops-google-cli-"));
+    dirs.push(home);
+    const gogDir = join(home, "gogcli");
+    await mkdir(gogDir, { recursive: true });
+    await writeFile(
+      join(gogDir, "credentials.json"),
+      JSON.stringify({ client_id: "111.apps.googleusercontent.com" }),
+    );
+    const env: NodeJS.ProcessEnv = { OPS_HOME: home, GOG_HOME: gogDir };
+
+    const disconnected = formatGoogleStatusReport(env, 1_750_000_000_000, {
+      probeGogAccounts: () => ({
+        installed: true,
+        accounts: [{ email: "demo@example.com", valid: true, services: ["gmail", "drive"] }],
+      }),
+    });
+    assert.match(disconnected.lines.join("\n"), /demo@example\.com \[gmail,drive\]/);
+    assert.match(disconnected.lines.join("\n"), /reused by youtube-login/);
+    assert.match(
+      disconnected.lines.join("\n"),
+      /not connected \(optional; run `ops google youtube-login`\)/,
+    );
+
+    writeYouTubeCredentials(
+      {
+        version: 1,
+        type: "youtube_oauth_desktop",
+        clientId: "111.apps.googleusercontent.com",
+        scopes: [YOUTUBE_DEFAULT_SCOPE],
+        accessToken: "ya29.active",
+        refreshToken: "1//rt",
+        expiresAt: 1_750_003_600_000,
+        updatedAt: 1_750_000_000_000,
+      },
+      env,
+    );
+    const connected = formatGoogleStatusReport(env, 1_750_000_000_000, {
+      probeGogAccounts: () => ({ installed: true, accounts: [] }),
+    });
+    assert.match(connected.lines.join("\n"), /youtube\s+connected \(youtube\.force-ssl/);
+
+    const opsScript = resolve(import.meta.dirname, "..", "scripts", "ops.ts");
+    const runOps = (args: string[]) =>
+      spawnSync(process.execPath, [opsScript, ...args], {
+        encoding: "utf8",
+        env: { ...process.env, OPS_HOME: home, GOG_HOME: gogDir },
+      });
+
+    const help = runOps(["google", "--help"]);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /ops google login/);
+    assert.match(help.stdout, /ops google youtube-login/);
+    assert.match(help.stdout, /ops google status/);
+
+    const statusJson = runOps(["google", "status", "--json"]);
+    assert.equal(statusJson.status, 0);
+    const parsedStatus = JSON.parse(statusJson.stdout) as {
+      gog: { clientFileExists: boolean };
+      youtube: { connected: boolean };
+    };
+    assert.equal(parsedStatus.gog.clientFileExists, true);
+    assert.equal(parsedStatus.youtube.connected, true);
+
+    const badEmail = runOps(["google", "login", "demo-user", "--with-youtube"]);
+    assert.equal(badEmail.status, 64);
+    assert.match(badEmail.stderr, /Invalid Google account email "demo-user"/);
+    assert.match(badEmail.stderr, /demo-user@gmail\.com/);
+
+    const ytFlagWithoutSwitch = runOps(["google", "login", "demo@example.com", "--readonly"]);
+    assert.equal(ytFlagWithoutSwitch.status, 64);
+    assert.match(ytFlagWithoutSwitch.stderr, /require --with-youtube/);
+
+    const unknownTop = runOps(["nonexistent-subcommand"]);
+    assert.equal(unknownTop.status, 64);
+    assert.match(unknownTop.stderr, /Unknown command "nonexistent-subcommand"/);
   });
 });

@@ -1126,8 +1126,8 @@ const provider: Provider = {
   onboarding: {
     whoami: "google_whoami",
     signIn: {
-      command: `gog auth add <you@gmail.com> --services ${AUTH_SERVICES}`,
-      note: "after storing a Desktop OAuth client JSON with `gog auth credentials` (see google-setup)",
+      command: "ops google login <you@gmail.com>",
+      note: `add \`--with-youtube\` to also connect YouTube OAuth (services: ${AUTH_SERVICES}; requires a Desktop OAuth client stored via \`gog auth credentials\`, see google-setup)`,
     },
     skill: "google-setup",
   },

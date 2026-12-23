@@ -81,13 +81,20 @@ describe("guardrail command handling", () => {
     for (const name of ["list_projects", "get_deployment", "create_issue"])
       assert.ok(!EXEC_TOOL.test(name), name);
   });
-  it("asks before reading ~/.ops/msgraph/ secret files while allowing ops msgraph CLI", () => {
+  it("asks before reading ~/.ops/msgraph/ or ~/.ops/google/ secret files while allowing ops CLIs", () => {
     assert.equal(decide("cat ~/.ops/msgraph/connections.json"), "ask");
     assert.equal(decide("Get-Content $HOME/.ops/msgraph/connections.json"), "ask");
     assert.equal(decide(String.raw`type C:\Users\demo\.ops\msgraph\connections.json`), "ask");
     assert.equal(decide("Copy-Item ~/.ops/msgraph/connections.json /tmp/out.json"), "ask");
+    assert.equal(decide("cat ~/.ops/google/youtube/credentials.json"), "ask");
+    assert.equal(
+      decide(String.raw`type C:\Users\demo\.ops\google\youtube\credentials.json`),
+      "ask",
+    );
     assert.equal(decide("ops msgraph status"), "allow");
     assert.equal(decide("ops msgraph login --no-open"), "allow");
+    assert.equal(decide("ops google status"), "allow");
+    assert.equal(decide("ops google youtube-login --no-open"), "allow");
   });
 });
 
