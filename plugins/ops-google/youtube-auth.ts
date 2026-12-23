@@ -109,6 +109,10 @@ export function youtubeCredentialsPath(env: NodeJS.ProcessEnv = process.env): st
   return join(youtubeCredentialsDir(env), "credentials.json");
 }
 
+export function youtubeClientPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(youtubeCredentialsDir(env), "client.json");
+}
+
 /**
  * Locate gogcli's stored Desktop OAuth client (`credentials.json`) for the active OS.
  * Returns null when called with a minimal isolated env that sets no home/config directory.
@@ -237,6 +241,104 @@ export function readDesktopClientFile(filePath: string): DesktopOAuthClient {
   return parseDesktopClientJson(readFileSync(filePath, "utf8"));
 }
 
+export function writeYouTubeClient(
+  client: DesktopOAuthClient,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const filePath = youtubeClientPath(env);
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = join(dir, `.client.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  const payload = {
+    installed: {
+      client_id: client.clientId,
+      ...(client.clientSecret ? { client_secret: client.clientSecret } : {}),
+    },
+  };
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, filePath);
+    chmodSync(filePath, 0o600);
+    return filePath;
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      /* best-effort temp cleanup */
+    }
+    throw err;
+  }
+}
+
+export type StoredYouTubeClientResolution =
+  | {
+      client: DesktopOAuthClient;
+      source: "ops_client" | "ops_credentials" | "gogcli";
+      path: string;
+    }
+  | {
+      client: null;
+      gogKeyringOnlyPath?: string;
+    };
+
+/**
+ * Resolve a reusable Desktop OAuth client that includes `client_secret` (required by
+ * Google's token endpoint for Desktop apps). Checks `~/.ops/google/youtube/client.json`,
+ * existing `~/.ops/google/youtube/credentials.json`, and `gogcli/credentials.json`
+ * (skipping keyring-only `gogcli` files that omit `client_secret`).
+ */
+export function resolveStoredYouTubeClient(
+  env: NodeJS.ProcessEnv = process.env,
+  osPlatform: NodeJS.Platform = platform(),
+): StoredYouTubeClientResolution {
+  const opsClientPath = youtubeClientPath(env);
+  if (existsSync(opsClientPath)) {
+    try {
+      const client = readDesktopClientFile(opsClientPath);
+      if (client.clientSecret) {
+        return { client, source: "ops_client", path: opsClientPath };
+      }
+    } catch {
+      /* ignore malformed cached client; caller will prompt for --client-file */
+    }
+  }
+
+  try {
+    const existingCreds = readYouTubeCredentials(env);
+    if (existingCreds?.clientId && existingCreds.clientSecret) {
+      return {
+        client: {
+          clientId: existingCreds.clientId,
+          clientSecret: existingCreds.clientSecret,
+        },
+        source: "ops_credentials",
+        path: youtubeCredentialsPath(env),
+      };
+    }
+  } catch {
+    /* ignore corrupt credentials store */
+  }
+
+  const gogPath = defaultGogClientPath(env, osPlatform);
+  if (gogPath && existsSync(gogPath)) {
+    try {
+      const client = readDesktopClientFile(gogPath);
+      if (client.clientSecret) {
+        return { client, source: "gogcli", path: gogPath };
+      }
+      return { client: null, gogKeyringOnlyPath: gogPath };
+    } catch {
+      /* ignore unreadable gogcli file */
+    }
+  }
+
+  return { client: null };
+}
+
 export function readYouTubeCredentials(
   env: NodeJS.ProcessEnv = process.env,
 ): YouTubeCredentials | null {
@@ -350,6 +452,7 @@ export function buildYouTubeAuthorizeUrl(params: {
 export async function startLoopbackCallbackServer(options: {
   expectedState: string;
   timeoutMs?: number;
+  onCode?: (code: string) => Promise<void>;
 }): Promise<LoopbackCallbackServer> {
   const timeoutMs = options.timeoutMs ?? 300_000;
   let settled = false;
@@ -368,13 +471,17 @@ export async function startLoopbackCallbackServer(options: {
     res: import("node:http").ServerResponse,
     status: number,
     html: string,
+    onDone?: () => void,
   ): void => {
-    if (res.writableEnded) return;
+    if (res.writableEnded) {
+      onDone?.();
+      return;
+    }
     res.statusCode = status;
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Type", "text/html; charset=utf-8");
-    res.end(html);
+    res.end(html, () => onDone?.());
   };
 
   const server = createServer((req, res) => {
@@ -422,8 +529,8 @@ export async function startLoopbackCallbackServer(options: {
         res,
         200,
         `<html><body><p>YouTube sign-in failed.</p><p>${safeMsg}</p></body></html>`,
+        () => rejectCode(new Error(errorDescription || error)),
       );
-      rejectCode(new Error(errorDescription || error));
       return;
     }
 
@@ -435,12 +542,37 @@ export async function startLoopbackCallbackServer(options: {
 
     settled = true;
     if (timer) clearTimeout(timer);
-    sendHtml(
-      res,
-      200,
-      "<html><body><p><b>YouTube authorization succeeded for ops-google.</b></p><p>You can close this window.</p></body></html>",
+
+    if (!options.onCode) {
+      sendHtml(
+        res,
+        200,
+        "<html><body><p><b>YouTube authorization succeeded for ops-google.</b></p><p>You can close this window.</p></body></html>",
+        () => resolveCode(code),
+      );
+      return;
+    }
+
+    void options.onCode(code).then(
+      () => {
+        sendHtml(
+          res,
+          200,
+          "<html><body><p><b>YouTube authorization succeeded for ops-google.</b></p><p>You can close this window.</p></body></html>",
+          () => resolveCode(code),
+        );
+      },
+      (err: unknown) => {
+        const failure = err instanceof Error ? err : new Error(String(err));
+        const safeMsg = escapeHtml(redact(failure.message));
+        sendHtml(
+          res,
+          500,
+          `<html><body><p><b>YouTube sign-in failed.</b></p><p>${safeMsg}</p><p>Check your terminal for details.</p></body></html>`,
+          () => rejectCode(failure),
+        );
+      },
     );
-    resolveCode(code);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -568,60 +700,70 @@ export async function loginYouTubeDesktop(options: {
   const nowMs = options.nowMs ?? (() => Date.now());
   const scopes = validateYouTubeScopes(options.scopes ?? [YOUTUBE_DEFAULT_SCOPE]);
   const pkce = createPkceChallenge();
+  let redirectUri = "";
+  let summary: YouTubeLoginSummary | undefined;
+
   const server = await startLoopbackCallbackServer({
     expectedState: pkce.state,
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    onCode: async (code) => {
+      const token = await exchangeYouTubeCode({
+        clientId: options.client.clientId,
+        ...(options.client.clientSecret ? { clientSecret: options.client.clientSecret } : {}),
+        code,
+        redirectUri,
+        codeVerifier: pkce.codeVerifier,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      });
+      const accessToken = token.access_token?.trim();
+      const refreshToken = token.refresh_token?.trim() ?? "";
+      if (!accessToken) {
+        throw new ToolError("Google OAuth token response did not include an access_token.");
+      }
+      if (!refreshToken) {
+        throw new ToolError(
+          "Google OAuth did not return a refresh_token. Revoke prior consent for this app at https://myaccount.google.com/permissions and run YouTube login again.",
+        );
+      }
+      const now = nowMs();
+      const expiresIn = finiteNumber(token.expires_in, 3600);
+      const grantedScopes = token.scope ? token.scope.split(/\s+/).filter(Boolean) : [...scopes];
+      const creds: YouTubeCredentials = {
+        version: 1,
+        type: "youtube_oauth_desktop",
+        clientId: options.client.clientId,
+        ...(options.client.clientSecret ? { clientSecret: options.client.clientSecret } : {}),
+        scopes: grantedScopes,
+        accessToken,
+        refreshToken,
+        expiresAt: now + Math.max(60, expiresIn) * 1000,
+        updatedAt: now,
+      };
+      const storePath = writeYouTubeCredentials(creds, env);
+      summary = {
+        storePath,
+        scopes: creds.scopes,
+        expiresAt: new Date(creds.expiresAt).toISOString(),
+        hasRefreshToken: true,
+      };
+    },
   });
+  redirectUri = server.redirectUri;
 
   try {
     const authUrl = buildYouTubeAuthorizeUrl({
       clientId: options.client.clientId,
-      redirectUri: server.redirectUri,
+      redirectUri,
       codeChallenge: pkce.codeChallenge,
       state: pkce.state,
       scopes,
     });
     await options.onAuthorizeUrl(authUrl);
-    const code = await server.waitForCode();
-    const token = await exchangeYouTubeCode({
-      clientId: options.client.clientId,
-      ...(options.client.clientSecret ? { clientSecret: options.client.clientSecret } : {}),
-      code,
-      redirectUri: server.redirectUri,
-      codeVerifier: pkce.codeVerifier,
-      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-    });
-    const accessToken = token.access_token?.trim();
-    const refreshToken = token.refresh_token?.trim() ?? "";
-    if (!accessToken) {
-      throw new ToolError("Google OAuth token response did not include an access_token.");
+    await server.waitForCode();
+    if (!summary) {
+      throw new ToolError("YouTube OAuth login did not complete.");
     }
-    if (!refreshToken) {
-      throw new ToolError(
-        "Google OAuth did not return a refresh_token. Revoke prior consent for this app at https://myaccount.google.com/permissions and run YouTube login again.",
-      );
-    }
-    const now = nowMs();
-    const expiresIn = finiteNumber(token.expires_in, 3600);
-    const grantedScopes = token.scope ? token.scope.split(/\s+/).filter(Boolean) : [...scopes];
-    const creds: YouTubeCredentials = {
-      version: 1,
-      type: "youtube_oauth_desktop",
-      clientId: options.client.clientId,
-      ...(options.client.clientSecret ? { clientSecret: options.client.clientSecret } : {}),
-      scopes: grantedScopes,
-      accessToken,
-      refreshToken,
-      expiresAt: now + Math.max(60, expiresIn) * 1000,
-      updatedAt: now,
-    };
-    const storePath = writeYouTubeCredentials(creds, env);
-    return {
-      storePath,
-      scopes: creds.scopes,
-      expiresAt: new Date(creds.expiresAt).toISOString(),
-      hasRefreshToken: true,
-    };
+    return summary;
   } finally {
     await server.close();
   }

@@ -5,15 +5,17 @@
  * credentials in ~/.ops/google/youtube/credentials.json (mode 0600).
  */
 import { spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { platform } from "node:os";
 import { pathToFileURL } from "node:url";
 import {
-  defaultGogClientPath,
+  type DesktopOAuthClient,
   type FetchLike,
   loginYouTubeDesktop,
   readDesktopClientFile,
+  resolveStoredYouTubeClient,
   validateYouTubeScopes,
+  writeYouTubeClient,
   YOUTUBE_DEFAULT_SCOPE,
   YOUTUBE_READONLY_SCOPE,
 } from "./youtube-auth.ts";
@@ -26,11 +28,12 @@ Signs in to YouTube using a pure-Node OAuth 2.0 desktop loopback PKCE flow with
 least-privilege YouTube-only scopes (no gcloud CLI and no cloud-platform scope)
 and stores tokens in ~/.ops/google/youtube/credentials.json (mode 0600).
 
-When --client-file is omitted, reuses gogcli's stored Desktop OAuth client
-(credentials.json) if present.
+Pass --client-file <path-to-client_secret_*.json> once to cache the Desktop OAuth
+client in ~/.ops/google/youtube/client.json (mode 0600). Future runs reuse that
+saved client (or gogcli's credentials.json when it includes client_secret).
 
 Options:
-  --client-file <path>   Path to Google Cloud Desktop app OAuth client JSON (optional if gogcli credentials.json exists).
+  --client-file <path>   Path to Google Cloud Desktop app OAuth client JSON (saved once to ~/.ops/google/youtube/client.json).
   --readonly             Request youtube.readonly scope instead of youtube.force-ssl.
   --scopes <csv>         Comma-separated YouTube scopes (allowlisted YouTube scopes only).
   --timeoutSec <n>       Timeout in seconds (default ${DEFAULT_TIMEOUT_SEC}).
@@ -176,26 +179,51 @@ export async function runYouTubeLogin(
     return 0;
   }
 
-  let clientFile = opts.clientFile;
-  if (!clientFile) {
-    const gogClient = defaultGogClientPath(env);
-    if (gogClient && existsSync(gogClient)) {
-      clientFile = gogClient;
-      stderr(`Reusing Desktop OAuth client from gogcli (${gogClient}).`);
+  let client: DesktopOAuthClient;
+  let shouldPersistClient = false;
+
+  if (opts.clientFile) {
+    try {
+      client = readDesktopClientFile(opts.clientFile);
+    } catch (err) {
+      stderr(err instanceof Error ? err.message : String(err));
+      return 1;
     }
-  }
-  if (!clientFile) {
-    stderr(
-      "Missing Desktop OAuth client JSON. Pass --client-file <path> or store one first with `gog auth credentials <path>` (see google-setup).",
-    );
-    return 2;
+    if (!client.clientSecret) {
+      stderr(
+        `Google Desktop OAuth client JSON (${opts.clientFile}) is missing client_secret. Google's token endpoint requires client_secret for Desktop app clients — pass the downloaded client_secret_*.json from Google Cloud Console (not a keyring-only gogcli credentials.json).`,
+      );
+      return 2;
+    }
+    shouldPersistClient = true;
+  } else {
+    const resolved = resolveStoredYouTubeClient(env);
+    if (!resolved.client) {
+      if (resolved.gogKeyringOnlyPath) {
+        stderr(
+          `Found gogcli's credentials.json (${resolved.gogKeyringOnlyPath}), but gogcli stores client_secret in the OS keyring rather than in that file, and Google's token endpoint requires client_secret for Desktop OAuth clients. Run \`ops google youtube-login --client-file <path-to-client_secret_*.json>\` once (it will be saved to ~/.ops/google/youtube/client.json at mode 0600 for future runs).`,
+        );
+      } else {
+        stderr(
+          "Missing Desktop OAuth client JSON. Run `ops google youtube-login --client-file <path-to-client_secret_*.json>` once (it will be saved to ~/.ops/google/youtube/client.json at mode 0600 for future runs; see google-setup).",
+        );
+      }
+      return 2;
+    }
+    client = resolved.client;
+    const label =
+      resolved.source === "ops_client"
+        ? "saved YouTube OAuth client"
+        : resolved.source === "ops_credentials"
+          ? "existing YouTube credentials"
+          : "gogcli";
+    stderr(`Reusing Desktop OAuth client from ${label} (${resolved.path}).`);
   }
 
   const openBrowser = deps.openBrowser ?? defaultOpenBrowser;
   const shouldOpen = opts.openBrowser && env.OPS_GOOGLE_NO_OPEN !== "1";
 
   try {
-    const client = readDesktopClientFile(clientFile);
     const summary = await loginYouTubeDesktop({
       client,
       scopes: opts.scopes,
@@ -211,6 +239,10 @@ export async function runYouTubeLogin(
         if (shouldOpen) openBrowser(authUrl);
       },
     });
+    if (shouldPersistClient) {
+      const cachedPath = writeYouTubeClient(client, env);
+      stderr(`Saved Desktop OAuth client to ${cachedPath} (mode 0600) for future runs.`);
+    }
     stderr(
       `YouTube OAuth authorized (scopes: ${summary.scopes.join(", ")}). Stored in ${summary.storePath} (mode 0600).`,
     );
