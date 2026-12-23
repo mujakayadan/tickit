@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Linked worktrees for concurrent agents on any local git repo (defaulting to CWD repo, or suite root).
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -42,11 +42,19 @@ function toFsLongPath(absPath: string): string {
 
 function normalizePathKey(p: string): string {
   const resolved = resolve(p);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  let canonical = resolved;
+  if (existsSync(resolved)) {
+    try {
+      canonical = realpathSync.native(resolved);
+    } catch {
+      canonical = resolved;
+    }
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 function isStrictlyInside(candidate: string, parent: string): boolean {
-  const rel = relative(resolve(parent), resolve(candidate));
+  const rel = relative(normalizePathKey(parent), normalizePathKey(candidate));
   return Boolean(rel && !rel.startsWith("..") && !isAbsolute(rel));
 }
 
