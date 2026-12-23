@@ -1,7 +1,7 @@
 {
   "version": 1,
   "name": "tickit",
-  "generatedAt": "2026-12-22T22:31:28.312Z",
+  "generatedAt": "2026-12-23T00:12:35.614Z",
   "packages": {
     "ops-architecture": [
       {
@@ -637,7 +637,7 @@
           "type": "local",
           "path": "../plugins/ops-research"
         },
-        "integrity": "sha256-c7298b4b44b7ebb83fd337917a9f138e5229b228d039b96eb2f3211b84225aa4",
+        "integrity": "sha256-6e710ba2f2d8207ed0d244ec45234be40bbd8d7669f8c2bdf0fa766705cd3abd",
         "dependencies": {
           "ops-core": "^1.13.0"
         },
@@ -650,7 +650,7 @@
         "provides": {
           "mcpServers": ["ops-research-read", "ops-research-write"],
           "hookEvents": ["beforeMcp"],
-          "skills": ["research-paper-publisher", "research-workflow"],
+          "skills": ["portfolio-marketing", "research-paper-publisher", "research-workflow"],
           "rules": [],
           "agents": []
         }
