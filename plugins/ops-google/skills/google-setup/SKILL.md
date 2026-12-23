@@ -52,14 +52,16 @@ Then run `ops google status` or call `google_whoami` to confirm. Add another mai
 
 Enable **YouTube Data API v3** on the same Google Cloud project you created in step 2 (or another Google Cloud project you control with a **Desktop app** OAuth client JSON). Keep client JSON files outside repositories.
 
-Run `ops google youtube-login` in your own terminal (or pass `--with-youtube` to `ops google login`). It binds a loopback callback on `127.0.0.1`, automatically reuses `gogcli`'s stored Desktop OAuth client (`credentials.json`) when `--client-file` is omitted, requests only least-privilege YouTube scope (`https://www.googleapis.com/auth/youtube.force-ssl` by default, or pass `--readonly` for `youtube.readonly`; never `cloud-platform`), and stores tokens in `~/.ops/google/youtube/credentials.json` (mode `0600`, or `$OPS_HOME/google/youtube/credentials.json`).
+Run `ops google youtube-login` in your own terminal (or pass `--with-youtube` to `ops google login`). It binds a loopback callback on `127.0.0.1`, requests only least-privilege YouTube scope (`https://www.googleapis.com/auth/youtube.force-ssl` by default, or pass `--readonly` for `youtube.readonly`; never `cloud-platform`), awaits token exchange before reporting success in the browser, and stores tokens in `~/.ops/google/youtube/credentials.json` (mode `0600`, or `$OPS_HOME/google/youtube/credentials.json`).
+
+Google's token endpoint requires `client_secret` for Desktop OAuth clients, and `gogcli` stores `client_secret` in the OS keyring by default rather than in `gogcli/credentials.json`. Pass `--client-file` once with your downloaded Google Cloud Desktop OAuth JSON — `ops google youtube-login` caches it in `~/.ops/google/youtube/client.json` (mode `0600`) so subsequent runs need no `--client-file` (it also reuses `gogcli/credentials.json` automatically if `client_secret` is stored there):
 
 ```powershell
-# Reuses gogcli's stored Desktop OAuth client automatically:
-ops google youtube-login
+# First time (caches client to ~/.ops/google/youtube/client.json at mode 0600):
+ops google youtube-login --client-file "C:/private/client_secret_....json"
 
-# Or pass a separate Google Cloud Desktop OAuth client JSON explicitly:
-ops google youtube-login --client-file "C:/private/youtube-client.json"
+# Subsequent runs reuse the cached client automatically:
+ops google youtube-login
 ```
 
 Pass `--no-open` (or set `OPS_GOOGLE_NO_OPEN=1`) to print `OPS_GOOGLE_YOUTUBE_AUTH_URL=...` without opening the OS browser automatically. This dedicated connection is independent of the gog mailbox (because `gog` only supports read-only YouTube commands, not video/caption uploads or visibility updates) and does not require the Google Cloud CLI (`gcloud`). Access tokens refresh directly against `https://oauth2.googleapis.com/token`. Never paste authorization URLs, codes, `client_secret` JSON, or tokens into chat.

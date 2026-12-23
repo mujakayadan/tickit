@@ -27,7 +27,7 @@ Every supported harness keeps local sessions tied to the workspace folder opened
 
 ### Google (`ops-google`)
 
-`ops-google` acts on Gmail, Google Calendar, contacts (People), Meet, and Drive via [gog](https://gogcli.sh/) (`gog`). Optional YouTube releases use a dedicated pure-Node OAuth 2.0 desktop loopback PKCE flow (`ops google youtube-login`, least-privilege YouTube scopes only, automatically reusing `gogcli`'s stored Desktop OAuth client when present, stored in `~/.ops/google/youtube/credentials.json` at mode `0600`) and the YouTube Data API v3.
+`ops-google` acts on Gmail, Google Calendar, contacts (People), Meet, and Drive via [gog](https://gogcli.sh/) (`gog`). Optional YouTube releases use a dedicated pure-Node OAuth 2.0 desktop loopback PKCE flow (`ops google youtube-login`, least-privilege YouTube scopes only, caching the Desktop OAuth client in `~/.ops/google/youtube/client.json` and tokens in `~/.ops/google/youtube/credentials.json` at mode `0600`) and the YouTube Data API v3.
 - **Read:** identity and auth list, Gmail search/get/labels, contacts search, calendars, events, free/busy, Meet space get/history/participants, Drive list/search/get/tree.
 - **Write (always approved):** send, draft, reply, forward, trash, archive, and mark mail; create, update, respond to, and delete events; create/update/end Meet spaces; create Drive folders, share, and trash files.
 - **Accounts:** `gog auth credentials`, then `ops google login you@example.com` (add `--with-youtube` to also authorize YouTube OAuth in one flow, or run `ops google youtube-login` standalone) and `ops google status` to inspect Workspace + YouTube readiness. `providers.google.account` or the `account` parameter selects a mailbox.
