@@ -256,7 +256,7 @@ const tools = [
     title: "Reply in an Inhouse thread",
     tier: "write",
     description:
-      "Post a user message into an Inhouse thread (from inhouse_thread_create or inhouse_thread_list) using the SPA websocket frame (chat/add-message). Optional storageIds from inhouse_upload attach on that message. Do not invent letter or email text — send facts only; then poll with inhouse_thread_wait. Confirm the thread id and a short summary of the reply with the user before calling.",
+      "Post a user message into an Inhouse thread (from inhouse_thread_create or inhouse_thread_list) using the SPA websocket two-step flow (`chat/add-message` followed by `chat/trigger-ai-response` with the saved message id). Optional storageIds from inhouse_upload attach on that message. Do not invent letter or email text — send facts only; then poll with inhouse_thread_wait. Confirm the thread id and a short summary of the reply with the user before calling.",
     input: obj(
       {
         threadId: THREAD_ID,

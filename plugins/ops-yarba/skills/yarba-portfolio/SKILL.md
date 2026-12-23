@@ -11,7 +11,7 @@ The published portfolio is the biography. `ops-memory` is for coding decisions a
 
 ## Auth and endpoint
 
-- **Token:** set `YARBA_AGENT_TOKEN` in the environment, or write the token to `~/.ops/yarba.token` (mode `0600`). The token file is read on every call, so updates take effect immediately without restarting the harness or read hub. When both are set, `YARBA_AGENT_TOKEN` takes precedence. Never ask the user to paste a token into chat.
+- **Token:** set `YARBA_AGENT_TOKEN` in the environment, write the raw token to `~/.ops/yarba.token` (mode `0600`), or inject `YARBA_AGENT_TOKEN=...` into `~/.ops/yarba.env` (for zero-knowledge provisioning via `bitwarden_inject_env`). Token files are read on every call, so updates take effect immediately without restarting the harness or read hub. Precedence: `YARBA_AGENT_TOKEN` env var → `~/.ops/yarba.token` → `~/.ops/yarba.env`. Never ask the user to paste a token into chat.
 - **Endpoint:** defaults to `https://api.yarba.app/mcp`. `YARBA_API_URL` overrides it (any base URL such as `https://api.yarba.app` normalizes to `/mcp`) and must use `https:`, or `http:` on `localhost`/`127.0.0.1`, with no embedded credentials.
 - **Scopes:** each remote tool requires its matching YARBA Agent Token scope:
   - `profiles:read` — `yarba_portfolio`

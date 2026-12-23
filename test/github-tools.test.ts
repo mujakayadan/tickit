@@ -602,3 +602,66 @@ describe("github_pr_close", () => {
     );
   });
 });
+
+describe("github_branch_create (RPT-0052)", () => {
+  it("creates a missing dev branch from main or commit SHA without changing protection, and is idempotent", async () => {
+    const tool = findTool("github_branch_create");
+    const calls: Array<{ args: string[]; input?: string | undefined }> = [];
+    let devExists = false;
+    const mainSha = "a".repeat(40);
+    const cli = (async (args: string[], opts?: { input?: string }) => {
+      calls.push({ args, input: opts?.input });
+      const joined = args.join(" ");
+      if (joined.includes("git/ref/heads/dev")) {
+        if (!devExists) throw new Error("gh exited with code 1: 404 Not Found");
+        return mainSha;
+      }
+      if (joined.includes("git/ref/heads/main")) return mainSha;
+      if (joined.includes("git/commits/")) return "b".repeat(40);
+      if (joined.includes("git/refs")) {
+        devExists = true;
+        return { ref: "refs/heads/dev", object: { sha: mainSha } };
+      }
+      throw new Error(`Unexpected gh args: ${joined}`);
+    }) as unknown as Cli;
+
+    const created = await tool.run({ repo: "acme/app", branch: "dev", from: "main" }, {
+      cli,
+    } as unknown as ToolContext);
+    assert.deepEqual(created, {
+      created: true,
+      alreadyExists: false,
+      repo: "acme/app",
+      branch: "dev",
+      from: "main",
+      sha: mainSha,
+    });
+    const postCall = calls.find((c) => c.args.some((a) => a.includes("git/refs")));
+    assert.deepEqual(JSON.parse(postCall?.input ?? "{}"), {
+      ref: "refs/heads/dev",
+      sha: mainSha,
+    });
+
+    // Idempotent when branch already exists
+    const existing = await tool.run({ repo: "acme/app", branch: "dev", from: "main" }, {
+      cli,
+    } as unknown as ToolContext);
+    assert.deepEqual(existing, {
+      created: false,
+      alreadyExists: true,
+      repo: "acme/app",
+      branch: "dev",
+      from: "main",
+      sha: mainSha,
+    });
+
+    // Rejects invalid branch names
+    await assert.rejects(
+      async () =>
+        tool.run({ repo: "acme/app", branch: "dev..bad", from: "main" }, {
+          cli,
+        } as unknown as ToolContext),
+      /Invalid branch name/,
+    );
+  });
+});
