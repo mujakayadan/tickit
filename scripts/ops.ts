@@ -24,6 +24,7 @@ import {
 import {
   defaultGogClientPath,
   getYouTubeAuthStatus,
+  resolveStoredYouTubeClient,
   youtubeCredentialsPath,
 } from "../plugins/ops-google/youtube-auth.ts";
 import { runYouTubeLogin } from "../plugins/ops-google/youtube-login.ts";
@@ -556,6 +557,7 @@ export function formatGoogleStatusReport(
   const gogProbe = (deps.probeGogAccounts ?? defaultProbeGogAccounts)();
   const clientFilePath = defaultGogClientPath(env);
   const clientFileExists = Boolean(clientFilePath && existsSync(clientFilePath));
+  const resolvedYtClient = resolveStoredYouTubeClient(env);
 
   let ytStatus: ReturnType<typeof getYouTubeAuthStatus> | null = null;
   let ytError: string | undefined;
@@ -582,11 +584,23 @@ export function formatGoogleStatusReport(
     lines.push(`workspace  ${summary}`);
   }
 
-  lines.push(
-    clientFileExists && clientFilePath
-      ? `client     ${clientFilePath} (reused by youtube-login)`
-      : `client     not found${clientFilePath ? ` (${clientFilePath})` : ""}; store with \`gog auth credentials <path>\``,
-  );
+  if (resolvedYtClient.client) {
+    const sourceLabel =
+      resolvedYtClient.source === "ops_client"
+        ? "saved for youtube-login"
+        : resolvedYtClient.source === "ops_credentials"
+          ? "reused from youtube credentials"
+          : "reused by youtube-login";
+    lines.push(`yt-client  ${resolvedYtClient.path} (${sourceLabel})`);
+  } else if (resolvedYtClient.gogKeyringOnlyPath) {
+    lines.push(
+      `yt-client  gogcli stores client_secret in OS keyring (${resolvedYtClient.gogKeyringOnlyPath}); pass --client-file <client_secret_*.json> once to \`ops google youtube-login\``,
+    );
+  } else {
+    lines.push(
+      "yt-client  not configured; pass --client-file <client_secret_*.json> once to `ops google youtube-login`",
+    );
+  }
 
   if (ytError) {
     lines.push(`youtube    invalid (${ytError})`);
@@ -614,7 +628,14 @@ export function formatGoogleStatusReport(
       ...(gogProbe.error ? { error: gogProbe.error } : {}),
     },
     youtube: ytStatus
-      ? { ...ytStatus }
+      ? {
+          ...ytStatus,
+          clientSource: resolvedYtClient.client ? resolvedYtClient.source : null,
+          clientPath: resolvedYtClient.client ? resolvedYtClient.path : null,
+          gogClientKeyringOnly: Boolean(
+            !resolvedYtClient.client && resolvedYtClient.gogKeyringOnlyPath,
+          ),
+        }
       : {
           connected: false,
           credentialsPath: youtubeCredentialsPath(env),
@@ -623,6 +644,11 @@ export function formatGoogleStatusReport(
           canRead: false,
           canUpload: false,
           publicApiKeyConfigured: Boolean(env.YOUTUBE_API_KEY?.trim()),
+          clientSource: resolvedYtClient.client ? resolvedYtClient.source : null,
+          clientPath: resolvedYtClient.client ? resolvedYtClient.path : null,
+          gogClientKeyringOnly: Boolean(
+            !resolvedYtClient.client && resolvedYtClient.gogKeyringOnlyPath,
+          ),
           ...(ytError ? { error: ytError } : {}),
         },
   };

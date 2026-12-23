@@ -34,6 +34,7 @@ import {
   writeYouTubeCredentials,
   YOUTUBE_DEFAULT_SCOPE,
   YOUTUBE_READONLY_SCOPE,
+  youtubeClientPath,
   youtubeCredentialsPath,
 } from "../plugins/ops-google/youtube-auth.ts";
 import {
@@ -948,7 +949,129 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
     assert.equal(handleResult.handle, "@demo_handle");
   });
 
-  it("auto-reuses gogcli flat credentials.json in runYouTubeLogin when --client-file is omitted", async () => {
+  it("returns HTTP 500 failure HTML to the browser when token exchange fails instead of reporting success", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ops-yt-cb-fail-"));
+    dirs.push(home);
+    const env: NodeJS.ProcessEnv = { OPS_HOME: home };
+    let callbackResponse: { status: number; body: string } | undefined;
+
+    await assert.rejects(
+      () =>
+        loginYouTubeDesktop({
+          client: {
+            clientId: "123.apps.googleusercontent.com",
+            clientSecret: "GOCSPX-super-secret-value",
+          },
+          env,
+          timeoutMs: 5000,
+          fetchImpl: async () =>
+            tokenJsonResponse(
+              {
+                error: "invalid_request",
+                error_description: "client_secret is missing for GOCSPX-super-secret-value",
+              },
+              400,
+            ),
+          onAuthorizeUrl: (authUrl) => {
+            const parsed = new URL(authUrl);
+            const redirectUri = parsed.searchParams.get("redirect_uri") ?? "";
+            const state = parsed.searchParams.get("state") ?? "";
+            void fetch(`${redirectUri}/?code=yt-fail-code&state=${encodeURIComponent(state)}`).then(
+              async (res) => {
+                callbackResponse = { status: res.status, body: await res.text() };
+              },
+            );
+          },
+        }),
+      (err: unknown) => err instanceof ToolError && err.message.includes("invalid_request"),
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(callbackResponse);
+    assert.equal(callbackResponse.status, 500);
+    assert.match(callbackResponse.body, /YouTube sign-in failed/);
+    assert.equal(callbackResponse.body.includes("succeeded"), false);
+    assert.equal(callbackResponse.body.includes("GOCSPX-super-secret-value"), false);
+  });
+
+  it("rejects keyring-only gogcli credentials.json before opening browser and caches --client-file once for future runs", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ops-yt-cache-"));
+    dirs.push(home);
+    const gogDir = join(home, "gogcli");
+    await mkdir(gogDir, { recursive: true });
+    // Default gogcli stores only client_id in credentials.json (client_secret lives in OS keyring)
+    await writeFile(
+      join(gogDir, "credentials.json"),
+      JSON.stringify({ client_id: "777777.apps.googleusercontent.com" }),
+    );
+
+    let opened = false;
+    const keyringErrs: string[] = [];
+    const keyringExit = await runYouTubeLogin(["--timeoutSec", "5"], {
+      env: { OPS_HOME: home, GOG_HOME: gogDir },
+      openBrowser: () => {
+        opened = true;
+      },
+      stdout: () => {},
+      stderr: (l) => keyringErrs.push(l),
+    });
+    assert.equal(keyringExit, 2);
+    assert.equal(opened, false);
+    assert.match(keyringErrs.join("\n"), /OS keyring/);
+    assert.match(keyringErrs.join("\n"), /--client-file/);
+
+    // First run with explicit --client-file caches ~/.ops/google/youtube/client.json (mode 0600)
+    const fullClient = await asset(
+      "full-desktop-client.json",
+      JSON.stringify({
+        installed: {
+          client_id: "888888.apps.googleusercontent.com",
+          client_secret: "GOCSPX-cached-desktop-secret",
+        },
+      }),
+    );
+    const env: NodeJS.ProcessEnv = { OPS_HOME: home, GOG_HOME: gogDir };
+    const completeCallback = (line: string) => {
+      const m = line.match(/^OPS_GOOGLE_YOUTUBE_AUTH_URL=(.+)$/);
+      if (m?.[1]) {
+        const authUrl = new URL(m[1]);
+        const redirectUri = authUrl.searchParams.get("redirect_uri") ?? "";
+        const state = authUrl.searchParams.get("state") ?? "";
+        void fetch(`${redirectUri}/?code=cached-code&state=${encodeURIComponent(state)}`);
+      }
+    };
+    const tokenMock: FetchLike = async (_url, init) => {
+      const params = new URLSearchParams(String(init?.body ?? ""));
+      assert.equal(params.get("client_id"), "888888.apps.googleusercontent.com");
+      assert.equal(params.get("client_secret"), "GOCSPX-cached-desktop-secret");
+      return tokenJsonResponse({
+        access_token: "ya29.cached-access",
+        refresh_token: "1//cached-refresh",
+        expires_in: 3600,
+        scope: YOUTUBE_DEFAULT_SCOPE,
+      });
+    };
+
+    const firstExit = await runYouTubeLogin(
+      ["--client-file", fullClient, "--no-open", "--timeoutSec", "5"],
+      { env, fetchImpl: tokenMock, stdout: completeCallback, stderr: () => {} },
+    );
+    assert.equal(firstExit, 0);
+    assert.ok(existsSync(youtubeClientPath(env)));
+
+    // Second run with NO --client-file reuses ~/.ops/google/youtube/client.json automatically
+    const secondStderr: string[] = [];
+    const secondExit = await runYouTubeLogin(["--no-open", "--timeoutSec", "5"], {
+      env,
+      fetchImpl: tokenMock,
+      stdout: completeCallback,
+      stderr: (l) => secondStderr.push(l),
+    });
+    assert.equal(secondExit, 0);
+    assert.match(secondStderr.join("\n"), /saved YouTube OAuth client/);
+  });
+
+  it("auto-reuses gogcli flat credentials.json in runYouTubeLogin when client_secret is present", async () => {
     const home = await mkdtemp(join(tmpdir(), "ops-yt-gog-reuse-"));
     dirs.push(home);
     const gogDir = join(home, "gogcli");
@@ -1014,10 +1137,14 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
       }),
     });
     assert.match(disconnected.lines.join("\n"), /demo@example\.com \[gmail,drive\]/);
-    assert.match(disconnected.lines.join("\n"), /reused by youtube-login/);
+    assert.match(disconnected.lines.join("\n"), /OS keyring/);
     assert.match(
       disconnected.lines.join("\n"),
       /not connected \(optional; run `ops google youtube-login`\)/,
+    );
+    assert.equal(
+      (disconnected.json.youtube as { gogClientKeyringOnly: boolean }).gogClientKeyringOnly,
+      true,
     );
 
     writeYouTubeCredentials(
@@ -1025,6 +1152,7 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
         version: 1,
         type: "youtube_oauth_desktop",
         clientId: "111.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-stored-secret",
         scopes: [YOUTUBE_DEFAULT_SCOPE],
         accessToken: "ya29.active",
         refreshToken: "1//rt",
@@ -1037,6 +1165,7 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
       probeGogAccounts: () => ({ installed: true, accounts: [] }),
     });
     assert.match(connected.lines.join("\n"), /youtube\s+connected \(youtube\.force-ssl/);
+    assert.match(connected.lines.join("\n"), /reused from youtube credentials/);
 
     const opsScript = resolve(import.meta.dirname, "..", "scripts", "ops.ts");
     const runOps = (args: string[]) =>
