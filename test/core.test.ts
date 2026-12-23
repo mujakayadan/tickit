@@ -21,7 +21,7 @@ import {
 } from "../packages/core/provider-status.ts";
 import { findSecrets, redact, truncate } from "../packages/core/redact.ts";
 import { validate } from "../packages/core/schema.ts";
-import type { JsonSchema } from "../packages/core/schema-helpers.ts";
+import { isToolError, type JsonSchema } from "../packages/core/schema-helpers.ts";
 import type { Provider, ShellRule } from "../packages/core/types.ts";
 import {
   extractVerificationCodes,
@@ -29,6 +29,7 @@ import {
   extractVerificationLinks,
   matchesSenderDomain,
 } from "../packages/core/verification-mail.ts";
+import { ToolError as PluginCopiedToolError } from "../plugins/ops-google/lib/core/schema-helpers.ts";
 
 describe("redact", () => {
   it("masks provider tokens and keeps surrounding text", () => {
@@ -400,5 +401,39 @@ describe("verification-mail extraction", () => {
     assert.equal(wrongSender.matched, false);
     assert.deepEqual(wrongSender.codes, []);
     assert.deepEqual(wrongSender.links, []);
+  });
+});
+
+describe("cross-module ToolError handling", () => {
+  it("recognizes plugin-copied ToolError instances without prefixing Unexpected error", async () => {
+    const err = new PluginCopiedToolError("YouTube is not connected.");
+    assert.equal(isToolError(err), true);
+
+    const provider: Provider = {
+      id: "crossmod",
+      displayName: "CrossMod",
+      version: "1.0.0",
+      bin: "node",
+      tools: [
+        {
+          name: "crossmod_fail",
+          title: "Fail cleanly",
+          tier: "read",
+          description: "Throws a plugin-copied ToolError.",
+          run: () => {
+            throw new PluginCopiedToolError("Clean expected failure");
+          },
+        },
+      ],
+    };
+    const handle = createHandler(provider, "read");
+    const reply = (await handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "crossmod_fail", arguments: {} },
+    })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    assert.equal(reply.result.isError, true);
+    assert.equal(reply.result.content[0]?.text, "Clean expected failure");
   });
 });

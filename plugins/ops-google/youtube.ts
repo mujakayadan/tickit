@@ -1,21 +1,37 @@
 import { basename } from "node:path";
 import { absPath, checkPath } from "./lib/core/paths.ts";
 import { bool, list, obj, oneOf, str, tool } from "./lib/core/schema-helpers.ts";
-import { youtubeClient } from "./youtube-api.ts";
+import {
+  lookupPublicYouTubeChannel,
+  youtubeChannelReadiness,
+  youtubeClient,
+} from "./youtube-api.ts";
 
 const channelId = str("Exact channel ID returned by google_youtube_channel.", {
   pattern: "^UC[A-Za-z0-9_-]{22}$",
 });
+const handle = str(
+  'Public YouTube @handle for read-only channel discovery without upload authorization (e.g. "@channel").',
+  { pattern: "^@?[A-Za-z0-9._-]{3,30}$" },
+);
 const videoId = str("Video ID on the selected channel.", { pattern: "^[A-Za-z0-9_-]{11}$" });
 const language = str("ISO 639-1 language.", { pattern: "^[a-z]{2}$" });
 export const youtubeTools = [
   tool({
     name: "google_youtube_channel",
-    title: "Identify YouTube channel",
+    title: "Identify YouTube channel or check readiness",
     tier: "read",
     description:
-      "Verify the dedicated YouTube OAuth identity and return its channel ID and title. Independent of the gog mailbox.",
-    run: async () => (await youtubeClient()).channel(),
+      "Check YouTube OAuth readiness and return the authenticated channel (independent of gog), or pass `handle` / `channelId` for public read-only channel discovery without upload authorization.",
+    input: obj({
+      handle,
+      channelId: str(
+        'Public YouTube channel ID ("UC...") for read-only channel discovery without upload authorization.',
+        { pattern: "^UC[A-Za-z0-9_-]{22}$" },
+      ),
+    }),
+    run: async (a) =>
+      a.handle || a.channelId ? lookupPublicYouTubeChannel(a) : youtubeChannelReadiness(),
   }),
   tool({
     name: "google_youtube_status",

@@ -14,10 +14,10 @@ import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveBinary } from "../packages/core/cli.ts";
-import { opsHome } from "../packages/core/config.ts";
-import { SERVE_TOKEN_ENV, serveTokenPath } from "../packages/core/suite.ts";
+import { loadConfig, opsHome } from "../packages/core/config.ts";
+import { ALWAYS_ON, SERVE_TOKEN_ENV, serveTokenPath } from "../packages/core/suite.ts";
 import { REPO_ROOT } from "./lib.ts";
-import { hubListenerPid, stopServer } from "./serve-client.ts";
+import { ensureServer, hubListenerPid, stopServer } from "./serve-client.ts";
 
 export type HarnessTarget =
   | "cursor"
@@ -180,6 +180,174 @@ export function removeTickitMarketplace(existing: unknown, pluginNames: string[]
 const CODEX_AGENT_MARKER = "# managed-by: tickit";
 const CODEX_RULES_START = "<!-- tickit:start -->";
 const CODEX_RULES_END = "<!-- tickit:end -->";
+const CODEX_MCP_START = "# tickit:mcp:start";
+const CODEX_MCP_END = "# tickit:mcp:end";
+
+interface CodexMcpJsonServer {
+  url?: unknown;
+  command?: unknown;
+  args?: unknown;
+  cwd?: unknown;
+  env?: unknown;
+  bearer_token_env_var?: unknown;
+  http_headers?: unknown;
+  env_http_headers?: unknown;
+  enabled?: unknown;
+}
+
+function tomlStr(value: string): string {
+  return JSON.stringify(value);
+}
+
+/** Render a Codex `[mcp_servers.<name>]` TOML block from compiled `.mcp.json` server entries. */
+export function renderCodexMcpBlock(servers: Record<string, CodexMcpJsonServer>): string {
+  const names = Object.keys(servers).sort((a, b) => a.localeCompare(b));
+  const sections: string[] = [];
+  for (const rawName of names) {
+    const entry = servers[rawName];
+    if (!entry) continue;
+    const name = rawName.replaceAll("-", "_");
+    const lines: string[] = [`[mcp_servers.${name}]`];
+    if (typeof entry.url === "string") {
+      lines.push(`url = ${tomlStr(entry.url)}`);
+      if (typeof entry.bearer_token_env_var === "string" && entry.bearer_token_env_var) {
+        lines.push(`bearer_token_env_var = ${tomlStr(entry.bearer_token_env_var)}`);
+      }
+    } else if (typeof entry.command === "string") {
+      lines.push(`command = ${tomlStr(entry.command)}`);
+      if (Array.isArray(entry.args) && entry.args.length > 0) {
+        const strArgs = entry.args.filter((a): a is string => typeof a === "string");
+        if (strArgs.length > 0) {
+          lines.push(`args = [${strArgs.map(tomlStr).join(", ")}]`);
+        }
+      }
+      if (typeof entry.cwd === "string" && entry.cwd) {
+        lines.push(`cwd = ${tomlStr(entry.cwd)}`);
+      }
+    } else {
+      continue;
+    }
+    if (entry.enabled === false) {
+      lines.push("enabled = false");
+    }
+    if (entry.env && typeof entry.env === "object" && !Array.isArray(entry.env)) {
+      const envEntries = Object.entries(entry.env).filter(
+        (pair): pair is [string, string] => typeof pair[1] === "string",
+      );
+      if (envEntries.length > 0) {
+        lines.push("", `[mcp_servers.${name}.env]`);
+        for (const [k, v] of envEntries) lines.push(`${k} = ${tomlStr(v)}`);
+      }
+    }
+    if (
+      entry.http_headers &&
+      typeof entry.http_headers === "object" &&
+      !Array.isArray(entry.http_headers)
+    ) {
+      const headerEntries = Object.entries(entry.http_headers).filter(
+        (pair): pair is [string, string] => typeof pair[1] === "string",
+      );
+      if (headerEntries.length > 0) {
+        lines.push("", `[mcp_servers.${name}.http_headers]`);
+        for (const [k, v] of headerEntries) lines.push(`${k} = ${tomlStr(v)}`);
+      }
+    }
+    if (
+      entry.env_http_headers &&
+      typeof entry.env_http_headers === "object" &&
+      !Array.isArray(entry.env_http_headers)
+    ) {
+      const envHeaderEntries = Object.entries(entry.env_http_headers).filter(
+        (pair): pair is [string, string] => typeof pair[1] === "string",
+      );
+      if (envHeaderEntries.length > 0) {
+        lines.push("", `[mcp_servers.${name}.env_http_headers]`);
+        for (const [k, v] of envHeaderEntries) lines.push(`${k} = ${tomlStr(v)}`);
+      }
+    }
+    sections.push(lines.join("\n"));
+  }
+  return sections.join("\n\n");
+}
+
+/** Merge Tickit's managed MCP server tables into `~/.codex/config.toml` without disturbing user tables. */
+export function mergeCodexConfigToml(existing: string, mcpBlock: string): string {
+  const header = "# Managed by `ops install --to codex`. Do not edit inside this block.";
+  const block = `${CODEX_MCP_START}\n${header}\n\n${mcpBlock.trim()}\n${CODEX_MCP_END}`;
+  const startIdx = existing.indexOf(CODEX_MCP_START);
+  const endIdx = existing.indexOf(CODEX_MCP_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const before = existing.slice(0, startIdx).trimEnd();
+    const after = existing.slice(endIdx + CODEX_MCP_END.length).trimStart();
+    return `${[before, block, after].filter(Boolean).join("\n\n")}\n`;
+  }
+  const trimmed = existing.trimEnd();
+  return trimmed ? `${trimmed}\n\n${block}\n` : `${block}\n`;
+}
+
+/** Remove Tickit's managed MCP server block from `~/.codex/config.toml`. */
+export function stripCodexConfigToml(existing: string): string {
+  const startIdx = existing.indexOf(CODEX_MCP_START);
+  const endIdx = existing.indexOf(CODEX_MCP_END);
+  if (startIdx < 0 || endIdx <= startIdx) return existing;
+  const before = existing.slice(0, startIdx).trimEnd();
+  const after = existing.slice(endIdx + CODEX_MCP_END.length).trimStart();
+  const joined = [before, after].filter(Boolean).join("\n\n");
+  return joined ? `${joined}\n` : "";
+}
+
+/** Sync enabled Tickit `.mcp.json` servers into `~/.codex/config.toml` for Codex desktop discovery. */
+export function syncCodexMcpConfig(
+  outDir: string,
+  home = homedir(),
+  disabledPlugins: readonly string[] = loadConfig({ reload: true }).suite.disabledPlugins,
+): number {
+  const disabled = new Set(disabledPlugins);
+  const servers: Record<string, CodexMcpJsonServer> = {};
+  const pluginNames = readdirSync(outDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  for (const name of pluginNames) {
+    if (!ALWAYS_ON.includes(name) && disabled.has(name)) continue;
+    const mcpPath = join(outDir, name, ".mcp.json");
+    if (!existsSync(mcpPath)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(mcpPath, "utf8")) as {
+        mcpServers?: Record<string, CodexMcpJsonServer>;
+      };
+      if (!parsed.mcpServers || typeof parsed.mcpServers !== "object") continue;
+      for (const [serverName, entry] of Object.entries(parsed.mcpServers)) {
+        if (!entry || typeof entry !== "object") continue;
+        servers[serverName] = entry;
+      }
+    } catch {
+      // Skip malformed bundle .mcp.json.
+    }
+  }
+  const count = Object.keys(servers).length;
+  if (count === 0) return 0;
+  const codexDir = join(home, ".codex");
+  const configPath = join(codexDir, "config.toml");
+  mkdirSync(codexDir, { recursive: true });
+  const existing = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+  const merged = mergeCodexConfigToml(existing, renderCodexMcpBlock(servers));
+  writeFileSync(configPath, merged, "utf8");
+  console.log(`synced ${count} Tickit MCP server(s) into ${configPath}`);
+  return count;
+}
+
+/** Remove Tickit's managed MCP server block from `~/.codex/config.toml`. */
+export function removeCodexMcpConfig(home = homedir()): boolean {
+  const configPath = join(home, ".codex", "config.toml");
+  if (!existsSync(configPath)) return false;
+  const existing = readFileSync(configPath, "utf8");
+  if (!existing.includes(CODEX_MCP_START)) return false;
+  const stripped = stripCodexConfigToml(existing);
+  writeFileSync(configPath, stripped, "utf8");
+  console.log(`removed Tickit MCP servers block from ${configPath}`);
+  return true;
+}
 
 export function mergeCodexAgentsMd(existing: string, rulesSection: string): string {
   const block = `${CODEX_RULES_START}\n${rulesSection.trim()}\n${CODEX_RULES_END}`;
@@ -303,6 +471,7 @@ function unregisterCodexPlugins(): void {
   const home = homedir();
   removeCodexAgents(home);
   removeCodexRules(home);
+  removeCodexMcpConfig(home);
   const marketplacePath = join(home, ".agents", "plugins", "marketplace.json");
   if (!existsSync(marketplacePath)) return;
 
@@ -382,8 +551,9 @@ function registerCodexPlugins(outDir: string): void {
   try {
     codex = resolveBinary("codex");
   } catch {
+    syncCodexMcpConfig(outDir, home);
     console.log(
-      `codex CLI not found on PATH; skipped \`codex plugin add\` (${marketplacePath} is ready for Codex app)`,
+      `codex CLI not found on PATH; synced Tickit MCP servers directly into ${join(home, ".codex", "config.toml")} for Codex desktop`,
     );
     return;
   }
@@ -399,6 +569,7 @@ function registerCodexPlugins(outDir: string): void {
       );
     }
   }
+  removeCodexMcpConfig(home);
   console.log(`installed ${names.length} Tickit plugins in Codex`);
 }
 
@@ -580,7 +751,21 @@ if ([Environment]::GetEnvironmentVariable('${SERVE_TOKEN_ENV}', 'User') -ne $tok
       if (target === "codex") registerCodexPlugins(targetOut);
     }
     if ((await hubListenerPid(300)).listening && (await stopServer())) {
-      console.log("stopped the running read hub so the next MCP call starts an updated one");
+      if (targets.includes("codex") || targets.includes("cursor")) {
+        const restarted = await ensureServer();
+        console.log(
+          restarted
+            ? `restarted the read hub (pid ${restarted.pid}, ${restarted.servers.length} servers)`
+            : "stopped the running read hub; run `ops serve --background` to start an updated one",
+        );
+      } else {
+        console.log("stopped the running read hub so the next MCP call starts an updated one");
+      }
+    } else if (targets.includes("codex") || targets.includes("cursor")) {
+      const started = await ensureServer();
+      if (started) {
+        console.log(`started the read hub (pid ${started.pid}, ${started.servers.length} servers)`);
+      }
     }
   } else {
     console.log(
