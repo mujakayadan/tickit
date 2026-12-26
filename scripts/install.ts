@@ -656,9 +656,13 @@ function removeDirResilient(dir: string): boolean {
   }
 }
 
+// Only explicitly retired Tickit IDs may be pruned when absent from the source suite.
+// Output directories can be shared with independent plugins, including ones named ops-*.
+const RETIRED_TICKIT_PLUGIN_IDS = new Set(["ops-models"]);
+
 /**
- * Remove compiled `ops-*` plugin folders whose canonical manifest `targets` excludes `target`,
- * or that no longer exist in the suite's `plugins/` directory (removed plugins).
+ * Remove compiled plugins whose canonical manifest `targets` excludes `target`,
+ * or whose ID is explicitly retired and no longer present in the suite.
  */
 export function pruneNonTargetPlugins(
   target: HarnessTarget,
@@ -692,7 +696,7 @@ export function pruneNonTargetPlugins(
   }
 
   for (const entry of readdirSync(targetOut, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith("ops-")) continue;
+    if (!entry.isDirectory() || !RETIRED_TICKIT_PLUGIN_IDS.has(entry.name)) continue;
     if (present.has(entry.name)) continue;
     const staleDir = join(targetOut, entry.name);
     if (removeDirResilient(staleDir)) {
