@@ -561,8 +561,30 @@ export function pruneNonTargetPlugins(
     if (allowed.length > 0 && !allowed.includes(target)) {
       const compiledDir = join(targetOut, entry.name);
       if (existsSync(compiledDir)) {
-        rmSync(compiledDir, { recursive: true, force: true });
-        removed.push(entry.name);
+        try {
+          rmSync(compiledDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+          removed.push(entry.name);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+            throw err;
+          }
+          // Running IDEs on Windows may lock a plugin folder handle; clear inner files best-effort.
+          try {
+            for (const child of readdirSync(compiledDir)) {
+              try {
+                rmSync(join(compiledDir, child), { recursive: true, force: true });
+              } catch {
+                /* best-effort cleanup */
+              }
+            }
+          } catch {
+            /* ignore */
+          }
+          console.warn(
+            `warning: could not remove locked directory ${compiledDir} (${code}); inner files cleared`,
+          );
+        }
       }
     }
   }
