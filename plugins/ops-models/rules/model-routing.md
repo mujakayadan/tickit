@@ -1,11 +1,12 @@
 ---
 trigger: always_on
-description: Pick the Cursor model and effort from the task and the subscription. Included models are the default.
+description: Pick the Cursor model and effort from the task and the subscription (Cursor only). Included models are the default.
 ---
 
-# Model routing
+# Model routing (Cursor only)
 
-- Call `models_route` (ops-models) before a substantial task or a subagent. Pass the session's subagent allowlist as slug ids (for example `grok-4.7-high-fast`, `code-reviewer`), not display names.
+- **Cursor only:** This rule applies strictly inside Cursor. Outside Cursor (Codex, Antigravity, Claude Code, Gemini CLI, OpenCode, Copilot), do **not** call `models_route` or `models_account` and never pass Cursor model slugs (`grok-*`, `composer-*`) to subagents or chat-creation tools — use your active harness's native model and effort controls.
+- In Cursor, call `models_route` (ops-models) before a substantial task or a subagent. Pass the session's subagent allowlist as slug ids (for example `grok-4.7-high-fast`, `code-reviewer`), not display names.
 - Default to included models: Composer 2.5 for routine and parallel work, Grok 4.7 at medium effort for implementation.
 - Raise effort only when the route's `effort` is `high`. Leave fast mode off.
 - Pass a subagent `model` only when the route returns `taskModel`. Otherwise inherit the chat model.

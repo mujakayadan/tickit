@@ -125,7 +125,17 @@ export function mergeTickitMarketplace(
   const paths = new Map(
     pluginNames.map((name) => [name, codexMarketplacePluginPath(home, outDir, name)]),
   );
-  const merged = plugins.filter((plugin) => !paths.has(String(plugin.name)));
+  const merged = plugins.filter((plugin) => {
+    const name = String(plugin.name ?? "");
+    if (paths.has(name)) return false;
+    const src =
+      plugin.source && typeof plugin.source === "object" && !Array.isArray(plugin.source)
+        ? (plugin.source as Record<string, unknown>)
+        : undefined;
+    const srcPath = typeof src?.path === "string" ? src.path : "";
+    if (name.startsWith("ops-") && srcPath.includes(".codex/tickit/")) return false;
+    return true;
+  });
   for (const name of pluginNames) {
     merged.push({
       name,
@@ -527,6 +537,60 @@ function unregisterCodexPlugins(): void {
   }
 }
 
+/** Remove compiled plugin folders whose canonical manifest `targets` excludes `target`. */
+export function pruneNonTargetPlugins(
+  target: HarnessTarget,
+  targetOut: string,
+  pluginsRoot = join(REPO_ROOT, "plugins"),
+): string[] {
+  const removed: string[] = [];
+  if (!existsSync(pluginsRoot) || !existsSync(targetOut)) return removed;
+  for (const entry of readdirSync(pluginsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = join(pluginsRoot, entry.name, ".litemcp", "plugin.json");
+    if (!existsSync(manifestPath)) continue;
+    let targets: unknown;
+    try {
+      const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as { targets?: unknown };
+      targets = parsed.targets;
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(targets) || targets.length === 0) continue;
+    const allowed = targets.filter((t): t is string => typeof t === "string");
+    if (allowed.length > 0 && !allowed.includes(target)) {
+      const compiledDir = join(targetOut, entry.name);
+      if (existsSync(compiledDir)) {
+        try {
+          rmSync(compiledDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+          removed.push(entry.name);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+            throw err;
+          }
+          // Running IDEs on Windows may lock a plugin folder handle; clear inner files best-effort.
+          try {
+            for (const child of readdirSync(compiledDir)) {
+              try {
+                rmSync(join(compiledDir, child), { recursive: true, force: true });
+              } catch {
+                /* best-effort cleanup */
+              }
+            }
+          } catch {
+            /* ignore */
+          }
+          console.warn(
+            `warning: could not remove locked directory ${compiledDir} (${code}); inner files cleared`,
+          );
+        }
+      }
+    }
+  }
+  return removed;
+}
+
 function registerCodexPlugins(outDir: string): void {
   const home = homedir();
   const marketplaceDir = join(home, ".agents", "plugins");
@@ -747,6 +811,10 @@ if ([Environment]::GetEnvironmentVariable('${SERVE_TOKEN_ENV}', 'User') -ne $tok
       if (res.status !== 0) {
         process.exitCode = res.status ?? 1;
         return;
+      }
+      const pruned = pruneNonTargetPlugins(target, targetOut);
+      if (pruned.length > 0) {
+        console.log(`skipped ${pruned.join(", ")} for ${target} (target-restricted)`);
       }
       if (target === "codex") registerCodexPlugins(targetOut);
     }

@@ -13,7 +13,7 @@ The chat model is the picker. This skill cannot switch it. A subagent model is c
 
 Call `models_account` once per conversation before the first substantial task. It runs `agent about` and `agent models` when the Cursor CLI (`agent`) is installed.
 
-- **Outside Cursor (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, Copilot) or when `cli` is `null`:** `models_account` returns `plan: "unknown"`, `ready: true`, and a `note` without failing. Do not treat this as a missing dependency or ask non-Cursor users to install the Cursor CLI; use your active harness's native model and effort controls, or let `models_route` return safe medium-effort defaults.
+- **Outside Cursor (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, Copilot):** `ops-models` targets Cursor (`targets: ["cursor"]`) and does not route models for other harnesses. Do not call `models_route` or pass Cursor model slugs (`grok-*`, `composer-*`) in other harnesses — use your active harness's native model and effort controls. When called from a non-Cursor client, `models_route` returns `applicable: false`, `model: null`, and `taskModel: null`.
 - **In Cursor when `agent` is missing:** stay on included models at medium effort, and share the `install` guidance from the tool result only if the user is using Cursor. Do not pipe the install script, and do not read Cursor's local auth database.
 
 ## 2. Route each task

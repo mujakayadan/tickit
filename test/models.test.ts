@@ -3,7 +3,10 @@ import { afterEach, describe, it, vi } from "vitest";
 import { callTool, makeContext } from "../packages/core/mcp-server.ts";
 import { parseAccount, parseModelList, parsePlan } from "../plugins/ops-models/account.ts";
 import { ToolError } from "../plugins/ops-models/lib/core/schema-helpers.ts";
-import modelsProvider, { assertValidModelIdentifier } from "../plugins/ops-models/provider.ts";
+import modelsProvider, {
+  assertValidModelIdentifier,
+  nonCursorCaller,
+} from "../plugins/ops-models/provider.ts";
 import { type AccountView, route } from "../plugins/ops-models/route.ts";
 
 const SUBAGENTS = [
@@ -100,6 +103,32 @@ describe("multi-harness graceful behavior", () => {
     assert.equal(hard.effort, "medium");
     assert.equal(hard.taskModel, null);
     assert.equal(hard.fast, false);
+  });
+
+  it("never suggests Cursor model slugs when called from non-Cursor harnesses (Codex, Antigravity, etc.)", async () => {
+    assert.equal(nonCursorCaller({ name: "codex" }), "codex");
+    assert.equal(nonCursorCaller({ name: "OpenAI Codex Desktop" }), "OpenAI Codex Desktop");
+    assert.equal(nonCursorCaller({ name: "antigravity" }), "antigravity");
+    assert.equal(nonCursorCaller({ name: "claude-code" }), "claude-code");
+    assert.equal(nonCursorCaller({ name: "cursor" }), null);
+    assert.equal(nonCursorCaller(undefined), null);
+
+    const tool = modelsProvider.tools.find((t) => t.name === "models_route");
+    assert.ok(tool);
+    const ctx = makeContext(modelsProvider, tool, undefined, { name: "codex" });
+    const res = (await tool.run({ task: "implementation" }, ctx)) as {
+      applicable?: boolean;
+      model: string | null;
+      taskModel: string | null;
+      billing: string;
+      reason: string;
+    };
+    assert.equal(res.applicable, false);
+    assert.equal(res.model, null);
+    assert.equal(res.taskModel, null);
+    assert.equal(res.billing, "harness");
+    assert.match(res.reason, /codex/i);
+    assert.match(res.reason, /does not apply/i);
   });
 });
 
