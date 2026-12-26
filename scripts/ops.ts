@@ -77,7 +77,7 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
                           sign in to YouTube via pure-Node OAuth2 PKCE (reuses gogcli client JSON when present)
   ops google status [--json]
                           check Google Workspace (gog) accounts and YouTube OAuth readiness
-  ops install [--to <harness>] [--out <dir>] [--no-user-env]
+  ops install [--profile <starter|dev|full>] [--to <harness>] [--out <dir>] [--no-user-env]
                           set up ~/.ops/, the ops command, read hub token, and compile harness bundles
   ops uninstall           remove the ops command and read hub token
   ops wait pr|vercel|do|event|publish …

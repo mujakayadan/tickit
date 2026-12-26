@@ -12,7 +12,16 @@
   "memory": {
     "harvest": { "enabled": true, "maxRounds": 1 }
   },
-  "suite": { "disabledPlugins": [] },
+  "suite": {
+    "disabledPlugins": [
+      "ops-inhouse",
+      "ops-persona",
+      "ops-rea",
+      "ops-research",
+      "ops-yarba",
+      "ops-zenodo"
+    ]
+  },
 
   "thirdPartyMcp": {
     "read": "allow",

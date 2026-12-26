@@ -4,12 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
 import {
+  applyInstallProfile,
+  disabledPluginsForProfile,
   mergeCodexAgentsMd,
   mergeCodexConfigToml,
   mergeTickitMarketplace,
+  NICHE_PLUGINS,
   pruneNonTargetPlugins,
   removeCodexMcpConfig,
   renderCodexMcpBlock,
+  STARTER_PLUGINS,
   stripCodexAgentsMd,
   stripCodexConfigToml,
   syncCodexMcpConfig,
@@ -139,11 +143,16 @@ describe("Codex desktop config.toml MCP sync (RPT-0048 / RPT-0050)", () => {
 
       writeFileSync(join(outDir, "ops-control", "AGENTS.md"), "# Control rule");
       writeFileSync(join(outDir, "ops-aws", "AGENTS.md"), "# AWS rule");
+      mkdirSync(join(outDir, "ops-mermaid"), { recursive: true });
+      mkdirSync(join(outDir, "ops-latex"), { recursive: true });
+      writeFileSync(join(outDir, "ops-mermaid", "AGENTS.md"), "# Shared diagram routing");
+      writeFileSync(join(outDir, "ops-latex", "AGENTS.md"), "# Shared diagram routing");
       const ruleCount = syncCodexRules(outDir, homeDir, ["ops-control", "ops-aws"]);
-      assert.equal(ruleCount, 1);
+      assert.equal(ruleCount, 2);
       const agentsMd = readFileSync(join(homeDir, ".codex", "AGENTS.md"), "utf8");
       assert.ok(agentsMd.includes("# Control rule"));
       assert.ok(!agentsMd.includes("# AWS rule"));
+      assert.equal(agentsMd.match(/# Shared diagram routing/g)?.length, 1);
 
       assert.equal(removeCodexMcpConfig(homeDir), true);
       assert.equal(readFileSync(join(homeDir, ".codex", "config.toml"), "utf8"), "");
@@ -172,14 +181,22 @@ describe("Codex desktop config.toml MCP sync (RPT-0048 / RPT-0050)", () => {
       for (const out of [codexOut, cursorOut]) {
         mkdirSync(join(out, "ops-models"), { recursive: true });
         mkdirSync(join(out, "ops-core"), { recursive: true });
+        mkdirSync(join(out, "ops-removed"), { recursive: true });
+        mkdirSync(join(out, "third-party-plugin"), { recursive: true });
       }
 
-      assert.deepEqual(pruneNonTargetPlugins("codex", codexOut, pluginsRoot), ["ops-models"]);
+      assert.deepEqual(pruneNonTargetPlugins("codex", codexOut, pluginsRoot).sort(), [
+        "ops-models",
+        "ops-removed",
+      ]);
       assert.equal(existsSync(join(codexOut, "ops-models")), false);
+      assert.equal(existsSync(join(codexOut, "ops-removed")), false);
       assert.equal(existsSync(join(codexOut, "ops-core")), true);
+      assert.equal(existsSync(join(codexOut, "third-party-plugin")), true);
 
-      assert.deepEqual(pruneNonTargetPlugins("cursor", cursorOut, pluginsRoot), []);
+      assert.deepEqual(pruneNonTargetPlugins("cursor", cursorOut, pluginsRoot), ["ops-removed"]);
       assert.equal(existsSync(join(cursorOut, "ops-models")), true);
+      assert.equal(existsSync(join(cursorOut, "ops-removed")), false);
 
       const merged = mergeTickitMarketplace(
         {
@@ -197,6 +214,42 @@ describe("Codex desktop config.toml MCP sync (RPT-0048 / RPT-0050)", () => {
       assert.ok(names.includes("ops-core"));
       assert.ok(names.includes("custom-plugin"));
       assert.ok(!names.includes("ops-models"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("computes and applies starter, dev, and full install profiles while preserving existing config", () => {
+    const samplePlugins = [...STARTER_PLUGINS, "ops-aws", "ops-google", ...NICHE_PLUGINS].sort();
+
+    assert.deepEqual(disabledPluginsForProfile("full", samplePlugins), []);
+    assert.deepEqual(disabledPluginsForProfile("dev", samplePlugins), [...NICHE_PLUGINS].sort());
+    assert.deepEqual(
+      disabledPluginsForProfile("starter", samplePlugins),
+      ["ops-aws", "ops-google", ...NICHE_PLUGINS].sort(),
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), "tickit-profile-apply-"));
+    try {
+      const pluginsRoot = join(dir, "plugins");
+      for (const p of samplePlugins) mkdirSync(join(pluginsRoot, p), { recursive: true });
+      const cfgPath = join(dir, "config.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({ audit: { enabled: true }, suite: { disabledPlugins: [] } }),
+      );
+
+      const disabledDev = applyInstallProfile(cfgPath, "dev", pluginsRoot);
+      assert.deepEqual(disabledDev, [...NICHE_PLUGINS].sort());
+      const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+        audit: { enabled: boolean };
+        suite: { disabledPlugins: string[] };
+      };
+      assert.equal(parsed.audit.enabled, true);
+      assert.deepEqual(parsed.suite.disabledPlugins, [...NICHE_PLUGINS].sort());
+
+      const disabledFull = applyInstallProfile(cfgPath, "full", pluginsRoot);
+      assert.deepEqual(disabledFull, []);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

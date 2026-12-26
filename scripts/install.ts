@@ -38,6 +38,83 @@ export const HARNESS_TARGETS: readonly HarnessTarget[] = [
   "copilot",
 ];
 
+export type InstallProfile = "starter" | "dev" | "full";
+export const INSTALL_PROFILES: readonly InstallProfile[] = ["starter", "dev", "full"];
+
+export const STARTER_PLUGINS: ReadonlySet<string> = new Set([
+  "ops-core",
+  "ops-control",
+  "ops-github",
+  "ops-fs",
+  "ops-memory",
+  "ops-scaffold",
+  "ops-security",
+  "ops-performance",
+  "ops-standards",
+  "ops-docs",
+]);
+
+export const NICHE_PLUGINS: readonly string[] = [
+  "ops-inhouse",
+  "ops-persona",
+  "ops-rea",
+  "ops-research",
+  "ops-yarba",
+  "ops-zenodo",
+];
+
+/** Compute `suite.disabledPlugins` for an install profile given all available suite plugins. */
+export function disabledPluginsForProfile(
+  profile: InstallProfile,
+  allPlugins: readonly string[],
+): string[] {
+  switch (profile) {
+    case "full":
+      return [];
+    case "dev": {
+      const available = new Set(allPlugins);
+      return NICHE_PLUGINS.filter((p) => available.has(p) && !ALWAYS_ON.includes(p)).sort();
+    }
+    case "starter":
+      return allPlugins.filter((p) => !STARTER_PLUGINS.has(p) && !ALWAYS_ON.includes(p)).sort();
+    default: {
+      const exhaustive: never = profile;
+      throw new Error(`Unsupported install profile: ${String(exhaustive)}`);
+    }
+  }
+}
+
+export function applyInstallProfile(
+  configPath: string,
+  profile: InstallProfile,
+  pluginsRoot = join(REPO_ROOT, "plugins"),
+): string[] {
+  const allPlugins = readdirSync(pluginsRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith("ops-"))
+    .map((entry) => entry.name)
+    .sort();
+  const disabled = disabledPluginsForProfile(profile, allPlugins);
+  let doc: Record<string, unknown> = {};
+  if (existsSync(configPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        doc = parsed as Record<string, unknown>;
+      }
+    } catch {
+      /* recreate clean suite key */
+    }
+  }
+  const suite =
+    doc.suite && typeof doc.suite === "object" && !Array.isArray(doc.suite)
+      ? ({ ...(doc.suite as Record<string, unknown>) } as Record<string, unknown>)
+      : {};
+  suite.disabledPlugins = disabled;
+  doc.suite = suite;
+  writeFileSync(configPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+  return disabled;
+}
+
 export function defaultHarnessOutDir(target: HarnessTarget, home = homedir()): string {
   switch (target) {
     case "cursor":
@@ -388,6 +465,7 @@ export function syncCodexRules(
   disabledPlugins: readonly string[] = loadConfig({ reload: true }).suite.disabledPlugins,
 ): number {
   const disabled = new Set(disabledPlugins);
+  const seenBodies = new Set<string>();
   const sections: string[] = [];
   const pluginNames = readdirSync(outDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
@@ -398,7 +476,8 @@ export function syncCodexRules(
     const agentsMdPath = join(outDir, name, "AGENTS.md");
     if (!existsSync(agentsMdPath)) continue;
     const body = readFileSync(agentsMdPath, "utf8").trim();
-    if (!body) continue;
+    if (!body || seenBodies.has(body)) continue;
+    seenBodies.add(body);
     sections.push(`<!-- plugin: ${name} -->\n${body}`);
   }
   if (sections.length === 0) return 0;
@@ -549,7 +628,38 @@ function unregisterCodexPlugins(): void {
   }
 }
 
-/** Remove compiled plugin folders whose canonical manifest `targets` excludes `target`. */
+function removeDirResilient(dir: string): boolean {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+      throw err;
+    }
+    // Running IDEs on Windows may lock a plugin folder handle; clear inner files best-effort.
+    try {
+      for (const child of readdirSync(dir)) {
+        try {
+          rmSync(join(dir, child), { recursive: true, force: true });
+        } catch {
+          /* best-effort cleanup */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    console.warn(
+      `warning: could not remove locked directory ${dir} (${code}); inner files cleared`,
+    );
+    return false;
+  }
+}
+
+/**
+ * Remove compiled `ops-*` plugin folders whose canonical manifest `targets` excludes `target`,
+ * or that no longer exist in the suite's `plugins/` directory (removed plugins).
+ */
 export function pruneNonTargetPlugins(
   target: HarnessTarget,
   targetOut: string,
@@ -557,8 +667,11 @@ export function pruneNonTargetPlugins(
 ): string[] {
   const removed: string[] = [];
   if (!existsSync(pluginsRoot) || !existsSync(targetOut)) return removed;
+
+  const present = new Set<string>();
   for (const entry of readdirSync(pluginsRoot, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
+    present.add(entry.name);
     const manifestPath = join(pluginsRoot, entry.name, ".litemcp", "plugin.json");
     if (!existsSync(manifestPath)) continue;
     let targets: unknown;
@@ -572,32 +685,18 @@ export function pruneNonTargetPlugins(
     const allowed = targets.filter((t): t is string => typeof t === "string");
     if (allowed.length > 0 && !allowed.includes(target)) {
       const compiledDir = join(targetOut, entry.name);
-      if (existsSync(compiledDir)) {
-        try {
-          rmSync(compiledDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-          removed.push(entry.name);
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
-            throw err;
-          }
-          // Running IDEs on Windows may lock a plugin folder handle; clear inner files best-effort.
-          try {
-            for (const child of readdirSync(compiledDir)) {
-              try {
-                rmSync(join(compiledDir, child), { recursive: true, force: true });
-              } catch {
-                /* best-effort cleanup */
-              }
-            }
-          } catch {
-            /* ignore */
-          }
-          console.warn(
-            `warning: could not remove locked directory ${compiledDir} (${code}); inner files cleared`,
-          );
-        }
+      if (existsSync(compiledDir) && removeDirResilient(compiledDir)) {
+        removed.push(entry.name);
       }
+    }
+  }
+
+  for (const entry of readdirSync(targetOut, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith("ops-")) continue;
+    if (present.has(entry.name)) continue;
+    const staleDir = join(targetOut, entry.name);
+    if (removeDirResilient(staleDir)) {
+      removed.push(entry.name);
     }
   }
   return removed;
@@ -649,15 +748,21 @@ function registerCodexPlugins(outDir: string): void {
   console.log(`installed ${names.length} Tickit plugins in Codex`);
 }
 
-const USAGE = `Usage: ops install [--uninstall] [--no-user-env] [--to <harness>] [--out <dir>]
+const USAGE = `Usage: ops install [--uninstall] [--no-user-env] [--profile <starter|dev|full>] [--to <harness>] [--out <dir>]
 
 Sets up ~/.ops/ (bin launchers, serve.token, config.json) and optionally compiles
 tickit bundles via \`litemcp compile\` for one or more target harnesses:
-  ${HARNESS_TARGETS.join(", ")}`;
+  ${HARNESS_TARGETS.join(", ")}
+
+Profiles (--profile):
+  starter   core 10 plugins only (guardrails, control, github, fs, memory, scaffold, 4 reviewers)
+  dev       default lean suite (core + cloud/productivity/diagrams/mesh; disables niche plugins)
+  full      all suite plugins enabled`;
 
 interface ParsedInstallArgs {
   uninstall: boolean;
   manageUserEnv: boolean;
+  profile: InstallProfile | undefined;
   targets: HarnessTarget[];
   outDir: string | undefined;
   help: boolean;
@@ -666,6 +771,7 @@ interface ParsedInstallArgs {
 function parseArgs(argv: string[]): ParsedInstallArgs {
   let uninstall = false;
   let manageUserEnv = true;
+  let profile: InstallProfile | undefined;
   const targets: HarnessTarget[] = [];
   let outDir: string | undefined;
   let help = false;
@@ -678,6 +784,13 @@ function parseArgs(argv: string[]): ParsedInstallArgs {
       uninstall = true;
     } else if (arg === "--no-user-env") {
       manageUserEnv = false;
+    } else if (arg === "--profile") {
+      const raw = argv[i + 1];
+      if (!raw || !INSTALL_PROFILES.includes(raw as InstallProfile)) {
+        throw new Error(`--profile requires one of: ${INSTALL_PROFILES.join(", ")}`);
+      }
+      profile = raw as InstallProfile;
+      i += 1;
     } else if (arg === "--to") {
       const raw = argv[i + 1];
       if (!raw) throw new Error("--to requires a harness target");
@@ -705,7 +818,7 @@ function parseArgs(argv: string[]): ParsedInstallArgs {
     throw new Error("--out requires exactly one --to <harness>");
   }
 
-  return { uninstall, manageUserEnv, targets: [...new Set(targets)], outDir, help };
+  return { uninstall, manageUserEnv, profile, targets: [...new Set(targets)], outDir, help };
 }
 
 async function main(): Promise<void> {
@@ -721,7 +834,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { uninstall, manageUserEnv, targets, outDir } = parsed;
+  const { uninstall, manageUserEnv, profile, targets, outDir } = parsed;
   const home = opsHome();
   const binDir = join(home, "bin");
   const opsScript = join(REPO_ROOT, "scripts", "ops.ts");
@@ -810,6 +923,12 @@ if ([Environment]::GetEnvironmentVariable('${SERVE_TOKEN_ENV}', 'User') -ne $tok
     copyFileSync(join(REPO_ROOT, "config.example.json"), cfg);
     console.log(
       `\ncreated ${cfg} from config.example.json — review credentials/scope before using write tools`,
+    );
+  }
+  if (profile) {
+    const disabled = applyInstallProfile(cfg, profile);
+    console.log(
+      `applied install profile "${profile}" (${disabled.length} disabled plugin(s) in ${cfg})`,
     );
   }
 
