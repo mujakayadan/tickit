@@ -45,7 +45,6 @@ import latex from "../plugins/ops-latex/provider.ts";
 import memory from "../plugins/ops-memory/provider.ts";
 import mermaid from "../plugins/ops-mermaid/provider.ts";
 import mesh from "../plugins/ops-mesh/provider.ts";
-import models from "../plugins/ops-models/provider.ts";
 import { buildGraphUrl } from "../plugins/ops-msgraph/client.ts";
 import msgraph, {
   ATTACHMENT_CHUNK_BYTES,
@@ -81,7 +80,6 @@ const providers = [
   control,
   memory,
   oss,
-  models,
   research,
   yarba,
   inhouse,

@@ -9,7 +9,7 @@
 - **Diagram and paper authoring:** `ops-mermaid` and `ops-latex` render Mermaid diagrams, LaTeX documents, and TikZ figures with local preview PNGs ([Authoring](#authoring-mermaid-and-latex)).
 - **Guardrails and control plane:** `ops-core` enforces secret blocking, [safety guardrails](safety.md#safety-guardrails), third-party MCP policies, audit logging, and the operating-model rule; `ops-control` inspects suite status, audits, reviews, enabled plugins, user profiles, and feedback reports, and ships the `suite-maintainer` agent and workflow ([Suite control](#suite-control)).
 - **Automatic code review:** `ops-security`, `ops-performance`, `ops-standards`, and `ops-docs` record edits and prompt targeted turn-end reviews ([Automatic code review](#automatic-code-review)).
-- **Knowledge, research, persona, and routing:** `ops-memory` keeps a scoped knowledge graph, `ops-persona` manages provider-agnostic voice cloning, audio-driven avatar rendering, and FFmpeg demo compositing, `ops-fs` maintains a local SQLite + FTS5 filesystem tree index, `ops-oss` vets open-source packages and repos, `ops-research` searches OpenAlex, arXiv, and Semantic Scholar, and `ops-models` advises on model and effort selection.
+- **Knowledge, research, and persona:** `ops-memory` keeps a scoped knowledge graph, `ops-persona` manages provider-agnostic voice cloning, audio-driven avatar rendering, and FFmpeg demo compositing, `ops-fs` maintains a local SQLite + FTS5 filesystem tree index, `ops-oss` vets open-source packages and repos, and `ops-research` searches OpenAlex, arXiv, and Semantic Scholar.
 
 ## Sessions
 
@@ -91,7 +91,6 @@ Install any combination of `ops-security`, `ops-performance`, `ops-standards`, a
 - **Filesystem index (`ops-fs`):** maintains a read-only local SQLite + FTS5 tree index in `~/.ops/fs/index.sqlite` (`fs_status`, `fs_roots`, `fs_label`, `fs_scan`, `fs_enrich`, `fs_search`, `fs_tree`) with three-state directory labels (`root`, `project`, `skip`/`noise`).
 - **Open-source vetting (`ops-oss`):** evaluates packages and repos via [deps.dev](https://deps.dev), [OSV](https://osv.dev), and [OpenSSF Scorecard](https://scorecard.dev) (`oss_package`, `oss_project`).
 - **Literature (`ops-research`):** searches [OpenAlex](https://openalex.org), [arXiv](https://arxiv.org), and [Semantic Scholar](https://www.semanticscholar.org) (`research_search`, `research_paper`, `research_related`, `research_save` for verified BibTeX). The `portfolio-marketing` skill turns public projects and papers into LinkedIn drafts, YouTube scripts and a weekly plan. For morning reviews it keeps the index, plans and drafts under `$OPS_HOME/portfolio-marketing` (default `~/.ops/portfolio-marketing`). Configure the schedule in your harness.
-- **Model routing (`ops-models`):** inspects available model plans (`models_account`) and recommends model/effort tiers (`models_route`) with safe defaults across harnesses.
 
 ## Authoring (Mermaid and LaTeX)
 
