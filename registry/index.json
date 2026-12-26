@@ -460,34 +460,6 @@
         }
       }
     ],
-    "ops-models": [
-      {
-        "name": "ops-models",
-        "version": "1.13.0",
-        "description": "Chooses the Cursor model and effort per task from the signed-in plan and remaining included usage. Included Cursor models are the default; third-party models spend prepaid credit and are used only when the account lists them.",
-        "source": {
-          "type": "local",
-          "path": "../plugins/ops-models"
-        },
-        "integrity": "sha256-58b5bc8c1a77671a622a06468158ee38e997da5d801a1c4f3baacdc71ef401ca",
-        "dependencies": {
-          "ops-core": "^1.13.0"
-        },
-        "permissions": {
-          "mcpTiers": ["read"],
-          "hookEvents": ["beforeMcp"],
-          "mcpServers": ["ops-models-read"],
-          "binaries": []
-        },
-        "provides": {
-          "mcpServers": ["ops-models-read"],
-          "hookEvents": ["beforeMcp"],
-          "skills": ["model-routing"],
-          "rules": ["model-routing"],
-          "agents": []
-        }
-      }
-    ],
     "ops-msgraph": [
       {
         "name": "ops-msgraph",

@@ -11,7 +11,7 @@ describe("template CI scope", () => {
   });
 
   it("skips a pull request that leaves the scaffold alone", () => {
-    assert.equal(templateCiShouldRun(["README.md", "plugins/ops-models/route.ts"]), false);
+    assert.equal(templateCiShouldRun(["README.md", "plugins/ops-github/provider.ts"]), false);
     assert.equal(templateCiShouldRun(["templates-notes.md"]), false);
     assert.equal(templateCiShouldRun([""]), false);
   });

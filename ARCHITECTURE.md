@@ -16,7 +16,7 @@
 ### In scope
 
 - **Canonical 27-plugin toolkit (`.litemcp/suite.json` + `.litemcp/plugin.json`):**
-  - 21 tiered provider plugins (`ops-architecture`, `ops-aws`, `ops-bitwarden`, `ops-control`, `ops-digitalocean`, `ops-fs`, `ops-github`, `ops-google`, `ops-inhouse`, `ops-latex`, `ops-memory`, `ops-mermaid`, `ops-models`, `ops-msgraph`, `ops-oss`, `ops-persona`, `ops-research`, `ops-scaffold`, `ops-vercel`, `ops-yarba`, `ops-zenodo`).
+  - 21 tiered provider plugins (`ops-architecture`, `ops-aws`, `ops-bitwarden`, `ops-control`, `ops-digitalocean`, `ops-fs`, `ops-github`, `ops-google`, `ops-inhouse`, `ops-latex`, `ops-memory`, `ops-mermaid`, `ops-mesh`, `ops-msgraph`, `ops-oss`, `ops-persona`, `ops-research`, `ops-scaffold`, `ops-vercel`, `ops-yarba`, `ops-zenodo`).
   - 1 external pinned MCP plugin (`ops-rea`).
   - 5 guardrail, reviewer, and investigator plugins (`ops-core`, `ops-docs`, `ops-performance`, `ops-security`, `ops-standards`).
 - **Consolidated `litemcp serve` hub module (`hub.entry`):** In-process loopback Streamable HTTP routing mounting all 21 provider `read` tiers (`/mcp/<provider>`) on `127.0.0.1:47821`.
