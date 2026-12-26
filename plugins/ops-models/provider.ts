@@ -1,9 +1,18 @@
 import { loadAccount } from "./account.ts";
 import { bool, list, obj, oneOf, str, ToolError, tool } from "./lib/core/schema-helpers.ts";
-import type { Provider } from "./lib/core/types.ts";
+import type { ClientInfo, Provider } from "./lib/core/types.ts";
 import { route, TASKS } from "./route.ts";
 
 export const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:+-]{0,80}$/;
+
+const NON_CURSOR_HARNESS_RE = /codex|antigravity|claude|gemini|opencode|copilot/i;
+
+/** Return the non-Cursor harness name when MCP clientInfo identifies another harness, else null. */
+export function nonCursorCaller(clientInfo?: ClientInfo): string | null {
+  const name = clientInfo?.name?.trim();
+  if (!name || /cursor/i.test(name)) return null;
+  return NON_CURSOR_HARNESS_RE.test(name) ? name : null;
+}
 
 /** Strictly validate a model or subagent slug identifier with an actionable format error. */
 export function assertValidModelIdentifier(
@@ -69,7 +78,7 @@ const tools = [
       },
       ["task"],
     ),
-    run: async (a) => {
+    run: async (a, ctx) => {
       const subagents = a.subagents ?? [];
       for (let i = 0; i < subagents.length; i += 1) {
         assertValidModelIdentifier(subagents[i] ?? "", `subagents[${i}]`, "subagent");
@@ -77,7 +86,15 @@ const tools = [
       if (a.prefer !== undefined) {
         assertValidModelIdentifier(a.prefer, "prefer", "model");
       }
-      return route({ ...a, account: await loadAccount(), subagents });
+      const callerHarness = nonCursorCaller(ctx.clientInfo);
+      return route({
+        ...a,
+        account: callerHarness
+          ? { plan: "unknown", includedRemaining: null, thirdParty: null, models: [], cli: null }
+          : await loadAccount(),
+        subagents,
+        callerHarness,
+      });
     },
   }),
 ];

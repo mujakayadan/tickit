@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
 import {
   mergeCodexAgentsMd,
   mergeCodexConfigToml,
+  mergeTickitMarketplace,
+  pruneNonTargetPlugins,
   removeCodexMcpConfig,
   renderCodexMcpBlock,
   stripCodexAgentsMd,
@@ -136,6 +138,56 @@ describe("Codex desktop config.toml MCP sync (RPT-0048 / RPT-0050)", () => {
 
       assert.equal(removeCodexMcpConfig(homeDir), true);
       assert.equal(readFileSync(join(homeDir, ".codex", "config.toml"), "utf8"), "");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prunes target-restricted plugins (e.g. cursor-only ops-models) and drops stale marketplace entries", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tickit-target-prune-"));
+    try {
+      const pluginsRoot = join(dir, "plugins");
+      const codexOut = join(dir, "codex-out");
+      const cursorOut = join(dir, "cursor-out");
+      mkdirSync(join(pluginsRoot, "ops-models", ".litemcp"), { recursive: true });
+      mkdirSync(join(pluginsRoot, "ops-core", ".litemcp"), { recursive: true });
+      writeFileSync(
+        join(pluginsRoot, "ops-models", ".litemcp", "plugin.json"),
+        JSON.stringify({ name: "ops-models", targets: ["cursor"] }),
+      );
+      writeFileSync(
+        join(pluginsRoot, "ops-core", ".litemcp", "plugin.json"),
+        JSON.stringify({ name: "ops-core" }),
+      );
+
+      for (const out of [codexOut, cursorOut]) {
+        mkdirSync(join(out, "ops-models"), { recursive: true });
+        mkdirSync(join(out, "ops-core"), { recursive: true });
+      }
+
+      assert.deepEqual(pruneNonTargetPlugins("codex", codexOut, pluginsRoot), ["ops-models"]);
+      assert.equal(existsSync(join(codexOut, "ops-models")), false);
+      assert.equal(existsSync(join(codexOut, "ops-core")), true);
+
+      assert.deepEqual(pruneNonTargetPlugins("cursor", cursorOut, pluginsRoot), []);
+      assert.equal(existsSync(join(cursorOut, "ops-models")), true);
+
+      const merged = mergeTickitMarketplace(
+        {
+          name: "tickit",
+          plugins: [
+            { name: "ops-models", source: { source: "local", path: "./.codex/tickit/ops-models" } },
+            { name: "custom-plugin", source: { source: "local", path: "./custom" } },
+          ],
+        },
+        ["ops-core"],
+        dir,
+        join(dir, ".codex", "tickit"),
+      );
+      const names = merged.plugins.map((p) => String(p.name));
+      assert.ok(names.includes("ops-core"));
+      assert.ok(names.includes("custom-plugin"));
+      assert.ok(!names.includes("ops-models"));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

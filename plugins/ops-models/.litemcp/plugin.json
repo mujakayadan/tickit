@@ -12,6 +12,9 @@
     "usage",
     "cursor"
   ],
+  "targets": [
+    "cursor"
+  ],
   "category": "developer-tools",
   "dependencies": {
     "ops-core": "^1.13.0"
