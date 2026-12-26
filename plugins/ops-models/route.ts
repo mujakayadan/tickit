@@ -34,16 +34,19 @@ export interface RouteInput {
   /** Set when the user named a model. */
   prefer?: string;
   longContext?: boolean;
+  /** Non-Cursor harness name when known from MCP clientInfo; disables Cursor model suggestions. */
+  callerHarness?: string | null;
 }
 
 export interface Route {
-  model: string;
+  applicable?: boolean;
+  model: string | null;
   effort: "medium" | "high";
   fast: false;
   context: "256k" | "500k";
   /** Subagent model id, or null to inherit the current chat model. */
   taskModel: string | null;
-  billing: "included" | "credit" | "blocked";
+  billing: "included" | "credit" | "blocked" | "harness";
   reason: string;
 }
 
@@ -140,6 +143,18 @@ function includedRoute(
 
 /** Pick the model, effort and subagent id for one task given this account. */
 export function route(input: RouteInput): Route {
+  if (input.callerHarness) {
+    return {
+      applicable: false,
+      model: null,
+      effort: "medium",
+      fast: false,
+      context: "256k",
+      taskModel: null,
+      billing: "harness",
+      reason: `ops-models only routes Cursor's included model pool (Grok / Composer) and does not apply to ${input.callerHarness}. Keep your active harness model and omit any model override.`,
+    };
+  }
   const planCaps = caps(input.account.plan);
   const listed = input.account.thirdParty === true;
   const fallback = includedRoute(
