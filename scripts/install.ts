@@ -382,13 +382,19 @@ export function stripCodexAgentsMd(existing: string): string {
   return joined ? `${joined}\n` : "";
 }
 
-function syncCodexRules(outDir: string, home = homedir()): number {
+export function syncCodexRules(
+  outDir: string,
+  home = homedir(),
+  disabledPlugins: readonly string[] = loadConfig({ reload: true }).suite.disabledPlugins,
+): number {
+  const disabled = new Set(disabledPlugins);
   const sections: string[] = [];
   const pluginNames = readdirSync(outDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
     .sort();
   for (const name of pluginNames) {
+    if (!ALWAYS_ON.includes(name) && disabled.has(name)) continue;
     const agentsMdPath = join(outDir, name, "AGENTS.md");
     if (!existsSync(agentsMdPath)) continue;
     const body = readFileSync(agentsMdPath, "utf8").trim();
@@ -423,13 +429,19 @@ function removeCodexRules(home = homedir()): boolean {
   return true;
 }
 
-function syncCodexAgents(outDir: string, home = homedir()): number {
+export function syncCodexAgents(
+  outDir: string,
+  home = homedir(),
+  disabledPlugins: readonly string[] = loadConfig({ reload: true }).suite.disabledPlugins,
+): number {
+  const disabled = new Set(disabledPlugins);
   const agentsTargetDir = join(home, ".codex", "agents");
   const expected = new Set<string>();
   let synced = 0;
 
   for (const pluginEntry of readdirSync(outDir, { withFileTypes: true })) {
     if (!pluginEntry.isDirectory()) continue;
+    if (!ALWAYS_ON.includes(pluginEntry.name) && disabled.has(pluginEntry.name)) continue;
     const pluginAgentsDir = join(outDir, pluginEntry.name, ".codex", "agents");
     if (!existsSync(pluginAgentsDir)) continue;
     mkdirSync(agentsTargetDir, { recursive: true });

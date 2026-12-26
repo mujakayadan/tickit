@@ -75,10 +75,6 @@
       "source": "./plugins/ops-oss"
     },
     {
-      "name": "ops-models",
-      "source": "./plugins/ops-models"
-    },
-    {
       "name": "ops-google",
       "source": "./plugins/ops-google"
     },

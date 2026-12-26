@@ -25,10 +25,10 @@ describe("litemcp unified read hub", () => {
     assert.equal(defaultHubBuilder, buildHubHandlers);
   });
 
-  it("mounts all 22 provider read tiers and refuses write/privileged tools", async () => {
+  it("mounts all 21 provider read tiers and refuses write/privileged tools", async () => {
     const handlers = await buildHubHandlers({ suiteRoot: REPO_ROOT });
     const pluginNames = providerPlugins();
-    assert.equal(pluginNames.length, 22);
+    assert.equal(pluginNames.length, 21);
 
     const expectedProviders = await Promise.all(
       pluginNames.map(async (dir) => {
@@ -248,7 +248,7 @@ describe("litemcp unified read hub", () => {
     assert.equal(isHubConnectionRefused(new Error("HTTP 500")), false);
     assert.equal(isHubConnectionRefused(null), false);
 
-    const msg = formatHubUnavailableError("models/models_route");
+    const msg = formatHubUnavailableError("github/github_whoami");
     assert.match(msg, /ECONNREFUSED/);
     assert.match(msg, /ops serve --background/);
     assert.match(msg, /ops serve --restart/);

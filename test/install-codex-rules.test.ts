@@ -13,6 +13,7 @@ import {
   stripCodexAgentsMd,
   stripCodexConfigToml,
   syncCodexMcpConfig,
+  syncCodexRules,
 } from "../scripts/install.ts";
 
 describe("Codex global AGENTS.md sync", () => {
@@ -135,6 +136,14 @@ describe("Codex desktop config.toml MCP sync (RPT-0048 / RPT-0050)", () => {
       assert.ok(written.includes("[mcp_servers.ops_control_read]"));
       assert.ok(written.includes("[mcp_servers.ops_models_read]"));
       assert.ok(!written.includes("[mcp_servers.ops_aws_read]"));
+
+      writeFileSync(join(outDir, "ops-control", "AGENTS.md"), "# Control rule");
+      writeFileSync(join(outDir, "ops-aws", "AGENTS.md"), "# AWS rule");
+      const ruleCount = syncCodexRules(outDir, homeDir, ["ops-control", "ops-aws"]);
+      assert.equal(ruleCount, 1);
+      const agentsMd = readFileSync(join(homeDir, ".codex", "AGENTS.md"), "utf8");
+      assert.ok(agentsMd.includes("# Control rule"));
+      assert.ok(!agentsMd.includes("# AWS rule"));
 
       assert.equal(removeCodexMcpConfig(homeDir), true);
       assert.equal(readFileSync(join(homeDir, ".codex", "config.toml"), "utf8"), "");
