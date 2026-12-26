@@ -16,7 +16,7 @@
 | `ops reports [--status ...] [--type ...] [--component <name>] [--limit <n>] [--json]` | Lists local suite feedback reports from `~/.ops/feedback/reports.json` |
 | `ops fs status\|refresh [--semantic] [--limit <n>]` | Inspects or incrementally refreshes the `ops-fs` SQLite index and logs runs to `~/.ops/fs/refresh.log` |
 | `ops google login\|youtube-login\|status [...]` | Signs in to Google Workspace via `gog` (optionally chaining YouTube OAuth with `--with-youtube`), runs standalone YouTube OAuth PKCE reusing `gogcli`'s stored Desktop client, or inspects Workspace + YouTube readiness |
-| `ops install [--to <harness>] [--out <dir>] [--no-user-env]` / `ops uninstall` | Sets up `~/.ops/`, `ops` launcher, `serve.token`, `OPS_MCP_TOKEN`, and compiles target harness bundles |
+| `ops install [--profile <starter\|dev\|full>] [--to <harness>] [--out <dir>] [--no-user-env]` / `ops uninstall` | Sets up `~/.ops/`, `ops` launcher, `serve.token`, `OPS_MCP_TOKEN`, optional plugin profile (`starter` = core 10, `dev` = default lean suite, `full` = all plugins), and compiles target harness bundles |
 
 ## `litemcp` commands
 
