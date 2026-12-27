@@ -161,7 +161,7 @@ describe("Codex desktop config.toml MCP sync (RPT-0048 / RPT-0050)", () => {
     }
   });
 
-  it("prunes target-restricted plugins (e.g. cursor-only ops-models) and drops stale marketplace entries", () => {
+  it("prunes target-restricted plugins and preserves unrelated shared output folders", () => {
     const dir = mkdtempSync(join(tmpdir(), "tickit-target-prune-"));
     try {
       const pluginsRoot = join(dir, "plugins");
@@ -181,22 +181,26 @@ describe("Codex desktop config.toml MCP sync (RPT-0048 / RPT-0050)", () => {
       for (const out of [codexOut, cursorOut]) {
         mkdirSync(join(out, "ops-models"), { recursive: true });
         mkdirSync(join(out, "ops-core"), { recursive: true });
-        mkdirSync(join(out, "ops-removed"), { recursive: true });
+        mkdirSync(join(out, "ops-independent-example"), { recursive: true });
+        writeFileSync(join(out, "ops-independent-example", "sentinel.txt"), "independent plugin");
         mkdirSync(join(out, "third-party-plugin"), { recursive: true });
       }
 
-      assert.deepEqual(pruneNonTargetPlugins("codex", codexOut, pluginsRoot).sort(), [
-        "ops-models",
-        "ops-removed",
-      ]);
+      assert.deepEqual(pruneNonTargetPlugins("codex", codexOut, pluginsRoot), ["ops-models"]);
       assert.equal(existsSync(join(codexOut, "ops-models")), false);
-      assert.equal(existsSync(join(codexOut, "ops-removed")), false);
+      assert.equal(
+        readFileSync(join(codexOut, "ops-independent-example", "sentinel.txt"), "utf8"),
+        "independent plugin",
+      );
       assert.equal(existsSync(join(codexOut, "ops-core")), true);
       assert.equal(existsSync(join(codexOut, "third-party-plugin")), true);
 
-      assert.deepEqual(pruneNonTargetPlugins("cursor", cursorOut, pluginsRoot), ["ops-removed"]);
+      assert.deepEqual(pruneNonTargetPlugins("cursor", cursorOut, pluginsRoot), []);
       assert.equal(existsSync(join(cursorOut, "ops-models")), true);
-      assert.equal(existsSync(join(cursorOut, "ops-removed")), false);
+      assert.equal(
+        readFileSync(join(cursorOut, "ops-independent-example", "sentinel.txt"), "utf8"),
+        "independent plugin",
+      );
 
       const merged = mergeTickitMarketplace(
         {
@@ -214,6 +218,27 @@ describe("Codex desktop config.toml MCP sync (RPT-0048 / RPT-0050)", () => {
       assert.ok(names.includes("ops-core"));
       assert.ok(names.includes("custom-plugin"));
       assert.ok(!names.includes("ops-models"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prunes known retired Tickit plugins without pruning unknown folders", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tickit-retired-prune-"));
+    try {
+      const pluginsRoot = join(dir, "plugins");
+      const out = join(dir, "shared-out");
+      mkdirSync(pluginsRoot);
+      mkdirSync(join(out, "ops-models"), { recursive: true });
+      mkdirSync(join(out, "ops-independent-example"), { recursive: true });
+      writeFileSync(join(out, "ops-independent-example", "sentinel.txt"), "independent plugin");
+
+      assert.deepEqual(pruneNonTargetPlugins("cursor", out, pluginsRoot), ["ops-models"]);
+      assert.equal(existsSync(join(out, "ops-models")), false);
+      assert.equal(
+        readFileSync(join(out, "ops-independent-example", "sentinel.txt"), "utf8"),
+        "independent plugin",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
