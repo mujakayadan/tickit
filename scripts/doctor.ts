@@ -224,6 +224,69 @@ export function prekHookRow(repoRoot = REPO_ROOT): Row | null {
   );
 }
 
+/**
+ * Detect broken `GIT_CONFIG_COUNT` environment state (e.g. Windows Python/PowerShell hooks
+ * dropping empty `GIT_CONFIG_VALUE_<i>` entries so `git` fails inside pre-commit/prek with exit 128).
+ */
+export function gitConfigEnvRow(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Row | null {
+  const rawCount = env.GIT_CONFIG_COUNT?.trim();
+  if (!rawCount || rawCount === "0") return null;
+  const clearFix =
+    "clear GIT_CONFIG_COUNT (PowerShell: `Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_*, Env:GIT_CONFIG_VALUE_* -ErrorAction SilentlyContinue`; POSIX: `unset GIT_CONFIG_COUNT`) or define every GIT_CONFIG_KEY_<i>/GIT_CONFIG_VALUE_<i> pair";
+  if (!/^\d+$/.test(rawCount)) {
+    return toRow(
+      "git",
+      "GIT_CONFIG_COUNT environment",
+      null,
+      `invalid GIT_CONFIG_COUNT="${rawCount}" (causes git commands and hooks to fail with exit 128)`,
+      clearFix,
+    );
+  }
+  const count = Math.min(Number(rawCount), 256);
+  const missingValues: string[] = [];
+  const emptyWinValues: string[] = [];
+  const missingKeys: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const keyName = `GIT_CONFIG_KEY_${i}`;
+    const valName = `GIT_CONFIG_VALUE_${i}`;
+    const keyVal = env[keyName];
+    const cfgVal = env[valName];
+    if (keyVal === undefined) {
+      missingKeys.push(keyName);
+    }
+    if (cfgVal === undefined) {
+      missingValues.push(keyVal ? `${valName} (for ${keyName}=${keyVal})` : valName);
+    } else if (cfgVal === "" && platform === "win32") {
+      emptyWinValues.push(keyVal ? `${valName} (empty for ${keyName}=${keyVal})` : valName);
+    }
+  }
+  if (missingValues.length === 0 && emptyWinValues.length === 0 && missingKeys.length === 0) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (missingValues.length > 0) {
+    parts.push(`missing ${missingValues.join(", ")}`);
+  }
+  if (emptyWinValues.length > 0) {
+    parts.push(
+      `empty ${emptyWinValues.join(", ")} disappears when Windows Python/PowerShell hooks spawn git`,
+    );
+  }
+  if (missingKeys.length > 0) {
+    parts.push(`missing ${missingKeys.join(", ")}`);
+  }
+  return toRow(
+    "git",
+    "GIT_CONFIG_COUNT environment",
+    null,
+    `GIT_CONFIG_COUNT=${count} has ${parts.join("; ")} (causes pre-commit/prek git hooks to fail with exit 128)`,
+    clearFix,
+  );
+}
+
 function privilegedRow(id: string, cfg: Config | undefined): Row {
   const privileged = privilegedEnabled(id, cfg);
   return toRow(
@@ -394,6 +457,8 @@ async function main(): Promise<void> {
   );
   const prekRow = prekHookRow();
   if (prekRow) rows.push(prekRow);
+  const gitEnvRow = gitConfigEnvRow();
+  if (gitEnvRow) rows.push(gitEnvRow);
 
   let litemcpBin: ReturnType<typeof resolveBinary> | undefined;
   try {

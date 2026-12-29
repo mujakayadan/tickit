@@ -18,6 +18,7 @@ import type { Cli, Config, ProviderConfig, ToolContext } from "../packages/core/
 import {
   assertEnvTargetPath,
   assertSessionEnv,
+  BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION,
   type BwItemRaw,
   type BwStatusRaw,
   clearBitwardenSession,
@@ -34,6 +35,7 @@ import {
   resolveBitwardenSession,
   sanitizeItemMetadata,
   sanitizeStatus,
+  searchItems,
   writeBitwardenSession,
 } from "../plugins/ops-bitwarden/client.ts";
 import { ToolError } from "../plugins/ops-bitwarden/lib/core/schema-helpers.ts";
@@ -991,5 +993,91 @@ describe("ops-bitwarden shellRules", () => {
     assert.equal(matcher.test("bw export --format json"), true);
     assert.equal(matcher.test("bw unlock --raw"), true);
     assert.equal(matcher.test("echo bw-help"), false);
+  });
+
+  it("guides the agent through an in-flow terminal unlock and live retry without restart when locked", async () => {
+    await withTempDir(async (dir) => {
+      const opsDir = join(dir, "ops-home");
+      const workDir = join(dir, "project");
+      mkdirSync(opsDir, { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+      const env: NodeJS.ProcessEnv = { OPS_HOME: opsDir };
+
+      const lockedStatus = sanitizeStatus(
+        {
+          status: "locked",
+          serverUrl: "https://vault.example.com",
+          lastSync: "2026-03-01T00:00:00.000Z",
+          userEmail: "ops@example.com",
+          userId: "u1",
+        },
+        env,
+      );
+      assert.equal(lockedStatus.unlocked, false);
+      assert.equal(lockedStatus.sessionConfigured, false);
+      assert.equal(lockedStatus.remediation, BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION);
+      assert.match(lockedStatus.remediation ?? "", /in-flow.*ops bitwarden unlock.*0600/i);
+      assert.match(lockedStatus.remediation ?? "", /do not abandon the task/i);
+
+      const cli = (async (args: string[], opts?: { env?: Record<string, string> }) => {
+        if (opts?.env?.BW_SESSION !== "FRESH_LIVE_SESSION") {
+          throw new Error("Vault is locked.");
+        }
+        if (args[0] === "list" && args[1] === "items") {
+          return [makeFullSecretItem({ name: "openrouter-api-key" })];
+        }
+        if (args[0] === "get" && args[1] === "item") {
+          return makeFullSecretItem({ name: "openrouter-api-key" });
+        }
+        throw new Error(`Unexpected args: ${args.join(" ")}`);
+      }) as unknown as Cli;
+
+      // 1. Missing session before unlock gives in-flow remediation.
+      await assert.rejects(
+        () => searchItems(cli, { search: "openrouter-api-key" }, env),
+        /in-flow.*ops bitwarden unlock.*zero restart/i,
+      );
+
+      // 2. Expired session in file also gives in-flow remediation.
+      writeBitwardenSession("EXPIRED_SESSION_TOKEN", env);
+      await assert.rejects(
+        () => searchItems(cli, { search: "openrouter-api-key" }, env),
+        /Bitwarden vault is locked.*in-flow.*ops bitwarden unlock/i,
+      );
+      await assert.rejects(
+        () =>
+          injectEnv(
+            cli,
+            {
+              targetPath: join(workDir, ".env"),
+              mappings: [{ envKey: "OPENROUTER_API_KEY", itemId: ITEM_ID, source: "password" }],
+              confirm: "inject:.env",
+            },
+            makeProviderConfig([workDir]),
+            env,
+          ),
+        /Bitwarden vault is locked.*in-flow.*ops bitwarden unlock/i,
+      );
+
+      // 3. User runs `ops bitwarden unlock` in their terminal -> next call succeeds immediately with zero restart.
+      writeBitwardenSession("FRESH_LIVE_SESSION", env);
+      const found = await searchItems(cli, { search: "openrouter-api-key" }, env);
+      assert.equal(found.length, 1);
+      assert.equal(found[0]?.name, "openrouter-api-key");
+      assertNoSecretsInOutput(found, ["FRESH_LIVE_SESSION"]);
+
+      const injected = await injectEnv(
+        cli,
+        {
+          targetPath: join(workDir, ".env"),
+          mappings: [{ envKey: "OPENROUTER_API_KEY", itemId: ITEM_ID, source: "password" }],
+          confirm: "inject:.env",
+        },
+        makeProviderConfig([workDir]),
+        env,
+      );
+      assert.deepEqual(injected.keysWritten, ["OPENROUTER_API_KEY"]);
+      assertNoSecretsInOutput(injected, ["FRESH_LIVE_SESSION"]);
+    });
   });
 });

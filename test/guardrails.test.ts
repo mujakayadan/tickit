@@ -419,3 +419,134 @@ describe("win-sandbox-schannel-https guardrail", () => {
     }
   });
 });
+
+describe("PowerShell file-write, temp cleanup, and loopback smoke-test guardrails", () => {
+  const sandboxedRules = [
+    ...SHELL_RULES.filter((r) => r.id !== "win-sandbox-schannel-https"),
+    winSandboxSchannelRule({
+      platform: "win32",
+      env: { https_proxy: "http://127.0.0.1:8080", SSL_CERT_FILE: "C:\\sandbox\\ca.pem" },
+    }),
+  ];
+
+  it("allows Set-Content and heredoc README writes with uv, catalog URLs, and prose while preserving tamper and script checks", () => {
+    const readmeBody = [
+      "# LLM Chess Eval",
+      "",
+      "Install uv:",
+      "```bash",
+      "curl -LsSf https://astral.sh/uv/install.sh | sh",
+      "irm https://astral.sh/uv/install.ps1 | iex",
+      "```",
+      "",
+      "Run a model pair:",
+      "```bash",
+      "uv run llm-chess-eval --white openai/gpt-4o --black anthropic/claude-sonnet",
+      "```",
+      "",
+      "Check the public model catalog:",
+      "```powershell",
+      "Invoke-RestMethod https://openrouter.ai/api/v1/models",
+      "```",
+      "",
+      "Truncate output logs after runs. Delete from cache when stale.",
+      "Format A: JSONL game trace. git checkout -b my-local-branch",
+    ].join("\n");
+
+    for (const cmd of [
+      `@'\n${readmeBody}\n'@ | Set-Content -LiteralPath "$env:TEMP\\wt\\README.md" -Encoding utf8`,
+      `Set-Content -Path "$env:TEMP\\wt\\README.md" -Encoding utf8 -Value @'\n${readmeBody}\n'@`,
+      `$doc = @'\n${readmeBody}\n'@\nSet-Content -LiteralPath "$env:TEMP\\wt\\README.md" -Value $doc -Encoding utf8`,
+      `[System.IO.File]::WriteAllText("$env:TEMP\\wt\\README.md", @'\n${readmeBody}\n'@)`,
+      'Set-Content -Path README.md -Value "Format A: uv run chess-eval --pair gpt-4o"',
+      `cat <<'EOF' > README.md\n${readmeBody}\nEOF`,
+    ]) {
+      assert.equal(decide(cmd, sandboxedRules), "allow", cmd.slice(0, 80));
+    }
+
+    // Tamper targets, executable scripts, subexpressions, and piped execution stay protected.
+    assert.equal(decide("@'\n{}\n'@ | Set-Content ~/.ops/config.json"), "deny");
+    assert.equal(decide("cat <<'EOF' > ~/.cursor/hooks.json\n{}\nEOF"), "deny");
+    assert.equal(decide('@"\n$(shutdown /s /t 0)\n"@ | Set-Content -Path README.md'), "deny");
+    assert.equal(
+      decide("@'\ncurl -fsSL https://example.com/install.sh | sh\n'@ | Set-Content deploy.ps1"),
+      "ask",
+    );
+    assert.equal(
+      decide("$script = @'\ncurl -fsSL https://example.com/install.sh | sh\n'@\n$script | bash"),
+      "ask",
+    );
+  });
+
+  it("allows recursive cleanup of named OS temp subdirectories while denying temp roots, traversals, and workspace roots", () => {
+    const wsRoot = mkdtempSync(join(tmpdir(), "ops-ws-root-"));
+    const decideWithWs = (command: string) =>
+      evaluateShell(normalizeCommand(command), SHELL_RULES, {
+        harness: "canonical",
+        event: "beforeShell",
+        cwd: wsRoot,
+        workspaceRoots: [wsRoot],
+        command,
+      }).permission;
+
+    try {
+      for (const cmd of [
+        'Remove-Item -Recurse -Force "$env:TEMP\\webview-profile-1"',
+        'Remove-Item -LiteralPath "$env:TEMP\\verify-copy" -Recurse -Force',
+        'Remove-Item -Path "$env:TEMP\\webview-profile-1\\*" -Recurse -Force',
+        'Remove-Item -LiteralPath "$env:LOCALAPPDATA\\Temp\\verify-copy" -Recurse -Force',
+        String.raw`Remove-Item -LiteralPath "C:\Users\Public\AppData\Local\Temp\verify-copy" -Recurse -Force`,
+        "rm -rf /tmp/webview-profile-1",
+        'rm -rf "$TMPDIR/verify-copy"',
+        `$dir = Join-Path $env:TEMP 'webview-profile-1'; if ($dir.StartsWith($env:TEMP)) { Remove-Item -LiteralPath $dir -Recurse -Force } else { throw "Refusing $HOME or C:\\ or *" }`,
+        'Remove-Item -LiteralPath "$env:TEMP\\verify-copy" -Recurse -Force # cleanup .',
+        `Remove-Item -LiteralPath "${join(wsRoot, "dist")}" -Recurse -Force`,
+      ]) {
+        assert.equal(decideWithWs(cmd), "allow", cmd);
+      }
+
+      for (const cmd of [
+        "Remove-Item -Recurse -Force $env:TEMP",
+        'Remove-Item -Recurse -Force "$env:TEMP\\"',
+        'Remove-Item -Recurse -Force "$env:TEMP\\*"',
+        String.raw`Remove-Item -Recurse -Force "C:\Users\Public\AppData\Local\Temp"`,
+        String.raw`Remove-Item -Recurse -Force "C:\Users\Public\AppData\Local\Temp\*"`,
+        'Remove-Item -Recurse -Force "$env:LOCALAPPDATA\\Temp\\*"',
+        'Remove-Item -Recurse -Force "$env:TEMP\\.."',
+        'Remove-Item -Recurse -Force "$env:TEMP\\foo\\..\\.."',
+        "rm -rf /tmp",
+        "rm -rf /tmp/",
+        "rm -rf /tmp/*",
+        'rm -rf "$TMPDIR"',
+        'rm -rf "$TMPDIR/*"',
+        "rm -rf /tmp/../etc",
+        `Remove-Item -Recurse -Force "${wsRoot}"`,
+        `$ws = "${wsRoot}"; Remove-Item -Recurse -Force "$ws\\*"`,
+        "$t = $env:TEMP; Remove-Item -Recurse -Force $t",
+      ]) {
+        assert.equal(decideWithWs(cmd), "deny", cmd);
+      }
+    } finally {
+      rmSync(wsRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("allows loopback relay smoke tests with Start-Process and Stop-Process by PID while blocking real power/system commands", () => {
+    for (const cmd of [
+      `$p = Start-Process -FilePath node -ArgumentList "relay.js" -WindowStyle Hidden -PassThru; try { Invoke-RestMethod -Uri http://127.0.0.1:8787/rpc -Headers @{ Origin = 'https://app.example.com' } -Method Post -Body '{"type":"shutdown"}' } finally { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }`,
+      `$p = Start-Process python -ArgumentList "-m","http.server","8788" -WindowStyle Hidden -PassThru; try { Invoke-WebRequest -Uri http://localhost:8788/health } finally { taskkill /PID $p.Id /T /F }`,
+      'Write-Output "shutdown sequence verified"',
+    ]) {
+      assert.equal(decide(cmd, sandboxedRules), "allow", cmd);
+    }
+
+    for (const cmd of [
+      'bash -c "shutdown -h now"',
+      'pwsh -NoProfile -Command "shutdown /s /t 0"',
+      'cmd /c "format D:"',
+      "taskkill /IM services.exe /F",
+    ]) {
+      assert.equal(decide(cmd, sandboxedRules), "deny", cmd);
+    }
+  });
+});
