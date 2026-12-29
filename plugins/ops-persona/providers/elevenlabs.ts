@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { type PersonaEnvOptions, resolvePersonaEnv } from "../env.ts";
 import { ToolError } from "../lib/core/schema-helpers.ts";
 import type {
   SynthesizeRequest,
@@ -75,11 +76,11 @@ export function alignmentToWordTimings(alignment: AlignmentPayload | undefined):
   return { wordTimings, durationMs: Math.max(0, Math.round(lastEnd * 1000)) };
 }
 
-function apiKey(): string {
-  const key = process.env.ELEVENLABS_API_KEY?.trim();
+function apiKey(envOpts?: PersonaEnvOptions): string {
+  const key = resolvePersonaEnv("ELEVENLABS_API_KEY", envOpts);
   if (!key) {
     throw new ToolError(
-      "ELEVENLABS_API_KEY is not set. Configure it in your environment or via ops-bitwarden.",
+      "ELEVENLABS_API_KEY is not set. Configure it in ~/.ops/persona.env, your environment, or via ops-bitwarden.",
     );
   }
   return key;
@@ -88,14 +89,15 @@ function apiKey(): string {
 export function createElevenLabsProvider(
   fetchImpl: typeof fetch = fetch,
   baseUrl = DEFAULT_BASE_URL,
+  envOpts?: PersonaEnvOptions,
 ): VoiceProvider {
   return {
     id: "elevenlabs",
     displayName: "ElevenLabs",
-    isConfigured: () => Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
+    isConfigured: () => Boolean(resolvePersonaEnv("ELEVENLABS_API_KEY", envOpts)),
 
     async enrollVoice(req: VoiceEnrollRequest): Promise<VoiceEnrollResult> {
-      const key = apiKey();
+      const key = apiKey(envOpts);
       if (!req.samplePaths.length) {
         throw new ToolError("at least one audio sample file is required");
       }
@@ -138,7 +140,7 @@ export function createElevenLabsProvider(
     async synthesize(
       req: SynthesizeRequest,
     ): Promise<Omit<SynthesizeResult, "cached" | "cacheKey">> {
-      const key = apiKey();
+      const key = apiKey(envOpts);
       const modelId = req.modelId || DEFAULT_MODEL_ID;
       const url = `${baseUrl}/text-to-speech/${encodeURIComponent(req.voiceId)}/with-timestamps`;
       const payload: Record<string, unknown> = {

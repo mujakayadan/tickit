@@ -1,3 +1,4 @@
+import { resolvePersonaEnv } from "../env.ts";
 import { redact } from "../lib/core/redact.ts";
 import type { AvatarJobError } from "../types.ts";
 
@@ -23,7 +24,7 @@ export interface RawProviderErrorInput {
 function scrubEnvSecrets(text: string): string {
   let out = text;
   for (const envVar of PROVIDER_SECRET_ENV_VARS) {
-    const val = process.env[envVar]?.trim();
+    const val = resolvePersonaEnv(envVar);
     if (val && val.length >= 6 && out.includes(val)) {
       out = out.split(val).join("[REDACTED:provider-key]");
     }

@@ -150,6 +150,15 @@ function installHint(dist: string, missing: string[]): string {
     : `tlmgr install ${pkgs.join(" ")}`;
 }
 
+/** Strip optional trailing `.sty` and reject flag-like or path-traversal package names. */
+export function normalizePackageName(raw: string): string {
+  const name = raw.trim().replace(/\.sty$/i, "");
+  if (!name || name.includes("..") || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
+    throw new ToolError(`invalid package name "${raw}"`);
+  }
+  return name;
+}
+
 interface CompileJob {
   texPath: string;
   cwd: string;
@@ -368,30 +377,54 @@ const tools = [
     title: "LaTeX toolchain status",
     tier: "read",
     description:
-      "Report the TeX distribution, available engines, bibliography tools and PDF converters, and whether given packages are installed.",
+      "Report the TeX distribution, available engines, bibliography tools, PDF converters, default package availability, and optional requested .sty packages.",
     input: obj({
       packages: list(
-        str("Package name.", { pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$" }),
-        "Packages to check (default: tikz, pgfplots, standalone, amsmath, biblatex).",
-        { maxItems: 40 },
+        str("Package name (with or without trailing .sty).", {
+          pattern: "^[A-Za-z0-9._-]{1,64}$",
+        }),
+        "Optional packages (.sty) to probe via kpsewhich and return in requestedPackages.",
+        { maxItems: 25 },
       ),
     }),
     run: async (a) => {
+      const requestedNames = a.packages?.map(normalizePackageName);
       const engines = Object.fromEntries(ENGINES.map((e) => [e, available(e)]));
       const first = ENGINES.find((e) => engines[e]);
       const dist = first ? await distribution(first) : "none";
-      const packages: Record<string, boolean | null> = {};
-      for (const pkg of a.packages ?? DEFAULT_PACKAGES) {
-        if (!available("kpsewhich")) {
-          packages[pkg] = null;
-          continue;
-        }
+      const hasKpsewhich = available("kpsewhich");
+      const probed = new Map<string, boolean>();
+      const probeSty = async (pkg: string): Promise<boolean> => {
+        const cached = probed.get(pkg);
+        if (cached !== undefined) return cached;
         const res = await runCommand("kpsewhich", [`${pkg}.sty`], { timeoutMs: 30000 });
-        packages[pkg] = res.code === 0 && res.stdout.trim().length > 0;
+        const found = res.code === 0 && res.stdout.trim().length > 0;
+        probed.set(pkg, found);
+        return found;
+      };
+      const packages: Record<string, boolean | null> = {};
+      for (const pkg of DEFAULT_PACKAGES) {
+        packages[pkg] = hasKpsewhich ? await probeSty(pkg) : null;
       }
-      const missing = Object.entries(packages)
-        .filter(([, v]) => v === false)
-        .map(([k]) => k);
+      let requestedPackages: Record<string, boolean> | undefined;
+      if (requestedNames !== undefined) {
+        requestedPackages = {};
+        for (const pkg of requestedNames) {
+          requestedPackages[pkg] = hasKpsewhich ? await probeSty(pkg) : false;
+        }
+      }
+      const missing = [
+        ...new Set([
+          ...Object.entries(packages)
+            .filter(([, v]) => v === false)
+            .map(([k]) => k),
+          ...(hasKpsewhich && requestedPackages
+            ? Object.entries(requestedPackages)
+                .filter(([, v]) => !v)
+                .map(([k]) => k)
+            : []),
+        ]),
+      ];
       return {
         distribution: dist,
         engines,
@@ -402,6 +435,7 @@ const tools = [
           dvisvgm: available("dvisvgm"),
         },
         packages,
+        ...(requestedPackages !== undefined ? { requestedPackages } : {}),
         install: !first
           ? "Run `ops setup ops-latex` (MiKTeX on Windows, BasicTeX on macOS) or install TeX Live (tug.org/texlive)."
           : missing.length

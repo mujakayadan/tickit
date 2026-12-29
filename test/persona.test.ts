@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
@@ -15,7 +15,15 @@ import {
   captionGroups,
   chapterMetadata,
 } from "../plugins/ops-persona/compositor/timeline.ts";
-import { callTool } from "../plugins/ops-persona/lib/core/mcp-server.ts";
+import {
+  clearPersonaEnvCache,
+  type PersonaEnvKey,
+  parsePersonaDotenv,
+  parseWindowsRegistryEnv,
+  resolvePersonaEnv,
+  resolvePersonaEnvWithSource,
+} from "../plugins/ops-persona/env.ts";
+import { callTool, toolsForTier } from "../plugins/ops-persona/lib/core/mcp-server.ts";
 import personaProvider, { refreshJob } from "../plugins/ops-persona/provider.ts";
 import {
   alignmentToWordTimings,
@@ -31,8 +39,15 @@ import {
   createLocalVoiceProvider,
   resolveLocalBaseUrl,
 } from "../plugins/ops-persona/providers/local-http.ts";
+import { providerReadiness } from "../plugins/ops-persona/providers/registry.ts";
 import { createTavusProvider, mapTavusStatus } from "../plugins/ops-persona/providers/tavus.ts";
-import type { AvatarJobResult, ComposeScene, SceneCue } from "../plugins/ops-persona/types.ts";
+import type {
+  AvatarJobResult,
+  ComposeScene,
+  PersonaProfile,
+  SceneCue,
+  SynthesizeResult,
+} from "../plugins/ops-persona/types.ts";
 import {
   assertProfileName,
   computeCacheKey,
@@ -55,10 +70,17 @@ function setEnv(key: string, value: string | undefined): void {
 
 beforeEach(() => {
   workDir = mkdtempSync(join(tmpdir(), "ops-persona-test-"));
+  clearPersonaEnvCache();
+  setEnv("OPS_HOME", join(workDir, "ops-home"));
   setEnv("OPS_PERSONA_DIR", workDir);
+  setEnv("ELEVENLABS_API_KEY", undefined);
+  setEnv("HEYGEN_API_KEY", undefined);
+  setEnv("TAVUS_API_KEY", undefined);
+  setEnv("OPS_PERSONA_LOCAL_URL", undefined);
 });
 
 afterEach(() => {
+  clearPersonaEnvCache();
   for (const [k, v] of Object.entries(savedEnv)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -95,6 +117,225 @@ describe("ops-persona vault", () => {
     const b = computeCacheKey({ speed: 1, voiceId: "v1", text: "hello" });
     assert.equal(a, b);
     assert.match(a, /^[a-f0-9]{64}$/);
+  });
+
+  it("resolves persona_profile_get with optional name/profile, defaulting to default or sole profile", async () => {
+    const readTools = toolsForTier(personaProvider, "read");
+    const now = "2026-01-01T00:00:00.000Z";
+
+    await assert.rejects(
+      () => callTool(personaProvider, readTools, "persona_profile_get", {}),
+      /not found/,
+    );
+
+    saveProfile({
+      name: "founder",
+      createdAt: now,
+      updatedAt: now,
+      consentRecordedAt: now,
+      voice: { provider: "elevenlabs", voiceId: "v_founder" },
+    });
+
+    // When "default" is absent and only one profile exists, omitting name/profile returns it cleanly.
+    const sole = (await callTool(
+      personaProvider,
+      readTools,
+      "persona_profile_get",
+      {},
+    )) as PersonaProfile;
+    assert.equal(sole.name, "founder");
+
+    // Accepts either `name` or `profile` parameter, and rejects conflicting values.
+    const byProfileArg = (await callTool(personaProvider, readTools, "persona_profile_get", {
+      profile: "founder",
+    })) as PersonaProfile;
+    assert.equal(byProfileArg.name, "founder");
+
+    const byNameArg = (await callTool(personaProvider, readTools, "persona_profile_get", {
+      name: "founder",
+    })) as PersonaProfile;
+    assert.equal(byNameArg.name, "founder");
+
+    await assert.rejects(
+      () =>
+        callTool(personaProvider, readTools, "persona_profile_get", {
+          name: "founder",
+          profile: "default",
+        }),
+      /must match/,
+    );
+
+    // When multiple non-default profiles exist, omitting name asks for an explicit choice.
+    saveProfile({
+      name: "presenter",
+      createdAt: now,
+      updatedAt: now,
+      consentRecordedAt: now,
+    });
+    await assert.rejects(
+      () => callTool(personaProvider, readTools, "persona_profile_get", {}),
+      /founder, presenter/,
+    );
+
+    // Once "default" exists, omitting name returns "default".
+    saveProfile({
+      name: "default",
+      createdAt: now,
+      updatedAt: now,
+      consentRecordedAt: now,
+      voice: { provider: "elevenlabs", voiceId: "v_default" },
+    });
+    const def = (await callTool(
+      personaProvider,
+      readTools,
+      "persona_profile_get",
+      {},
+    )) as PersonaProfile;
+    assert.equal(def.name, "default");
+    assert.equal(def.voice?.voiceId, "v_default");
+  });
+});
+
+describe("ops-persona multi-source env resolution", () => {
+  it("parses allowlisted keys from persona.env and hot-reloads across read and write tiers", async () => {
+    const opsHomeDir = join(workDir, "ops-home");
+    mkdirSync(opsHomeDir, { recursive: true });
+    writeFileSync(
+      join(opsHomeDir, "persona.env"),
+      [
+        "\uFEFF# Persona provider credentials",
+        'ELEVENLABS_API_KEY="el_from_persona_env_12345"',
+        "export HEYGEN_API_KEY='hg_from_persona_env_67890'",
+        "OPS_PERSONA_LOCAL_URL=http://127.0.0.1:8765 # local inference",
+        "UNRELATED_SECRET=must_not_be_loaded",
+      ].join("\n"),
+    );
+
+    const parsed = parsePersonaDotenv(readFileSync(join(opsHomeDir, "persona.env"), "utf8"));
+    assert.deepEqual(parsed, {
+      ELEVENLABS_API_KEY: "el_from_persona_env_12345",
+      HEYGEN_API_KEY: "hg_from_persona_env_67890",
+      OPS_PERSONA_LOCAL_URL: "http://127.0.0.1:8765",
+    });
+
+    // Read-tier status sees file-backed keys even when process.env omits them.
+    const readiness = providerReadiness();
+    assert.equal(readiness.voice.elevenlabs.configured, true);
+    assert.equal(readiness.voice.elevenlabs.source, "file");
+    assert.equal(readiness.avatar.heygen.configured, true);
+    assert.equal(readiness.avatar.heygen.source, "file");
+    assert.equal(readiness.avatar.tavus.configured, false);
+    assert.equal(readiness.avatar.tavus.source, "none");
+
+    // Write-tier persona_speak uses the hot-reloaded key from ~/.ops/persona.env when process.env is stripped.
+    const now = "2026-01-01T00:00:00.000Z";
+    saveProfile({
+      name: "default",
+      createdAt: now,
+      updatedAt: now,
+      consentRecordedAt: now,
+      voice: { provider: "elevenlabs", voiceId: "voice_env_test" },
+    });
+
+    const seenKeys: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenKeys.push(headers["xi-api-key"] ?? "");
+      return new Response(
+        JSON.stringify({
+          audio_base64: Buffer.from("AUDIO").toString("base64"),
+          alignment: {
+            characters: ["H", "i"],
+            character_start_times_seconds: [0, 0.05],
+            character_end_times_seconds: [0.05, 0.12],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const writeTools = toolsForTier(personaProvider, "write");
+      const first = (await callTool(personaProvider, writeTools, "persona_speak", {
+        profile: "default",
+        text: "Hi",
+        bypassCache: true,
+      })) as SynthesizeResult;
+      assert.equal(first.cached, false);
+      assert.equal(seenKeys[0], "el_from_persona_env_12345");
+
+      // Hot-reload updated persona.env on next call without restart.
+      writeFileSync(join(opsHomeDir, "persona.env"), "ELEVENLABS_API_KEY=el_rotated_key_99999\n");
+      await callTool(personaProvider, writeTools, "persona_speak", {
+        profile: "default",
+        text: "Hi",
+        bypassCache: true,
+      });
+      assert.equal(seenKeys[1], "el_rotated_key_99999");
+
+      // process.env takes precedence over persona.env.
+      setEnv("ELEVENLABS_API_KEY", "el_process_override_11111");
+      assert.deepEqual(resolvePersonaEnvWithSource("ELEVENLABS_API_KEY"), {
+        value: "el_process_override_11111",
+        source: "env",
+      });
+
+      // Error scrubbing also redacts secrets loaded from persona.env when process.env is unset.
+      setEnv("ELEVENLABS_API_KEY", undefined);
+      assert.equal(
+        sanitizeErrorText("Upstream rejected key el_rotated_key_99999"),
+        "Upstream rejected key [REDACTED:provider-key]",
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("supports Windows HKCU\\Environment fallback while keeping custom env tests hermetic", () => {
+    const regOutput = [
+      "HKEY_CURRENT_USER\\Environment",
+      "    Path    REG_EXPAND_SZ    %USERPROFILE%\\bin",
+      "    ELEVENLABS_API_KEY    REG_SZ    el_win_reg_key_777",
+      "    OPS_PERSONA_DIR    REG_EXPAND_SZ    %USERPROFILE%\\.ops\\custom-persona",
+      "    OTHER_KEY    REG_SZ    ignored_secret",
+    ].join("\r\n");
+
+    const parsedReg = parseWindowsRegistryEnv(regOutput, { USERPROFILE: "C:\\Users\\TestUser" });
+    const regLookup = (k: PersonaEnvKey): string | undefined => parsedReg[k];
+    assert.deepEqual(parsedReg, {
+      ELEVENLABS_API_KEY: "el_win_reg_key_777",
+      OPS_PERSONA_DIR: "C:\\Users\\TestUser\\.ops\\custom-persona",
+    });
+
+    // Custom isolated env without registryLookup never leaks host files or host registry.
+    assert.equal(
+      resolvePersonaEnv("ELEVENLABS_API_KEY", { env: {}, platform: "win32" }),
+      undefined,
+    );
+
+    // Explicit registryLookup resolves on win32 when env and persona.env do not define the key.
+    assert.deepEqual(
+      resolvePersonaEnvWithSource("ELEVENLABS_API_KEY", {
+        env: {},
+        platform: "win32",
+        registryLookup: regLookup,
+      }),
+      {
+        value: "el_win_reg_key_777",
+        source: "registry",
+      },
+    );
+
+    // Non-Windows platforms ignore registryLookup.
+    assert.equal(
+      resolvePersonaEnv("ELEVENLABS_API_KEY", {
+        env: {},
+        platform: "linux",
+        registryLookup: regLookup,
+      }),
+      undefined,
+    );
   });
 });
 

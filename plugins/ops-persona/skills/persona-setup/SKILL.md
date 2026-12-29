@@ -14,7 +14,15 @@ Call `persona_status` (`ops-persona-read`). Verify:
 - At least one voice provider (`ELEVENLABS_API_KEY` or `OPS_PERSONA_LOCAL_URL`) is configured.
 - At least one avatar provider (`HEYGEN_API_KEY`, `TAVUS_API_KEY`, or `OPS_PERSONA_LOCAL_URL`) is configured.
 
-Store API keys in environment variables or inject them blindly with `ops-bitwarden` (`bitwarden_inject_env`). Never paste keys into chat or commit them.
+### Credential configuration (`~/.ops/persona.env`)
+
+Both `ops-persona-read` (HTTP hub) and `ops-persona-write` (stdio subprocess) resolve `ELEVENLABS_API_KEY`, `HEYGEN_API_KEY`, `TAVUS_API_KEY`, `OPS_PERSONA_LOCAL_URL`, and `OPS_PERSONA_DIR` in order from:
+
+1. Process environment variables (`process.env`).
+2. `~/.ops/persona.env` (or `$OPS_HOME/persona.env`), parsed as `KEY=VALUE` lines and hot-reloaded on every call so desktop harnesses that spawn stdio write servers with a minimal environment pick up credentials immediately without restarting.
+3. Windows user environment (`HKCU\Environment`) on Windows hosts.
+
+Keep `~/.ops/persona.env` restricted to owner-only permissions (`chmod 600 ~/.ops/persona.env` / `mode 0600`) or populate keys blindly with `ops-bitwarden` (`bitwarden_inject_env`). Never paste secret values into chat or commit them.
 
 ## 2. Guided single-recording onboarding (2-minute calibration video)
 

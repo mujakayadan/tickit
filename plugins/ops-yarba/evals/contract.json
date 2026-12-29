@@ -1,5 +1,8 @@
 [
   { "name": "resume list rejects limit below 1", "server": "read", "tool": "yarba_resume_list", "arguments": { "limit": 0 }, "expectError": "must be >= 1" },
+  { "name": "portfolio rejects empty section filter", "server": "read", "tool": "yarba_portfolio", "arguments": { "section": "" }, "expectError": "too short" },
+  { "name": "portfolio rejects empty sections array", "server": "read", "tool": "yarba_portfolio", "arguments": { "sections": [] }, "expectError": "needs at least 1" },
+  { "name": "portfolio rejects unknown arguments", "server": "read", "tool": "yarba_portfolio", "arguments": { "extra": true }, "expectError": "is not allowed" },
   { "name": "resume list rejects limit above 50", "server": "read", "tool": "yarba_resume_list", "arguments": { "limit": 51 }, "expectError": "must be <= 50" },
   { "name": "resume list rejects empty searchTerm", "server": "read", "tool": "yarba_resume_list", "arguments": { "searchTerm": "" }, "expectError": "too short" },
   { "name": "resume get rejects malformed resumeId", "server": "read", "tool": "yarba_resume_get", "arguments": { "resumeId": "../secret" }, "expectError": "Invalid arguments" },

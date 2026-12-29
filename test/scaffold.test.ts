@@ -87,6 +87,13 @@ describe("scaffold buildAnswers", () => {
       /not available for typescript/,
     );
   });
+  it("supports both typescript/next and typescript/library profiles", () => {
+    const lib = buildAnswers({ ...base, language: "typescript", profile: "library" });
+    assert.equal(lib.language, "typescript");
+    assert.equal(lib.typescript_profile, "library");
+    const next = buildAnswers({ ...base, language: "typescript", profile: "next" });
+    assert.equal(next.typescript_profile, "next");
+  });
   it("rejects options for another language", () => {
     assert.throws(() => buildAnswers({ ...base, group_id: "com.acme" }), /only applies to java/);
   });

@@ -25,7 +25,7 @@ Review the **changes**: the files and hints in the request, or `git diff` (plus 
 
 | Area | Look for |
 | --- | --- |
-| Simplicity | What current requirement justifies each extra dependency, layer, option, runtime version or CI job? Compare CI with the deployment image and documented support policy. For a single-runtime app, prefer one version. When multiple versions are supported, keep compatibility tests and run version-independent checks once. |
+| Simplicity | What current requirement justifies each extra dependency, layer, option, runtime version, OS runner or CI job? Compare CI interpreter/OS matrices against the deployment runtime (`Dockerfile`, runtime config, `engines` / `requires-python`) and explicit support commitments. Flag multi-version interpreter or OS matrices on single-runtime deployed applications where one target matches production; allow justified multi-version or multi-OS compatibility testing for published libraries and cross-platform CLIs. Flag repeating version-independent lint, format, schema and typecheck checks across matrix legs where one job suffices. |
 | History | Comments, docs, rules, skills, notes or commit-style prose in files that say what changed, what it used to be, corrections or "now" narration. Docs that describe migrations or old behavior. |
 | Compatibility | Aliases for old names, re-exports kept "for compatibility", optional parameters that only serve old callers, fallbacks that read old config keys or file formats, `legacy`/`old`/`v1` duplicates, `@deprecated` code the repo itself still owns |
 | Dead code | Unused exports, functions, parameters, options, branches, feature flags, files, assets, config entries or dependencies; commented-out code; unreachable code after a refactor |

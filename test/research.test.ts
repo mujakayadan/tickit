@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
 import type { ToolContext } from "../packages/core/types.ts";
-import type { ResearchClient } from "../plugins/ops-research/client.ts";
+import {
+  liveClient,
+  parseRetryAfter,
+  type ResearchClient,
+  SourceError,
+} from "../plugins/ops-research/client.ts";
 import provider, { appendBib } from "../plugins/ops-research/provider.ts";
 import {
   abstractFromIndex,
@@ -19,6 +24,7 @@ import {
   worksFromArxiv,
 } from "../plugins/ops-research/records.ts";
 import { getWork, relatedWorks, searchWorks } from "../plugins/ops-research/search.ts";
+import { REPO_ROOT } from "../scripts/lib.ts";
 
 const attention: Work = {
   title: "Attention Is All You Need",
@@ -161,8 +167,13 @@ describe("records from each index", () => {
   it("reports a source failure and still returns the others", async () => {
     const client = fakeClient(
       (url) => {
-        if (url.includes("semanticscholar"))
-          throw new Error("api.semanticscholar.org returned 429");
+        if (url.includes("semanticscholar")) {
+          throw new SourceError("api.semanticscholar.org rate-limited.", {
+            status: 429,
+            rateLimited: true,
+            retryAfterSeconds: 45,
+          });
+        }
         return { results: [] };
       },
       () => ARXIV,
@@ -175,7 +186,46 @@ describe("records from each index", () => {
       client,
     );
     assert.equal(found.works.length, 2);
-    assert.match(found.warnings.join(" "), /semanticscholar/);
+    assert.match(found.warnings.join(" "), /semanticscholar.*retryAfterSeconds: 45/);
+    assert.deepEqual(found.sourceStatus, {
+      openAlex: { ok: true },
+      arxiv: { ok: true },
+      semanticScholar: {
+        ok: false,
+        rateLimited: true,
+        retryAfterSeconds: 45,
+        error: "api.semanticscholar.org rate-limited. (retryAfterSeconds: 45)",
+      },
+    });
+  });
+
+  it("captures Retry-After on HTTP 429 and includes retryAfterSeconds when sole source fails", async () => {
+    const now = Date.UTC(2026, 5, 1, 12, 0, 0);
+    assert.equal(parseRetryAfter("30", now), 30);
+    assert.equal(parseRetryAfter("0", now), 0);
+    assert.equal(parseRetryAfter("Mon, 01 Jun 2026 12:01:15 GMT", now), 75);
+    assert.equal(parseRetryAfter("not-a-date", now), undefined);
+    assert.equal(parseRetryAfter(null, now), undefined);
+
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response("Too Many Requests", {
+        status: 429,
+        headers: { "Retry-After": "60" },
+      })) as unknown as typeof fetch;
+    try {
+      await assert.rejects(
+        async () => searchWorks("attention", ["semanticscholar"], 5, undefined, liveClient()),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, /retryAfterSeconds:\s*60|"retryAfterSeconds":60/);
+          assert.match(err.message, /"rateLimited":true/);
+          return true;
+        },
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 
   it("resolves a DOI from the first index that has it", async () => {
@@ -332,5 +382,37 @@ describe("research_save paths", () => {
     await assert.rejects(async () => {
       await save.run({ ...args, file: missing }, context([]));
     }, /does not exist/);
+  });
+});
+
+describe("research skills standards", () => {
+  it("routes code-backed paper drafts to tracked paper/ files via ops-latex", () => {
+    const workflow = readFileSync(
+      join(REPO_ROOT, "plugins", "ops-research", "skills", "research-workflow", "SKILL.md"),
+      "utf8",
+    );
+    assert.match(workflow, /paper\/main\.tex/);
+    assert.match(workflow, /paper\/refs\.bib/);
+    assert.match(workflow, /paper\/figures\//);
+    assert.match(workflow, /paper\/main\.pdf/);
+    assert.match(workflow, /\\begin\{abstract\}/);
+    assert.match(workflow, /latex_preview/);
+    assert.match(workflow, /sourceStatus/);
+  });
+
+  it("codifies claim-status taxonomy, Lean 4 verification, experiment arms, and Theorem hygiene", () => {
+    const publisher = readFileSync(
+      join(REPO_ROOT, "plugins", "ops-research", "skills", "research-paper-publisher", "SKILL.md"),
+      "utf8",
+    );
+    for (const status of ["formal", "derived", "assumption", "observational", "conjecture"]) {
+      assert.match(publisher, new RegExp(`\`${status}\``));
+    }
+    assert.match(publisher, /lean-toolchain/);
+    assert.match(publisher, /sorry/);
+    assert.match(publisher, /axiom/);
+    assert.match(publisher, /leanprover\/lean-action@[0-9a-f]{40}/);
+    assert.match(publisher, /Experiment Arms Documentation Standard/);
+    assert.match(publisher, /Reserve `Theorem`, `Lemma`, `Proposition`/);
   });
 });

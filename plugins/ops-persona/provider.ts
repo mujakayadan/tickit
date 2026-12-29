@@ -98,6 +98,31 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function resolveRequestedProfile(args: {
+  name?: string | undefined;
+  profile?: string | undefined;
+}): PersonaProfile {
+  if (args.name && args.profile && args.name !== args.profile) {
+    throw new ToolError("name and profile must match when both are provided");
+  }
+  const explicit = args.name ?? args.profile;
+  if (explicit) {
+    const found = getProfile(explicit);
+    if (!found) throw new ToolError(`persona profile "${explicit}" not found`);
+    return found;
+  }
+  const defaultProfile = getProfile("default");
+  if (defaultProfile) return defaultProfile;
+  const all = listProfiles();
+  if (all.length === 1 && all[0]) return all[0];
+  if (all.length === 0) {
+    throw new ToolError('persona profile "default" not found (no profiles enrolled in vault)');
+  }
+  throw new ToolError(
+    `persona profile "default" not found; specify one of: ${all.map((p) => p.name).join(", ")}`,
+  );
+}
+
 export async function refreshJob(
   jobId: string,
   fetchImpl?: typeof fetch,
@@ -180,13 +205,13 @@ const tools = [
     name: "persona_profile_get",
     title: "Get persona profile",
     tier: "read",
-    description: "Fetch one persona profile by name from the local vault.",
-    input: obj({ name: PROFILE_NAME }, ["name"]),
-    run: (a) => {
-      const profile = getProfile(a.name);
-      if (!profile) throw new ToolError(`persona profile "${a.name}" not found`);
-      return profile;
-    },
+    description:
+      "Fetch one persona profile from the local vault. Defaults to 'default', or the sole enrolled profile when only one exists.",
+    input: obj({
+      name: PROFILE_NAME,
+      profile: PROFILE_NAME,
+    }),
+    run: (a) => resolveRequestedProfile({ name: a.name, profile: a.profile }),
   }),
   tool({
     name: "persona_check_sample",

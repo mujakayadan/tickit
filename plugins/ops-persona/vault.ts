@@ -8,8 +8,9 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { resolvePersonaEnv } from "./env.ts";
+import { opsHome } from "./lib/core/config.ts";
 import { ToolError } from "./lib/core/schema-helpers.ts";
 import type { JobRecord, PersonaProfile } from "./types.ts";
 
@@ -18,8 +19,8 @@ export const CACHE_KEY_RE = /^[a-f0-9]{64}$/;
 export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
 
 export function personaDir(): string {
-  const override = process.env.OPS_PERSONA_DIR?.trim();
-  return override || join(homedir(), ".ops", "persona");
+  const override = resolvePersonaEnv("OPS_PERSONA_DIR");
+  return override || join(opsHome(), "persona");
 }
 
 export function profilesDir(): string {
