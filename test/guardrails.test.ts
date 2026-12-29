@@ -523,8 +523,45 @@ describe("PowerShell file-write, temp cleanup, and loopback smoke-test guardrail
         `Remove-Item -Recurse -Force "${wsRoot}"`,
         `$ws = "${wsRoot}"; Remove-Item -Recurse -Force "$ws\\*"`,
         "$t = $env:TEMP; Remove-Item -Recurse -Force $t",
+        '$t = $env:TMP; Remove-Item -Recurse -Force "$t\\*"',
+        '$t = $env:TMPDIR; rm -rf "$t"',
       ]) {
         assert.equal(decideWithWs(cmd), "deny", cmd);
+      }
+
+      // Simulate Linux (`ubuntu-latest`) where TEMP, TMP, and TMPDIR may all be unset.
+      const savedTempEnv = Object.entries(process.env).filter(([k]) =>
+        /^(?:TEMP|TMP|TMPDIR)$/i.test(k),
+      );
+      try {
+        for (const [k] of savedTempEnv) delete process.env[k];
+
+        for (const cmd of [
+          "$t = $env:TEMP; Remove-Item -Recurse -Force $t",
+          '$t = ${env:TEMP}; Remove-Item -Recurse -Force "$t\\"',
+          '$t = $env:TMP; Remove-Item -Recurse -Force "$t\\*"',
+          '$t = $env:TMPDIR; Remove-Item -Recurse -Force "$t"',
+          '$t = $env:TEMP; Remove-Item -Recurse -Force "$t\\.."',
+          '$t = $env:TEMP; rm -rf "$t"',
+          't="$TMPDIR"; rm -rf "$t"',
+          't="$TEMP"; rm -rf "$t/*"',
+          't="${TMP}"; rm -rf "$t/"',
+        ]) {
+          assert.equal(decideWithWs(cmd), "deny", `unset TEMP/TMP/TMPDIR: ${cmd}`);
+        }
+
+        for (const cmd of [
+          '$t = $env:TEMP; Remove-Item -Recurse -Force "$t\\webview-profile-1"',
+          't="$TMPDIR"; rm -rf "$t/webview-profile-1"',
+          "$tmp = Join-Path $env:TEMP 'webview-profile-1'; Remove-Item -LiteralPath $tmp -Recurse -Force",
+          'tmp=$(mktemp -d); rm -rf "$tmp"',
+        ]) {
+          assert.equal(decideWithWs(cmd), "allow", `unset TEMP/TMP/TMPDIR: ${cmd}`);
+        }
+      } finally {
+        for (const [k, v] of savedTempEnv) {
+          if (v !== undefined) process.env[k] = v;
+        }
       }
     } finally {
       rmSync(wsRoot, { recursive: true, force: true });

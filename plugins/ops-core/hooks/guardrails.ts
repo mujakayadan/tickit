@@ -38,7 +38,7 @@ const CMD = String.raw`(?:^|[;&|({\x60]\s*|${NESTED_SHELL_QUOTE}|\b(?:sudo|doas|
 // Deletion targets that wipe a whole tree: roots, home, OS temp roots, cwd, parent traversal, glob-all, or .git.
 const PATH_DOTDOT = String.raw`[^\s;&|{}'"]*(?:^|[\\/])\.\.(?:[\\/][^\s;&|{}'"]*)?`;
 const UNIX_TEMP_ROOT = String.raw`(?:\/tmp|(?:\$TMPDIR|\$\{TMPDIR\}))(?:\/\*?)?`;
-const WIN_TEMP_ROOT = String.raw`(?:(?:\$env:TEMP|\$\{env:TEMP\}|\$env:TMP|\$\{env:TMP\}|%TEMP%|%TMP%)|(?:[A-Za-z]:[\\/]+Users[\\/]+[^\\/'"\s;&|{}]+|\$env:USERPROFILE|\$HOME|~)[\\/]+AppData[\\/]+Local[\\/]+Temp|(?:\$env:LOCALAPPDATA|%LOCALAPPDATA%)[\\/]+Temp)(?:[\\/]\*?)?`;
+const WIN_TEMP_ROOT = String.raw`(?:(?:\$env:(?:TEMP|TMP|TMPDIR)|\$\{env:(?:TEMP|TMP|TMPDIR)\}|%(?:TEMP|TMP|TMPDIR)%)|(?:[A-Za-z]:[\\/]+Users[\\/]+[^\\/'"\s;&|{}]+|\$env:USERPROFILE|\$HOME|~)[\\/]+AppData[\\/]+Local[\\/]+Temp|(?:\$env:LOCALAPPDATA|%LOCALAPPDATA%)[\\/]+Temp)(?:[\\/]\*?)?`;
 const UNIX_TARGET = String.raw`['"]?(?:\/\*?|~\/?\*?|\$(?:HOME|\{HOME\})\/?\*?|\.\/?\*?|\.\.\/?\*?|\*|\.git\/?|${UNIX_TEMP_ROOT}|${PATH_DOTDOT}|\/(?:etc|usr|bin|sbin|lib|boot|var|home|root|opt|Users|System|Applications)\/?)['"]?`;
 const WIN_TARGET = String.raw`['"]?(?:[A-Za-z]:\\?\*?|~[\\/]?~?\*?|~[\\/]\*|\$(?:HOME|\{HOME\})(?:[\\/]\*?)?|\$env:USERPROFILE(?:[\\/]\*?)?|\$env:SystemRoot(?:[\\/]\*?)?|\.[\\/]?\*?|\.\.[\\/]?|\*|\.git[\\/]?|${WIN_TEMP_ROOT}|${PATH_DOTDOT}|[A-Za-z]:\\Users\\[^\\/'"\s;&|{}]+\\?\*?|[A-Za-z]:\\(?:Windows|Users|Program Files(?: \(x86\))?)\\?\*?)['"]?`;
 const END = String.raw`(?=\s|$|;|&|\|)`;
@@ -252,6 +252,18 @@ function lookupEnv(name: string, env: NodeJS.ProcessEnv = process.env): string |
   return undefined;
 }
 
+const TEMP_ENV_VARS = new Set(["TEMP", "TMP", "TMPDIR"]);
+const HOME_ENV_VARS = new Set(["HOME", "USERPROFILE"]);
+
+function lookupPathEnv(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const direct = lookupEnv(name, env);
+  if (direct) return direct;
+  const upper = name.toUpperCase();
+  if (TEMP_ENV_VARS.has(upper)) return tmpdir();
+  if (HOME_ENV_VARS.has(upper)) return homedir();
+  return undefined;
+}
+
 function lookupLocalVar(name: string, localVars?: ReadonlyMap<string, string>): string | undefined {
   if (!localVars) return undefined;
   const directLocal = localVars.get(name);
@@ -263,12 +275,24 @@ function lookupLocalVar(name: string, localVars?: ReadonlyMap<string, string>): 
   return undefined;
 }
 
-function lookupVar(
+type LocalPathVars = ReadonlyMap<string, string | null>;
+
+function lookupLocalPathVar(
   name: string,
-  localVars?: ReadonlyMap<string, string>,
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  return lookupLocalVar(name, localVars) ?? lookupEnv(name, env);
+  localVars?: LocalPathVars,
+): { shadowed: true; value: string | undefined } | { shadowed: false } {
+  if (!localVars) return { shadowed: false };
+  if (localVars.has(name)) {
+    const direct = localVars.get(name);
+    return { shadowed: true, value: direct?.trim() || undefined };
+  }
+  const upper = name.toUpperCase();
+  for (const [key, value] of localVars) {
+    if (key.toUpperCase() === upper) {
+      return { shadowed: true, value: value?.trim() || undefined };
+    }
+  }
+  return { shadowed: false };
 }
 
 /** Expand only same-command literal variables (`$var`, `${var}`); never reads process.env or `~`. */
@@ -478,14 +502,11 @@ function resolveGitBranchVars(normalized: string): string {
   return out;
 }
 
-function expandKnownPathVars(
-  raw: string,
-  localVars?: ReadonlyMap<string, string>,
-): string | undefined {
+function expandKnownPathVars(raw: string, localVars?: LocalPathVars): string | undefined {
   if (/`|\$\(/.test(raw)) return undefined;
   let missing = false;
   const subEnv = (_match: string, name: string): string => {
-    const value = lookupEnv(name);
+    const value = lookupPathEnv(name);
     if (!value) {
       missing = true;
       return "";
@@ -493,7 +514,8 @@ function expandKnownPathVars(
     return value;
   };
   const subAny = (_match: string, name: string): string => {
-    const value = lookupVar(name, localVars);
+    const local = lookupLocalPathVar(name, localVars);
+    const value = local.shadowed ? local.value : lookupPathEnv(name);
     if (!value) {
       missing = true;
       return "";
@@ -511,10 +533,14 @@ function expandKnownPathVars(
   return expanded;
 }
 
-function trackLocalVarAssignment(segment: string, localVars: Map<string, string>): boolean {
+function trackLocalVarAssignment(segment: string, localVars: Map<string, string | null>): boolean {
   const psMatch = segment.match(/^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
-  const shMatch = psMatch ? null : segment.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
-  const match = psMatch ?? shMatch;
+  const shDeclMatch = psMatch
+    ? null
+    : segment.match(/^(?:export|local|readonly)\s+([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
+  const shBareMatch =
+    psMatch || shDeclMatch ? null : segment.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
+  const match = psMatch ?? shDeclMatch ?? shBareMatch;
   if (!match?.[1] || match[2] === undefined) return false;
   const name = match[1];
   const rawVal = match[2].trim();
@@ -523,6 +549,10 @@ function trackLocalVarAssignment(segment: string, localVars: Map<string, string>
   const isDoubleQuoted =
     rawVal.startsWith('"') && rawVal.endsWith('"') && !rawVal.slice(1, -1).includes('"');
   const isBareToken = /^\S+$/.test(rawVal);
+  const isSingleCmdSub = /^(?:\$\([^;&|]+\)|`[^`]+`)$/.test(rawVal);
+  if (shBareMatch && !isSingleQuoted && !isDoubleQuoted && !isBareToken && !isSingleCmdSub) {
+    return false;
+  }
 
   let resolved: string | undefined;
   if (isSingleQuoted) {
@@ -535,7 +565,7 @@ function trackLocalVarAssignment(segment: string, localVars: Map<string, string>
   for (const existing of [...localVars.keys()]) {
     if (existing.toUpperCase() === name.toUpperCase()) localVars.delete(existing);
   }
-  if (resolved) localVars.set(name, resolved);
+  localVars.set(name, resolved ?? null);
   return true;
 }
 
@@ -547,7 +577,7 @@ interface ResolvedDir {
 function resolveTargetDir(
   base: string | undefined,
   target: string,
-  localVars?: ReadonlyMap<string, string>,
+  localVars?: LocalPathVars,
 ): ResolvedDir | undefined {
   const trimmed = target.trim();
   const singleQuoted = trimmed.startsWith("'") && trimmed.endsWith("'");
@@ -567,7 +597,7 @@ function resolveGitRepoForSegment(
   segment: string,
   activeCwd: string | undefined,
   fallbackCwd: string | undefined,
-  localVars?: ReadonlyMap<string, string>,
+  localVars?: LocalPathVars,
 ): { cwd: string | undefined; overridden: boolean } {
   const tokens = tokenizeArgs(segment);
   const gitIdx = tokens.findIndex((t) => /^git(?:\.exe)?$/i.test(t));
@@ -615,7 +645,7 @@ function gitTargetsEnvBranch(p: CanonicalHookInput, ruleRe: RegExp): boolean {
 
   const normalized = normalizeCommand(p.command);
   const dirStack: DirFrame[] = [{ dir: baseCwd, uncertain: false }];
-  const localVars = new Map<string, string>();
+  const localVars = new Map<string, string | null>();
   const currentFrame = (): DirFrame =>
     dirStack[dirStack.length - 1] ?? { dir: baseCwd, uncertain: false };
 
@@ -913,12 +943,60 @@ function isSameOrAncestorPath(candidate: string, protectedRoot: string): boolean
   return normRoot.startsWith(prefix);
 }
 
+function splitSubBlocks(rawSegment: string): string[] {
+  const blocks: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let exprBraceDepth = 0;
+  for (let i = 0; i < rawSegment.length; i += 1) {
+    const ch = rawSegment[i] ?? "";
+    const prev = i > 0 ? (rawSegment[i - 1] ?? "") : "";
+    if (quote) {
+      current += ch;
+      const escapedDoubleQuote =
+        quote === '"' && prev === "\\" && rawSegment.indexOf('"', i + 1) !== -1;
+      if (ch === quote && !escapedDoubleQuote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "{" && (prev === "$" || prev === "@" || exprBraceDepth > 0)) {
+      exprBraceDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "}" && exprBraceDepth > 0) {
+      exprBraceDepth -= 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "{" || ch === "}") {
+      const cleaned = current.replace(/^(?:try|finally|else|catch)\b\s*/i, "").trim();
+      if (cleaned) blocks.push(cleaned);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const tail = current.replace(/^(?:try|finally|else|catch)\b\s*/i, "").trim();
+  if (tail) blocks.push(tail);
+  return blocks;
+}
+
 function recursiveDeleteTargetsProtectedRoot(p: CanonicalHookInput): boolean {
   if (!p.command) return false;
   const baseCwd = p.cwd || p.workspaceRoots?.[0];
+  const envRoots = ["TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE"]
+    .map((k) => lookupEnv(k))
+    .filter((v): v is string => Boolean(v && isAbsolute(v)));
   const protectedRoots = [
     tmpdir(),
     homedir(),
+    ...(process.platform === "win32" ? [] : ["/tmp"]),
+    ...envRoots,
     ...(p.workspaceRoots ?? []),
     ...(p.cwd ? [p.cwd] : []),
   ].filter(Boolean);
@@ -926,15 +1004,12 @@ function recursiveDeleteTargetsProtectedRoot(p: CanonicalHookInput): boolean {
 
   const normalized = normalizeCommand(p.command);
   const dirStack: DirFrame[] = [{ dir: baseCwd, uncertain: false }];
-  const localVars = new Map<string, string>();
+  const localVars = new Map<string, string | null>();
   const currentFrame = (): DirFrame =>
     dirStack[dirStack.length - 1] ?? { dir: baseCwd, uncertain: false };
 
   for (const rawSegment of splitShellSegments(normalized)) {
-    const subBlocks = rawSegment
-      .split(/[{}]/)
-      .map((s) => s.replace(/^(?:try|finally|else|catch)\b\s*/i, "").trim())
-      .filter(Boolean);
+    const subBlocks = splitSubBlocks(rawSegment);
 
     for (const segment of subBlocks) {
       if (trackLocalVarAssignment(segment, localVars)) continue;
@@ -996,11 +1071,17 @@ function recursiveDeleteTargetsProtectedRoot(p: CanonicalHookInput): boolean {
         if (!rawTarget) continue;
         const cleanRaw = unquoteArg(rawTarget).replace(/[\\/]+\*$/, "");
         if (!cleanRaw) continue;
+        const normalizedRaw =
+          process.platform === "win32" ? cleanRaw : cleanRaw.replace(/\\/g, "/");
         const quotedRaw =
-          rawTarget.startsWith("'") && rawTarget.endsWith("'") ? `'${cleanRaw}'` : cleanRaw;
+          rawTarget.startsWith("'") && rawTarget.endsWith("'")
+            ? `'${normalizedRaw}'`
+            : normalizedRaw;
         const resolved = resolveTargetDir(cur.dir, quotedRaw, localVars);
         if (!resolved) continue;
-        if (protectedRoots.some((root) => isSameOrAncestorPath(resolved.path, root))) {
+        const candidatePath =
+          process.platform === "win32" ? resolved.path : resolved.path.replace(/\\/g, "/");
+        if (protectedRoots.some((root) => isSameOrAncestorPath(candidatePath, root))) {
           return true;
         }
       }

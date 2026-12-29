@@ -143,11 +143,25 @@ async function distribution(engine: Engine): Promise<string> {
   return name;
 }
 
-function installHint(dist: string, missing: string[]): string {
+const SETUP_INSTALL_HINT =
+  "Run `ops setup ops-latex` (MiKTeX on Windows, BasicTeX on macOS) or install TeX Live (tug.org/texlive).";
+
+function installHint(dist: string, missing: readonly string[]): string {
   const pkgs = missing.map((f) => f.replace(/\.(sty|cls|def|cfg|tex)$/, ""));
   return dist === "MiKTeX"
     ? `miktex packages install ${pkgs.join(" ")} (or MiKTeX Console › Packages)`
     : `tlmgr install ${pkgs.join(" ")}`;
+}
+
+/** Build the `latex_status.install` guidance for missing engines and/or missing `.sty` packages. */
+export function latexInstallHint(
+  hasEngine: boolean,
+  dist: string,
+  missing: readonly string[],
+): string | undefined {
+  const pkgHint = missing.length ? installHint(dist, missing) : undefined;
+  if (!hasEngine) return pkgHint ? `${SETUP_INSTALL_HINT} (${pkgHint})` : SETUP_INSTALL_HINT;
+  return pkgHint;
 }
 
 /** Strip optional trailing `.sty` and reject flag-like or path-traversal package names. */
@@ -436,11 +450,7 @@ const tools = [
         },
         packages,
         ...(requestedPackages !== undefined ? { requestedPackages } : {}),
-        install: !first
-          ? "Run `ops setup ops-latex` (MiKTeX on Windows, BasicTeX on macOS) or install TeX Live (tug.org/texlive)."
-          : missing.length
-            ? installHint(dist, missing)
-            : undefined,
+        install: latexInstallHint(Boolean(first), dist, missing),
         notes: [
           "Compiles never use shell escape or latexmk/latexmkrc, and MiKTeX's on-the-fly package installer is disabled; install missing packages explicitly.",
         ],
