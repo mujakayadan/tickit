@@ -1,11 +1,11 @@
 import {
+  browseTree,
   DEFAULT_MAX_DEPTH,
   enrichDirectory,
   enrichPending,
   type FolderLabel,
   fsDbPath,
   getStatus,
-  getTree,
   type LabelInput,
   listRoots,
   openDb,
@@ -128,25 +128,30 @@ const tools = [
     title: "Browse indexed tree",
     tier: "read",
     description:
-      "Return the indexed directory tree from a given path (or from all registered 'root' folders) up to the requested depth.",
+      "Return the indexed directory tree from a given path (or from all registered 'root' folders) up to the requested depth, refreshing stale top-level entries on disk and paginating large responses within a safe JSON character budget.",
     input: obj({
       path: absPath("Absolute directory path to start from."),
       depth: int("Tree depth to return.", { minimum: 0, maximum: 5, default: 2 }),
-      maxEntries: int("Maximum total child entries to include.", {
+      maxEntries: int("Maximum total child entries to include per page.", {
         minimum: 1,
         maximum: 300,
         default: 100,
       }),
+      offset: int("Zero-based child entry offset for pagination.", {
+        minimum: 0,
+        default: 0,
+      }),
     }),
     run: (a, { provider }) => {
       const target = a.path ? checkPath(a.path, provider.scope.allowedRoots, "fs") : undefined;
-      return withDb((db) => ({
-        tree: getTree(db, {
+      return withDb((db) =>
+        browseTree(db, {
           ...(target !== undefined ? { path: target } : {}),
           ...(a.depth !== undefined ? { depth: a.depth } : {}),
           ...(a.maxEntries !== undefined ? { maxEntries: a.maxEntries } : {}),
+          ...(a.offset !== undefined ? { offset: a.offset } : {}),
         }),
-      }));
+      );
     },
   }),
   tool({

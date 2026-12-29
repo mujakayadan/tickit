@@ -203,6 +203,68 @@ const CASES: Case[] = [
     checks: "typescript",
   },
   {
+    id: "typescript/library",
+    data: {
+      language: "typescript",
+      typescript_profile: "library",
+      license: "MIT",
+      agents: ["cursor", "claude"],
+      mcp_servers: ["context7"],
+    },
+    present: [
+      "package.json",
+      "tsconfig.json",
+      "tsconfig.build.json",
+      "biome.json",
+      "vitest.config.ts",
+      "litemcp.hooks.json",
+      "src/index.ts",
+      "src/cli.ts",
+      "src/index.test.ts",
+      "AGENTS.md",
+      "README.md",
+      "LICENSE",
+      ...GITOPS_FILES,
+      ".github/workflows/ci.yml",
+      ".cursor/rules/typescript.mdc",
+      ".claude/rules/typescript.md",
+      ".claude/skills/verify/SKILL.md",
+      ".vscode/extensions.json",
+    ],
+    absent: [
+      "next.config.ts",
+      "app",
+      "lib",
+      "public",
+      "Dockerfile",
+      ".dockerignore",
+      ".github/workflows/image.yml",
+      ".github/workflows/api-compat.yml",
+      ".cursor/rules/nextjs.mdc",
+      ".claude/rules/nextjs.md",
+    ],
+    contains: {
+      "package.json": {
+        '"bin"': true,
+        '"exports"': true,
+        '"vitest"': true,
+        '"next"': false,
+        '"react"': false,
+      },
+      "tsconfig.json": {
+        '"erasableSyntaxOnly": true': true,
+        '"next"': false,
+      },
+      "AGENTS.md": {
+        "src/index.ts": true,
+        "src/cli.ts": true,
+        "Next.js": false,
+        "{%": false,
+      },
+    },
+    checks: "typescript",
+  },
+  {
     id: "java/simple",
     data: {
       language: "java",
@@ -329,6 +391,7 @@ const HAS_DOCKER = spawnSync("docker", ["info"], { stdio: "ignore" }).status ===
 const SPEC_WRITTEN = `node -e "process.exit(require('node:fs').statSync('openapi.json').size > 0 ? 0 : 1)"`;
 const EXTRA_CHECKS: Partial<Record<string, string[]>> = {
   "python/package": ["uv build"],
+  "typescript/library": ["node dist/cli.js"],
   // The Java spec test only runs with Docker (Testcontainers).
   "java/backend": HAS_DOCKER ? [SPEC_WRITTEN] : [],
 };

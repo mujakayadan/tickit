@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, it } from "vitest";
 import { resolveBinary } from "../packages/core/cli.ts";
 import { evaluateShell } from "../packages/core/policy.ts";
-import type { ProviderConfig } from "../packages/core/types.ts";
-import latex, { parseLog, pickEngine, wrapSnippet } from "../plugins/ops-latex/provider.ts";
+import type { ProviderConfig, ToolContext } from "../packages/core/types.ts";
+import latex, {
+  latexInstallHint,
+  normalizePackageName,
+  parseLog,
+  pickEngine,
+  wrapSnippet,
+} from "../plugins/ops-latex/provider.ts";
 import mermaid, {
   complexitySignals,
   extractMermaidBlocks,
 } from "../plugins/ops-mermaid/provider.ts";
+import { REPO_ROOT } from "../scripts/lib.ts";
 
 const pcfg = (engine?: string): ProviderConfig => ({
   allowPrivileged: false,
@@ -166,6 +175,175 @@ describe("latex shell rules", () => {
   it("leaves plain compiles alone", () => {
     assert.equal(decide("pdflatex -interaction=nonstopmode main.tex"), "allow");
     assert.equal(decide("xelatex -no-shell-escape main.tex"), "allow");
+  });
+});
+
+describe("latex_status package probing and claim hygiene", () => {
+  it("normalizes optional .sty suffix and rejects unsafe package names", () => {
+    assert.equal(normalizePackageName("booktabs"), "booktabs");
+    assert.equal(normalizePackageName("siunitx.sty"), "siunitx");
+    assert.equal(normalizePackageName("algorithm2e.STY"), "algorithm2e");
+    assert.equal(normalizePackageName("tikz-cd"), "tikz-cd");
+    assert.throws(() => normalizePackageName(".sty"), /invalid package name/);
+    assert.throws(() => normalizePackageName("../evil"), /invalid package name/);
+    assert.throws(() => normalizePackageName("-shell-escape"), /invalid package name/);
+    assert.throws(() => normalizePackageName("a..b.sty"), /invalid package name/);
+  });
+
+  const writeStubBinary = (dir: string, name: string, jsLines: string[]): void => {
+    const scriptJs = join(dir, `fake-${name}.js`);
+    writeFileSync(scriptJs, jsLines.join("\n"));
+    if (process.platform === "win32") {
+      writeFileSync(
+        join(dir, `${name}.cmd`),
+        `@ECHO OFF\r\n"${process.execPath}" "${scriptJs}" %*\r\n`,
+      );
+    } else {
+      const bin = join(dir, name);
+      writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${scriptJs}" "$@"\n`);
+      chmodSync(bin, 0o755);
+    }
+  };
+
+  it("probes optional requestedPackages via kpsewhich alongside baseline status", async () => {
+    const statusTool = latex.tools.find((t) => t.name === "latex_status");
+    assert.ok(statusTool);
+    const dir = mkdtempSync(join(tmpdir(), "ops-kpsewhich-"));
+    const pathBefore = process.env.PATH;
+    try {
+      writeStubBinary(dir, "pdflatex", [
+        "process.stdout.write('pdfTeX 3.141592653 (TeX Live 2026)\\n');",
+        "process.exit(0);",
+      ]);
+      writeStubBinary(dir, "kpsewhich", [
+        "const arg = process.argv[2] ?? '';",
+        "const installed = new Set(['tikz.sty', 'amsmath.sty', 'booktabs.sty']);",
+        "if (installed.has(arg)) {",
+        "  process.stdout.write('/texmf/tex/latex/' + arg + '\\n');",
+        "  process.exit(0);",
+        "}",
+        "process.exit(1);",
+      ]);
+      process.env.PATH = `${dir}${delimiter}${dirname(process.execPath)}`;
+      const ctx = {
+        tier: "read",
+        cfg: {} as ToolContext["cfg"],
+        provider: pcfg(),
+        cli: (async () => "") as unknown as ToolContext["cli"],
+      } satisfies ToolContext;
+
+      const baseline = (await statusTool.run({}, ctx)) as {
+        distribution: string;
+        engines: Record<string, boolean>;
+        packages: Record<string, boolean | null>;
+        requestedPackages?: Record<string, boolean>;
+      };
+      assert.equal(baseline.distribution, "TeX Live");
+      assert.equal(baseline.engines.pdflatex, true);
+      assert.equal(baseline.requestedPackages, undefined);
+      assert.equal(baseline.packages.tikz, true);
+      assert.equal(baseline.packages.pgfplots, false);
+
+      const withRequested = (await statusTool.run(
+        { packages: ["booktabs.sty", "siunitx"] },
+        ctx,
+      )) as {
+        packages: Record<string, boolean | null>;
+        requestedPackages?: Record<string, boolean>;
+        install?: string;
+      };
+      assert.deepEqual(withRequested.requestedPackages, {
+        booktabs: true,
+        siunitx: false,
+      });
+      assert.equal(withRequested.packages.tikz, true);
+      assert.match(withRequested.install ?? "", /siunitx/);
+    } finally {
+      if (pathBefore === undefined) delete process.env.PATH;
+      else process.env.PATH = pathBefore;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("includes missing requestedPackages in install hint even when no TeX engine is installed", () => {
+    assert.equal(
+      latexInstallHint(false, "none", []),
+      "Run `ops setup ops-latex` (MiKTeX on Windows, BasicTeX on macOS) or install TeX Live (tug.org/texlive).",
+    );
+    const noEngineWithMissing = latexInstallHint(false, "none", ["pgfplots", "siunitx"]);
+    assert.match(noEngineWithMissing ?? "", /ops setup ops-latex/);
+    assert.match(noEngineWithMissing ?? "", /tlmgr install pgfplots siunitx/);
+    assert.equal(latexInstallHint(true, "TeX Live", ["siunitx"]), "tlmgr install siunitx");
+    assert.match(
+      latexInstallHint(true, "MiKTeX", ["siunitx.sty"]) ?? "",
+      /^miktex packages install siunitx/,
+    );
+    assert.equal(latexInstallHint(true, "TeX Live", []), undefined);
+
+    const dir = mkdtempSync(join(tmpdir(), "ops-kpsewhich-noengine-"));
+    try {
+      writeStubBinary(dir, "kpsewhich", [
+        "const arg = process.argv[2] ?? '';",
+        "if (arg === 'booktabs.sty' || arg === 'tikz.sty') {",
+        "  process.stdout.write('/texmf/tex/latex/' + arg + '\\n');",
+        "  process.exit(0);",
+        "}",
+        "process.exit(1);",
+      ]);
+      const providerUrl = pathToFileURL(
+        join(REPO_ROOT, "plugins", "ops-latex", "provider.ts"),
+      ).href;
+      const isolatedPath = `${dir}${delimiter}${dirname(process.execPath)}`;
+      const script = [
+        `import provider from ${JSON.stringify(providerUrl)};`,
+        `const tool = provider.tools.find((t) => t.name === "latex_status");`,
+        `const ctx = { tier: "read", cfg: {}, provider: { allowPrivileged: false, credentials: { read: { env: {}, args: [] }, write: { env: {}, args: [] } }, scope: {}, engine: null }, cli: async () => "" };`,
+        `const res = await tool.run({ packages: ["booktabs.sty", "siunitx"] }, ctx);`,
+        `process.stdout.write(JSON.stringify(res));`,
+      ].join("\n");
+      const childEnv: NodeJS.ProcessEnv = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (!/^(?:PATH|HOME|USERPROFILE)$/i.test(k)) {
+          childEnv[k] = v;
+        }
+      }
+      childEnv.PATH = isolatedPath;
+      childEnv.HOME = dir;
+      childEnv.USERPROFILE = dir;
+      const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+        encoding: "utf8",
+        env: childEnv,
+      });
+      const parsed = JSON.parse(stdout) as {
+        distribution: string;
+        engines: Record<string, boolean>;
+        requestedPackages?: Record<string, boolean>;
+        install?: string;
+      };
+      assert.deepEqual(parsed.requestedPackages, {
+        booktabs: true,
+        siunitx: false,
+      });
+      if (!parsed.engines.pdflatex && !parsed.engines.xelatex && !parsed.engines.lualatex) {
+        assert.equal(parsed.distribution, "none");
+        assert.match(parsed.install ?? "", /ops setup ops-latex/);
+      }
+      assert.match(parsed.install ?? "", /siunitx/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("references claim-status taxonomy and Theorem hygiene in latex-documents skill", () => {
+    const skill = readFileSync(
+      join(REPO_ROOT, "plugins", "ops-latex", "skills", "latex-documents", "SKILL.md"),
+      "utf8",
+    );
+    for (const status of ["formal", "derived", "assumption", "observational", "conjecture"]) {
+      assert.match(skill, new RegExp(`\`${status}\``));
+    }
+    assert.match(skill, /Theorem/);
+    assert.match(skill, /requestedPackages/);
   });
 });
 

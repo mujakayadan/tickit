@@ -1,3 +1,4 @@
+{% if profile == "next" -%}
 {
   "$schema": "https://biomejs.dev/schemas/2.6.7/schema.json",
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
@@ -34,3 +35,39 @@
     }
   ]
 }
+{% else -%}
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.7/schema.json",
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": {
+    "ignoreUnknown": true,
+    "includes": ["**", "!dist", "!**/*.md", "!**/*.yml", "!**/*.yaml"]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended"
+    },
+    "domains": {
+      "test": "recommended"
+    }
+  },
+  "assist": {
+    "actions": {
+      "source": { "organizeImports": "on" }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["package.json"],
+      "json": { "formatter": { "expand": "always" } }
+    }
+  ]
+}
+{% endif -%}

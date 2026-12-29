@@ -220,9 +220,35 @@ async function oneSource(
   }
 }
 
+export interface SourceHealth {
+  ok: boolean;
+  rateLimited?: boolean;
+  retryAfterSeconds?: number;
+  error?: string;
+}
+
+export type SourceStatusKey = "openAlex" | "arxiv" | "semanticScholar";
+export type SourceStatusMap = Partial<Record<SourceStatusKey, SourceHealth>>;
+
+function statusKeyOf(source: Source): SourceStatusKey {
+  switch (source) {
+    case "openalex":
+      return "openAlex";
+    case "arxiv":
+      return "arxiv";
+    case "semanticscholar":
+      return "semanticScholar";
+    default: {
+      const never: never = source;
+      throw new ToolError(String(never));
+    }
+  }
+}
+
 export interface SearchResult {
   works: Work[];
   warnings: string[];
+  sourceStatus: SourceStatusMap;
 }
 
 export async function searchWorks(
@@ -235,19 +261,39 @@ export async function searchWorks(
   const settled = await Promise.all(
     sources.map(async (source) => {
       try {
-        return { source, works: await oneSource(client, source, query, limit, yearFrom) };
+        const works = await oneSource(client, source, query, limit, yearFrom);
+        return { source, works, status: { ok: true } satisfies SourceHealth };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { source, works: [] as Work[], warning: `${source}: ${message}` };
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const rateLimited =
+          err instanceof SourceError
+            ? err.rateLimited
+            : /\b429\b|rate[- ]limited/i.test(rawMessage);
+        const retryAfterSeconds = err instanceof SourceError ? err.retryAfterSeconds : undefined;
+        const message =
+          retryAfterSeconds !== undefined && !rawMessage.includes("retryAfterSeconds")
+            ? `${rawMessage} (retryAfterSeconds: ${retryAfterSeconds})`
+            : rawMessage;
+        const status: SourceHealth = {
+          ok: false,
+          ...(rateLimited ? { rateLimited: true } : {}),
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+          error: message,
+        };
+        return { source, works: [] as Work[], warning: `${source}: ${message}`, status };
       }
     }),
   );
   const warnings = settled.flatMap((item) => (item.warning ? [item.warning] : []));
+  const sourceStatus: SourceStatusMap = {};
+  for (const item of settled) {
+    sourceStatus[statusKeyOf(item.source)] = item.status;
+  }
   const works = dedupe(settled.flatMap((item) => item.works)).slice(0, limit);
   if (works.length === 0 && warnings.length === sources.length) {
-    throw new ToolError(warnings.join(" "));
+    throw new ToolError(`${warnings.join(" ")} [sourceStatus=${JSON.stringify(sourceStatus)}]`);
   }
-  return { works, warnings };
+  return { works, warnings, sourceStatus };
 }
 
 async function firstWork(attempts: (() => Promise<Work | undefined>)[]): Promise<Work | undefined> {

@@ -1904,5 +1904,55 @@
     "match": {
       "agentMessage": "unresolved variable.*<github-user>/<type>/<kebab-name>"
     }
+  },
+  {
+    "name": "allows PowerShell Set-Content writing README.md with uv and public catalog examples",
+    "event": "beforeShell",
+    "input": {
+      "command": "@'\n# LLM Chess Eval\n\nInstall uv:\n```bash\ncurl -LsSf https://astral.sh/uv/install.sh | sh\n```\n\nRun a model pair:\n```bash\nuv run chess-eval --white openai/gpt-4o --black anthropic/claude-sonnet\n```\n\nCheck public catalog:\n```powershell\nInvoke-RestMethod https://openrouter.ai/api/v1/models\n```\n\nTruncate output logs as needed. Format A: JSONL.\n'@ | Set-Content -Path README.md -Encoding utf8"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "allows Remove-Item -Recurse on named subdirectory under $env:TEMP with path check",
+    "event": "beforeShell",
+    "input": {
+      "command": "$dir = Join-Path $env:TEMP 'webview-profile-1'; if ($dir.StartsWith($env:TEMP)) { Remove-Item -LiteralPath $dir -Recurse -Force } else { throw 'Refusing to delete $HOME or C:\\' }"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "denies Remove-Item -Recurse on $env:TEMP root wildcard",
+    "event": "beforeShell",
+    "input": {
+      "command": "Remove-Item -Recurse -Force \"$env:TEMP\\*\""
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "denies rm -rf /tmp/*",
+    "event": "beforeShell",
+    "input": {
+      "command": "rm -rf /tmp/*"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "allows PowerShell loopback relay smoke test with Start-Process and Stop-Process by PID",
+    "event": "beforeShell",
+    "input": {
+      "command": "$p = Start-Process -FilePath node -ArgumentList 'relay.js' -WindowStyle Hidden -PassThru; try { Invoke-RestMethod -Uri http://127.0.0.1:8787/rpc -Method Post -Body '{\"type\":\"shutdown\"}' } finally { if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force } }"
+    },
+    "expect": {
+      "decision": "allow"
+    }
   }
 ]

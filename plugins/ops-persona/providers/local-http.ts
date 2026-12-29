@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { type PersonaEnvOptions, resolvePersonaEnv } from "../env.ts";
 import { ToolError } from "../lib/core/schema-helpers.ts";
 import type {
   AvatarEnrollRequest,
@@ -21,8 +22,8 @@ import { extractProviderJobError } from "./job-error.ts";
 const REQUEST_TIMEOUT_MS = 120_000;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
-export function resolveLocalBaseUrl(override?: string): string | null {
-  const raw = (override ?? process.env.OPS_PERSONA_LOCAL_URL ?? "").trim();
+export function resolveLocalBaseUrl(override?: string, envOpts?: PersonaEnvOptions): string | null {
+  const raw = (override ?? resolvePersonaEnv("OPS_PERSONA_LOCAL_URL", envOpts) ?? "").trim();
   if (!raw) return null;
   let parsed: URL;
   try {
@@ -42,11 +43,11 @@ export function resolveLocalBaseUrl(override?: string): string | null {
   return parsed.toString().replace(/\/+$/, "");
 }
 
-function requireBaseUrl(override?: string): string {
-  const url = resolveLocalBaseUrl(override);
+function requireBaseUrl(override?: string, envOpts?: PersonaEnvOptions): string {
+  const url = resolveLocalBaseUrl(override, envOpts);
   if (!url) {
     throw new ToolError(
-      "OPS_PERSONA_LOCAL_URL is not set. Point it to your local inference server (e.g. http://127.0.0.1:8765); see the persona-setup skill.",
+      "OPS_PERSONA_LOCAL_URL is not set. Point it to your local inference server (e.g. http://127.0.0.1:8765) in ~/.ops/persona.env or your environment; see the persona-setup skill.",
     );
   }
   return url;
@@ -65,14 +66,15 @@ function appendFiles(form: FormData, field: string, paths: string[]): void {
 export function createLocalVoiceProvider(
   fetchImpl: typeof fetch = fetch,
   baseUrlOverride?: string,
+  envOpts?: PersonaEnvOptions,
 ): VoiceProvider {
   return {
     id: "local-http",
     displayName: "Local HTTP (Self-Hosted)",
-    isConfigured: () => Boolean(resolveLocalBaseUrl(baseUrlOverride)),
+    isConfigured: () => Boolean(resolveLocalBaseUrl(baseUrlOverride, envOpts)),
 
     async enrollVoice(req: VoiceEnrollRequest): Promise<VoiceEnrollResult> {
-      const base = requireBaseUrl(baseUrlOverride);
+      const base = requireBaseUrl(baseUrlOverride, envOpts);
       const form = new FormData();
       form.append("name", req.name);
       if (req.description) form.append("description", req.description);
@@ -97,7 +99,7 @@ export function createLocalVoiceProvider(
     async synthesize(
       req: SynthesizeRequest,
     ): Promise<Omit<SynthesizeResult, "cached" | "cacheKey">> {
-      const base = requireBaseUrl(baseUrlOverride);
+      const base = requireBaseUrl(baseUrlOverride, envOpts);
       const res = await fetchImpl(`${base}/voice/synthesize`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -136,6 +138,7 @@ export function createLocalVoiceProvider(
 export function createLocalAvatarProvider(
   fetchImpl: typeof fetch = fetch,
   baseUrlOverride?: string,
+  envOpts?: PersonaEnvOptions,
 ): AvatarProvider {
   return {
     id: "local-http",
@@ -145,10 +148,10 @@ export function createLocalAvatarProvider(
       view3d: true,
       transparentBg: true,
     },
-    isConfigured: () => Boolean(resolveLocalBaseUrl(baseUrlOverride)),
+    isConfigured: () => Boolean(resolveLocalBaseUrl(baseUrlOverride, envOpts)),
 
     async enrollLikeness(req: AvatarEnrollRequest): Promise<AvatarEnrollResult> {
-      const base = requireBaseUrl(baseUrlOverride);
+      const base = requireBaseUrl(baseUrlOverride, envOpts);
       const form = new FormData();
       form.append("name", req.name);
       form.append("mode", req.mode);
@@ -176,7 +179,7 @@ export function createLocalAvatarProvider(
     },
 
     async submitRender(req: AvatarRenderRequest): Promise<{ jobId: string }> {
-      const base = requireBaseUrl(baseUrlOverride);
+      const base = requireBaseUrl(baseUrlOverride, envOpts);
       const form = new FormData();
       form.append("avatarId", req.avatarId);
       form.append("framing", req.framing);
@@ -200,7 +203,7 @@ export function createLocalAvatarProvider(
     },
 
     async getJob(jobId: string, cacheVideoPath?: string): Promise<AvatarJobResult> {
-      const base = requireBaseUrl(baseUrlOverride);
+      const base = requireBaseUrl(baseUrlOverride, envOpts);
       const res = await fetchImpl(`${base}/avatar/jobs/${encodeURIComponent(jobId)}`, {
         method: "GET",
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),

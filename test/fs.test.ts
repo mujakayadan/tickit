@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import {
+  type BrowseTreeResult,
+  browseTree,
+  DEFAULT_TREE_MAX_CHARS,
   enrichDirectory,
   enrichPending,
   getStatus,
@@ -15,6 +18,7 @@ import {
   searchNodes,
   setLabel,
 } from "../plugins/ops-fs/index.ts";
+import { callTool, createHandler } from "../plugins/ops-fs/lib/core/mcp-server.ts";
 import fsProvider from "../plugins/ops-fs/provider.ts";
 
 let tempDir: string;
@@ -349,5 +353,179 @@ describe("ops-fs provider contract", () => {
     assert.equal(fsProvider.id, "fs");
     assert.ok(fsProvider.tools.length >= 6);
     assert.ok(fsProvider.tools.every((t) => t.tier === "read"));
+  });
+
+  it("auto-refreshes newly created category directories like videos/ in fs_tree without manual fs_scan", async () => {
+    const prevDb = process.env.OPS_FS_DB;
+    process.env.OPS_FS_DB = dbPath;
+    try {
+      const appDir = join(workspaceDir, "existing-app");
+      mkdirSync(appDir, { recursive: true });
+      writeFileSync(join(appDir, "package.json"), '{"name":"existing-app"}');
+
+      const db = openDb(dbPath);
+      try {
+        setLabel(db, workspaceDir, "root");
+        scanTree(db);
+      } finally {
+        db.close();
+      }
+
+      // Create a new top-level category directory `videos/` (with a nested folder) and a noisy `node_modules/` folder AFTER fs_scan.
+      const videosDir = join(workspaceDir, "videos");
+      const launchClipDir = join(videosDir, "launch-demo");
+      const noisyDir = join(workspaceDir, "node_modules", "left-pad");
+      mkdirSync(launchClipDir, { recursive: true });
+      mkdirSync(noisyDir, { recursive: true });
+
+      const first = (await callTool(fsProvider, fsProvider.tools, "fs_tree", {
+        path: workspaceDir,
+        depth: 2,
+      })) as BrowseTreeResult;
+
+      assert.equal(first.refreshed, true);
+      assert.ok(first.indexedAt && !Number.isNaN(Date.parse(first.indexedAt)));
+      const topChildren = first.tree[0]?.children ?? [];
+      const videosEntry = topChildren.find((c) => c.name === "videos");
+      assert.ok(videosEntry, "expected newly created videos/ folder in fs_tree");
+      assert.equal(videosEntry.kind, "dir");
+      assert.ok(
+        videosEntry.children?.some((c) => c.name === "launch-demo"),
+        "expected nested launch-demo/ inside newly created videos/ folder",
+      );
+
+      const skipEntry = topChildren.find((c) => c.name === "node_modules");
+      assert.equal(skipEntry?.label, "skip");
+      assert.equal(skipEntry?.children, undefined);
+
+      // Subsequent call with no on-disk drift reports refreshed=false.
+      const second = (await callTool(fsProvider, fsProvider.tools, "fs_tree", {
+        path: workspaceDir,
+        depth: 2,
+      })) as BrowseTreeResult;
+      assert.equal(second.refreshed, false);
+      assert.equal(second.indexedAt, first.indexedAt);
+
+      // Deleting a top-level folder on disk is also reflected on the next fs_tree call.
+      rmSync(appDir, { recursive: true, force: true });
+      const third = (await callTool(fsProvider, fsProvider.tools, "fs_tree", {
+        path: workspaceDir,
+        depth: 2,
+      })) as BrowseTreeResult;
+      assert.equal(third.refreshed, true);
+      assert.equal(
+        third.tree[0]?.children?.some((c) => c.name === "existing-app"),
+        false,
+      );
+    } finally {
+      if (prevDb === undefined) delete process.env.OPS_FS_DB;
+      else process.env.OPS_FS_DB = prevDb;
+    }
+  });
+
+  it("paginates large depth-2+ trees within the JSON character budget without mid-JSON clipping", async () => {
+    const prevDb = process.env.OPS_FS_DB;
+    process.env.OPS_FS_DB = dbPath;
+    try {
+      const db = openDb(dbPath);
+      try {
+        setLabel(db, workspaceDir, "root");
+        const longNote =
+          "Comprehensive service workspace containing API handlers, background workers, and integration fixtures for continuous delivery verification.";
+        for (let i = 0; i < 110; i++) {
+          const slug = `project-${String(i).padStart(3, "0")}`;
+          const projDir = join(workspaceDir, slug);
+          mkdirSync(projDir, { recursive: true });
+          writeFileSync(
+            join(projDir, "package.json"),
+            JSON.stringify({ name: slug, version: "1.0.0", description: longNote }),
+          );
+          writeFileSync(join(projDir, "index.ts"), "export const ok = true;\n");
+        }
+        scanTree(db);
+        await enrichPending(db, { limit: 100 });
+        await enrichPending(db, { limit: 100 });
+
+        // Direct browseTree check with default 45k budget
+        const directPage = browseTree(db, {
+          path: workspaceDir,
+          depth: 2,
+          maxEntries: 300,
+        });
+        assert.equal(directPage.truncated, true);
+        assert.ok(typeof directPage.nextOffset === "number" && directPage.nextOffset > 0);
+        assert.ok(JSON.stringify(directPage, null, 2).length <= DEFAULT_TREE_MAX_CHARS);
+      } finally {
+        db.close();
+      }
+
+      // Exercise the full MCP JSON-RPC handler (including 60k output render() cap) across all pages.
+      const handle = createHandler(fsProvider, "read");
+      let offset = 0;
+      let pages = 0;
+      let totalReturned = 0;
+      let expectedTotal = 0;
+
+      const seenTopFolders = new Set<string>();
+
+      while (true) {
+        const reply = await handle({
+          jsonrpc: "2.0",
+          id: pages + 1,
+          method: "tools/call",
+          params: {
+            name: "fs_tree",
+            arguments: {
+              path: workspaceDir,
+              depth: 2,
+              maxEntries: 300,
+              offset,
+            },
+          },
+        });
+        assert.ok(reply && "result" in reply);
+        const resultObj = reply.result as {
+          isError?: boolean;
+          content?: { type: string; text: string }[];
+        };
+        assert.notEqual(resultObj.isError, true);
+        const text = resultObj.content?.[0]?.text ?? "";
+        assert.ok(
+          text.length <= DEFAULT_TREE_MAX_CHARS,
+          `expected page ${pages + 1} length ${text.length} <= ${DEFAULT_TREE_MAX_CHARS}`,
+        );
+
+        // Must always be valid, unclipped JSON!
+        const parsed = JSON.parse(text) as BrowseTreeResult;
+        for (const child of parsed.tree[0]?.children ?? []) {
+          seenTopFolders.add(child.name);
+        }
+        if (pages === 0) {
+          expectedTotal = parsed.totalEntries;
+          assert.equal(parsed.truncated, true);
+          assert.ok((parsed.tree[0]?.children?.length ?? 0) >= 100);
+        }
+        assert.equal(parsed.totalEntries, expectedTotal);
+        assert.equal(parsed.offset, offset);
+        assert.ok(parsed.returnedEntries > 0);
+        totalReturned += parsed.returnedEntries;
+        pages++;
+
+        if (!parsed.truncated) {
+          assert.equal(parsed.nextOffset, null);
+          break;
+        }
+        assert.equal(parsed.nextOffset, offset + parsed.returnedEntries);
+        offset = parsed.nextOffset;
+        assert.ok(pages < 25, "pagination exceeded expected page count");
+      }
+
+      assert.ok(pages >= 2, "expected large depth-2 tree to span multiple bounded JSON pages");
+      assert.equal(seenTopFolders.size, 110);
+      assert.equal(totalReturned, expectedTotal);
+    } finally {
+      if (prevDb === undefined) delete process.env.OPS_FS_DB;
+      else process.env.OPS_FS_DB = prevDb;
+    }
   });
 });

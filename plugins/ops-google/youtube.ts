@@ -1,11 +1,22 @@
 import { basename } from "node:path";
 import { absPath, checkPath } from "./lib/core/paths.ts";
-import { bool, list, obj, oneOf, str, tool } from "./lib/core/schema-helpers.ts";
+import { bool, int, list, obj, oneOf, str, tool } from "./lib/core/schema-helpers.ts";
+import type { ProviderConfig } from "./lib/core/types.ts";
 import {
+  checkYouTubeUploadPath,
   lookupPublicYouTubeChannel,
   youtubeChannelReadiness,
   youtubeClient,
 } from "./youtube-api.ts";
+
+function scopeYouTubeUpload(rawPath: string, pcfg: ProviderConfig): string | undefined {
+  try {
+    checkYouTubeUploadPath(rawPath, pcfg.scope.allowedRoots);
+    return undefined;
+  } catch (err) {
+    return (err as Error).message;
+  }
+}
 
 const channelId = str("Exact channel ID returned by google_youtube_channel.", {
   pattern: "^UC[A-Za-z0-9_-]{22}$",
@@ -38,9 +49,27 @@ export const youtubeTools = [
     title: "Review a YouTube release",
     tier: "read",
     description:
-      "Check channel ownership, video visibility, processing, audience declarations and caption readiness.",
-    input: obj({ channelId, videoId }, ["channelId", "videoId"]),
-    run: async (a) => (await youtubeClient()).inspect(a.channelId, a.videoId),
+      "Check channel ownership, video visibility, processing, audience declarations and caption readiness, with optional bounded polling until upload processing leaves 'uploaded'.",
+    input: obj(
+      {
+        channelId,
+        videoId,
+        waitForProcessing: bool(
+          'Poll every 4 seconds until status.uploadStatus leaves "uploaded" (e.g. "processed", "failed", "rejected") or timeoutSec elapses.',
+          false,
+        ),
+        timeoutSec: int(
+          "Maximum seconds to wait when waitForProcessing is true (5 to 120; default 60).",
+          { minimum: 5, maximum: 120, default: 60 },
+        ),
+      },
+      ["channelId", "videoId"],
+    ),
+    run: async (a) =>
+      (await youtubeClient()).inspect(a.channelId, a.videoId, {
+        waitForProcessing: a.waitForProcessing,
+        timeoutSec: a.timeoutSec,
+      }),
   }),
   tool({
     name: "google_youtube_upload",
@@ -88,6 +117,29 @@ export const youtubeTools = [
     },
   }),
   tool({
+    name: "google_youtube_thumbnail",
+    title: "Upload a custom YouTube thumbnail",
+    tier: "write",
+    description:
+      "After approval, validate channel ownership of videoId, verify local PNG or JPEG magic bytes (<= 2 MB) outside ~/.ops, and upload a custom video thumbnail.",
+    input: obj(
+      {
+        channelId,
+        videoId,
+        file: absPath("Local PNG or JPEG thumbnail image (<= 2 MB)."),
+      },
+      ["channelId", "videoId", "file"],
+    ),
+    scope: (a, pcfg) => scopeYouTubeUpload(a.file, pcfg),
+    summarize: (a) => `upload thumbnail ${basename(a.file)} to ${a.channelId}/${a.videoId}`,
+    run: async (a, ctx) => {
+      const file = checkYouTubeUploadPath(a.file, ctx.provider.scope.allowedRoots);
+      return (await youtubeClient()).thumbnail(a.channelId, a.videoId, file, {
+        allowedRoots: ctx.provider.scope.allowedRoots,
+      });
+    },
+  }),
+  tool({
     name: "google_youtube_publish",
     title: "Change YouTube video visibility",
     tier: "privileged",
@@ -113,5 +165,17 @@ export const youtubeTools = [
       `set ${a.channelId}/${a.videoId} visibility to ${a.visibility} with ${a.languages.join(",") || "no required captions"}`,
     run: async (a) =>
       (await youtubeClient()).release(a.channelId, a.videoId, a.visibility, a.languages),
+  }),
+  tool({
+    name: "google_youtube_delete",
+    title: "Delete a YouTube video",
+    tier: "privileged",
+    description:
+      "Permanently delete a YouTube video after verifying that it belongs to the selected channel. Irreversible; requires separate explicit typed user confirmation.",
+    input: obj({ channelId, videoId }, ["channelId", "videoId"]),
+    confirmHint: "delete-youtube:<videoId>",
+    confirm: (a) => `delete-youtube:${a.videoId}`,
+    summarize: (a) => `permanently delete YouTube video ${a.channelId}/${a.videoId}`,
+    run: async (a) => (await youtubeClient()).deleteVideo(a.channelId, a.videoId),
   }),
 ];

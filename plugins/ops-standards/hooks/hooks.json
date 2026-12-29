@@ -13,6 +13,12 @@
         "timeout": 10
       }
     ],
+    "afterShell": [
+      {
+        "command": "node ./hooks/review.ts afterShell",
+        "timeout": 10
+      }
+    ],
     "stop": [
       {
         "command": "node ./hooks/review.ts stop",

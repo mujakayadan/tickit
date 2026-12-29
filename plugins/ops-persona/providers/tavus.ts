@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { type PersonaEnvOptions, resolvePersonaEnv } from "../env.ts";
 import { ToolError } from "../lib/core/schema-helpers.ts";
 import type {
   AvatarEnrollRequest,
@@ -15,11 +16,11 @@ import { extractProviderJobError } from "./job-error.ts";
 const API_BASE = "https://tavusapi.com/v2";
 const REQUEST_TIMEOUT_MS = 60_000;
 
-function apiKey(): string {
-  const key = process.env.TAVUS_API_KEY?.trim();
+function apiKey(envOpts?: PersonaEnvOptions): string {
+  const key = resolvePersonaEnv("TAVUS_API_KEY", envOpts);
   if (!key) {
     throw new ToolError(
-      "TAVUS_API_KEY is not set. Configure it in your environment or via ops-bitwarden.",
+      "TAVUS_API_KEY is not set. Configure it in ~/.ops/persona.env, your environment, or via ops-bitwarden.",
     );
   }
   return key;
@@ -46,6 +47,7 @@ export function mapTavusStatus(raw: string | undefined): JobStatus {
 export function createTavusProvider(
   fetchImpl: typeof fetch = fetch,
   apiBase = API_BASE,
+  envOpts?: PersonaEnvOptions,
 ): AvatarProvider {
   return {
     id: "tavus",
@@ -55,10 +57,10 @@ export function createTavusProvider(
       view3d: false,
       transparentBg: false,
     },
-    isConfigured: () => Boolean(process.env.TAVUS_API_KEY?.trim()),
+    isConfigured: () => Boolean(resolvePersonaEnv("TAVUS_API_KEY", envOpts)),
 
     async enrollLikeness(req: AvatarEnrollRequest): Promise<AvatarEnrollResult> {
-      apiKey();
+      apiKey(envOpts);
       if (req.mode === "3d") {
         throw new ToolError(
           'Tavus does not support mode "3d". Use mode "talking_head" or configure a local-http 3DGS backend.',
@@ -70,7 +72,7 @@ export function createTavusProvider(
     },
 
     async submitRender(req: AvatarRenderRequest): Promise<{ jobId: string }> {
-      const key = apiKey();
+      const key = apiKey(envOpts);
       const st = statSync(req.audioPath);
       if (!st.isFile() || st.size > MAX_UPLOAD_BYTES) {
         throw new ToolError(`invalid audio file for Tavus render: ${req.audioPath}`);
@@ -102,7 +104,7 @@ export function createTavusProvider(
     },
 
     async getJob(jobId: string, cacheVideoPath?: string): Promise<AvatarJobResult> {
-      const key = apiKey();
+      const key = apiKey(envOpts);
       const res = await fetchImpl(`${apiBase}/videos/${encodeURIComponent(jobId)}`, {
         method: "GET",
         headers: { "x-api-key": key },

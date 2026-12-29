@@ -6,6 +6,8 @@ import { ToolError } from "./lib/core/schema-helpers.ts";
 
 export const MAX_OBSERVATIONS = 100;
 export const MAX_ENTITIES = 10000;
+export const DEFAULT_SEARCH_LIMIT = 10;
+export const COMPACT_OBSERVATION_LIMIT = 6;
 
 export const NODE_TYPES = [
   "person",
@@ -46,8 +48,17 @@ export interface Entity {
   type: string;
   scope: string;
   observations: Observation[];
+  totalObservations?: number;
   properties?: Record<string, unknown>;
   confidence?: number;
+}
+
+export interface SearchResult extends Graph {
+  totalMatches?: number;
+}
+
+export interface SearchOptions {
+  compact?: boolean;
 }
 
 export interface Relation {
@@ -201,7 +212,197 @@ export function legacyJsonPath(): string {
 const key = (name: string) => name.trim().toLowerCase();
 const nowIso = () => new Date().toISOString();
 const today = () => nowIso().slice(0, 10);
-const tokens = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}._-]*/gu) ?? [];
+const wordTokens = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+
+const GRAMMAR_STOPWORDS = new Set([
+  "a",
+  "about",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "by",
+  "do",
+  "does",
+  "for",
+  "from",
+  "had",
+  "has",
+  "have",
+  "how",
+  "i",
+  "in",
+  "into",
+  "is",
+  "it",
+  "its",
+  "me",
+  "my",
+  "no",
+  "not",
+  "of",
+  "on",
+  "or",
+  "our",
+  "so",
+  "than",
+  "that",
+  "the",
+  "their",
+  "them",
+  "then",
+  "there",
+  "these",
+  "they",
+  "this",
+  "to",
+  "up",
+  "us",
+  "was",
+  "we",
+  "were",
+  "what",
+  "when",
+  "where",
+  "which",
+  "who",
+  "whom",
+  "why",
+  "with",
+  "you",
+  "your",
+]);
+
+const GENERIC_QUERY_TOKENS = new Set(["user", "users"]);
+
+interface CompiledTerm {
+  term: string;
+  prefix: string;
+}
+
+function stemPrefix(term: string): string {
+  for (const suffix of ["ations", "ation", "ities", "ity", "ers", "er", "ing", "ed", "ies"]) {
+    if (term.endsWith(suffix) && term.length - suffix.length >= 5) {
+      return term.slice(0, -suffix.length);
+    }
+  }
+  if (
+    term.endsWith("s") &&
+    !term.endsWith("ss") &&
+    !term.endsWith("us") &&
+    !term.endsWith("is") &&
+    term.length - 1 >= 4
+  ) {
+    return term.slice(0, -1);
+  }
+  return term;
+}
+
+function compileQueryTerms(
+  query: string,
+  filter?: { scope?: string; type?: string },
+): CompiledTerm[] {
+  const all = [...new Set(wordTokens(query))];
+  if (all.length === 0) return [];
+
+  const echo = new Set<string>(GENERIC_QUERY_TOKENS);
+  if (filter?.scope) {
+    if (filter.scope === "global") echo.add("global");
+    else if (filter.scope.startsWith("project:")) echo.add("project");
+  }
+  if (filter?.type) {
+    for (const t of wordTokens(filter.type)) echo.add(t);
+  }
+
+  const specific = all.filter((t) => !GRAMMAR_STOPWORDS.has(t) && !echo.has(t));
+  const nonGrammar = all.filter((t) => !GRAMMAR_STOPWORDS.has(t));
+  const chosen = specific.length > 0 ? specific : nonGrammar.length > 0 ? nonGrammar : all;
+  return chosen.map((term) => ({ term, prefix: stemPrefix(term) }));
+}
+
+function ftsClauseForTerms(terms: readonly CompiledTerm[]): string {
+  return terms
+    .map(({ prefix }) => {
+      const escaped = prefix.replaceAll('"', '""');
+      return prefix.length >= 3 ? `"${escaped}"*` : `"${escaped}"`;
+    })
+    .join(" OR ");
+}
+
+function wordMatchesTerm(word: string, { term, prefix }: CompiledTerm): "exact" | "prefix" | null {
+  if (word === term) return "exact";
+  if (prefix.length >= 3 && word.startsWith(prefix)) return "prefix";
+  return null;
+}
+
+function matchWordsScore(
+  words: readonly string[],
+  terms: readonly CompiledTerm[],
+  exactWeight: number,
+  prefixWeight: number,
+  matchedIndices: Set<number>,
+): number {
+  if (!words.length || !terms.length) return 0;
+  let score = 0;
+  for (let i = 0; i < terms.length; i++) {
+    const compiled = terms[i];
+    if (!compiled) continue;
+    let best = 0;
+    for (const w of words) {
+      const kind = wordMatchesTerm(w, compiled);
+      if (kind === "exact") {
+        best = exactWeight;
+        break;
+      }
+      if (kind === "prefix" && prefixWeight > best) {
+        best = prefixWeight;
+      }
+    }
+    if (best > 0) {
+      matchedIndices.add(i);
+      score += best;
+    }
+  }
+  return score;
+}
+
+function selectPreviewObservations(
+  observations: readonly Observation[],
+  maxObservations: number,
+  terms: readonly CompiledTerm[],
+): Observation[] {
+  if (observations.length <= maxObservations) return [...observations];
+  const pickedIndices = new Set<number>();
+
+  if (terms.length > 0) {
+    const scoredMatches: { idx: number; hits: number }[] = [];
+    for (let idx = 0; idx < observations.length; idx++) {
+      const obs = observations[idx];
+      if (!obs) continue;
+      const words = wordTokens(obs.text);
+      const matched = new Set<number>();
+      matchWordsScore(words, terms, 1, 1, matched);
+      if (matched.size > 0) {
+        scoredMatches.push({ idx, hits: matched.size });
+      }
+    }
+    scoredMatches.sort((a, b) => b.hits - a.hits || b.idx - a.idx);
+    for (const m of scoredMatches.slice(0, maxObservations)) {
+      pickedIndices.add(m.idx);
+    }
+  }
+
+  for (let idx = observations.length - 1; idx >= 0 && pickedIndices.size < maxObservations; idx--) {
+    pickedIndices.add(idx);
+  }
+
+  return [...pickedIndices]
+    .sort((a, b) => a - b)
+    .map((idx) => observations[idx])
+    .filter((o): o is Observation => o !== undefined);
+}
 
 function normalizeAsOf(asOf: string): string {
   return /^\d{4}-\d{2}-\d{2}$/.test(asOf) ? `${asOf}T23:59:59.999Z` : asOf;
@@ -363,7 +564,11 @@ interface EdgeRow {
   valid_to: string | null;
 }
 
-function hydrateEntities(db: DatabaseSync, nodes: NodeRow[]): Graph {
+function hydrateEntities(
+  db: DatabaseSync,
+  nodes: NodeRow[],
+  preview?: { maxObservations: number; terms: readonly CompiledTerm[] },
+): Graph {
   if (!nodes.length) return { entities: [], relations: [] };
   const nodeIds = nodes.map((n) => n.id);
   const placeholders = nodeIds.map(() => "?").join(",");
@@ -409,12 +614,19 @@ function hydrateEntities(db: DatabaseSync, nodes: NodeRow[]): Graph {
 
   const entities: Entity[] = nodes.map((n) => {
     const props = parseProps(n.properties_json);
+    const allObs = obsByNode.get(n.id) ?? [];
+    const observations = preview
+      ? selectPreviewObservations(allObs, preview.maxObservations, preview.terms)
+      : allObs;
     const entity: Entity = {
       name: n.name,
       type: n.type,
       scope: n.scope,
-      observations: obsByNode.get(n.id) ?? [],
+      observations,
     };
+    if (allObs.length > observations.length) {
+      entity.totalObservations = allObs.length;
+    }
     if (Object.keys(props).length > 0) entity.properties = props;
     if (n.confidence !== 1) entity.confidence = n.confidence;
     return entity;
@@ -662,43 +874,74 @@ export function forget(input: Forget) {
   });
 }
 
-/** Entities ranked by how many query terms their name, type and observations contain (in-memory Graph helper). */
+/** Entities ranked by informative query term coverage, name boost, and body hits (in-memory Graph helper). */
 export function search(
   graph: Graph,
   query: string,
-  filter: { scope?: string; type?: string },
-  limit: number,
-) {
-  const terms = [...new Set(tokens(query))];
-  const ranked = graph.entities
-    .filter(
-      (e) =>
-        (!filter.scope || e.scope === filter.scope) && (!filter.type || e.type === filter.type),
-    )
-    .map((e) => {
-      const name = e.name.toLowerCase();
-      const body = `${e.type} ${e.observations.map((o) => o.text).join(" ")}`.toLowerCase();
-      const score = terms.reduce(
-        (sum, t) => sum + (name.includes(t) ? 3 : 0) + (body.includes(t) ? 1 : 0),
-        0,
-      );
-      return { e, score };
-    })
-    .filter((x) => !terms.length || x.score > 0)
-    .sort((a, b) => b.score - a.score || a.e.name.localeCompare(b.e.name))
-    .slice(0, limit)
-    .map((x) => x.e);
-  return neighborhood(graph, ranked);
+  filter: { scope?: string; type?: string } = {},
+  limit: number = DEFAULT_SEARCH_LIMIT,
+  options: SearchOptions = {},
+): SearchResult {
+  const terms = compileQueryTerms(query, filter);
+  const queryKey = key(query);
+  const compact = options.compact !== false;
+  const candidates = graph.entities.filter(
+    (e) => (!filter.scope || e.scope === filter.scope) && (!filter.type || e.type === filter.type),
+  );
+
+  let matchedEntities: Entity[];
+  if (!terms.length) {
+    matchedEntities = [...candidates].sort((a, b) => a.name.localeCompare(b.name));
+  } else {
+    matchedEntities = candidates
+      .map((e) => {
+        const matched = new Set<number>();
+        const nameScore =
+          matchWordsScore(wordTokens(e.name), terms, 4, 3, matched) +
+          (key(e.name) === queryKey ? 3 : 0);
+        const typeScore = filter.type
+          ? 0
+          : matchWordsScore(wordTokens(e.type), terms, 1.5, 1, matched);
+        const propScore = e.properties
+          ? matchWordsScore(wordTokens(JSON.stringify(e.properties)), terms, 2, 1.5, matched)
+          : 0;
+        const bodyWords = wordTokens(e.observations.map((o) => o.text).join(" "));
+        const bodyScore = matchWordsScore(bodyWords, terms, 1.5, 1, matched);
+        const score = matched.size * 5 + nameScore + typeScore + propScore + bodyScore;
+        return { e, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || a.e.name.localeCompare(b.e.name))
+      .map((x) => x.e);
+  }
+
+  const totalMatches = matchedEntities.length;
+  const sliced = matchedEntities.slice(0, limit).map((e) => {
+    if (!compact || e.observations.length <= COMPACT_OBSERVATION_LIMIT) return e;
+    return {
+      ...e,
+      observations: selectPreviewObservations(e.observations, COMPACT_OBSERVATION_LIMIT, terms),
+      totalObservations: e.observations.length,
+    };
+  });
+
+  const result = neighborhood(graph, sliced);
+  return totalMatches > sliced.length ? { ...result, totalMatches } : result;
 }
 
-/** SQLite FTS5 + BM25 search with name-hit boost and scope/type filtering. */
+/** SQLite FTS5 + BM25 search with informative-term coverage, name boost, and compact preview bounds. */
 export function searchDb(
   query: string,
-  filter: { scope?: string; type?: string },
-  limit: number,
-): Graph {
+  filter: { scope?: string; type?: string } = {},
+  limit: number = DEFAULT_SEARCH_LIMIT,
+  options: SearchOptions = {},
+): SearchResult {
   return withDb((db) => {
-    const terms = [...new Set(tokens(query))];
+    const terms = compileQueryTerms(query, filter);
+    const queryKey = key(query);
+    const compact = options.compact !== false;
+    const preview = compact ? { maxObservations: COMPACT_OBSERVATION_LIMIT, terms } : undefined;
+
     const whereParts: string[] = [];
     const params: (string | number)[] = [];
 
@@ -720,43 +963,71 @@ export function searchDb(
       .all(...params) as unknown as NodeRow[];
 
     if (!terms.length) {
-      return hydrateEntities(db, candidates.slice(0, limit));
+      const totalMatches = candidates.length;
+      const hydrated = hydrateEntities(db, candidates.slice(0, limit), preview);
+      return totalMatches > hydrated.entities.length ? { ...hydrated, totalMatches } : hydrated;
     }
 
-    const ftsQuery = terms.map((t) => `"${t.replaceAll('"', '""')}"*`).join(" OR ");
-    const ftsScores = new Map<number, number>();
+    const ftsQuery = ftsClauseForTerms(terms);
+    const ftsFilterSql = whereParts.length ? `AND ${whereParts.join(" AND ")}` : "";
     const ftsRows = db
       .prepare(
-        `SELECT o.node_id, bm25(memory_fts) AS rank
+        `SELECT o.node_id, o.content, bm25(memory_fts) AS rank
          FROM memory_fts
          JOIN observations o ON o.id = memory_fts.rowid
-         WHERE memory_fts MATCH ? AND o.valid_to IS NULL`,
+         JOIN nodes n ON n.id = o.node_id
+         WHERE memory_fts MATCH ? AND o.valid_to IS NULL ${ftsFilterSql}`,
       )
-      .all(ftsQuery) as unknown as { node_id: number; rank: number }[];
+      .all(ftsQuery, ...params) as unknown as {
+      node_id: number;
+      content: string;
+      rank: number;
+    }[];
+
+    const ftsHitsByNode = new Map<number, { scores: number[]; words: string[] }>();
     for (const r of ftsRows) {
       // bm25() in SQLite is negative (more negative = better match); convert to positive score.
-      const score = Math.max(0.1, -r.rank);
-      const prev = ftsScores.get(r.node_id) ?? 0;
-      if (score > prev) ftsScores.set(r.node_id, score);
+      const hitScore = Math.max(0.1, -r.rank);
+      const entry = ftsHitsByNode.get(r.node_id) ?? { scores: [], words: [] };
+      entry.scores.push(hitScore);
+      entry.words.push(...wordTokens(r.content));
+      ftsHitsByNode.set(r.node_id, entry);
     }
 
-    const ranked = candidates
+    const rankedAll = candidates
       .map((n) => {
-        const nk = n.name_key;
-        const typeLower = n.type.toLowerCase();
-        const nameScore = terms.reduce(
-          (sum, t) => sum + (nk.includes(t) ? 3 : 0) + (typeLower.includes(t) ? 1 : 0),
-          0,
-        );
-        const ftsScore = ftsScores.get(n.id) ?? 0;
-        return { n, score: nameScore + ftsScore };
+        const matched = new Set<number>();
+        const nameScore =
+          matchWordsScore(wordTokens(n.name), terms, 4, 3, matched) +
+          (n.name_key === queryKey ? 3 : 0);
+        const typeScore = filter.type
+          ? 0
+          : matchWordsScore(wordTokens(n.type), terms, 1.5, 1, matched);
+        const propScore = matchWordsScore(wordTokens(n.properties_json), terms, 2, 1.5, matched);
+
+        const ftsEntry = ftsHitsByNode.get(n.id);
+        let ftsScore = 0;
+        if (ftsEntry) {
+          matchWordsScore(ftsEntry.words, terms, 1, 1, matched);
+          const sorted = [...ftsEntry.scores].sort((a, b) => b - a);
+          const top = sorted[0] ?? 0;
+          const extra = sorted.slice(1, 5).reduce((sum, s) => sum + s * 0.35, 0);
+          ftsScore = top + extra;
+        }
+
+        const score =
+          matched.size > 0 || ftsScore > 0
+            ? matched.size * 5 + nameScore + typeScore + propScore + ftsScore
+            : 0;
+        return { n, score };
       })
       .filter((x) => x.score > 0)
-      .sort((a, b) => b.score - a.score || a.n.name.localeCompare(b.n.name))
-      .slice(0, limit)
-      .map((x) => x.n);
+      .sort((a, b) => b.score - a.score || a.n.name.localeCompare(b.n.name));
 
-    return hydrateEntities(db, ranked);
+    const totalMatches = rankedAll.length;
+    const ranked = rankedAll.slice(0, limit).map((x) => x.n);
+    const hydrated = hydrateEntities(db, ranked, preview);
+    return totalMatches > hydrated.entities.length ? { ...hydrated, totalMatches } : hydrated;
   });
 }
 
@@ -899,14 +1170,14 @@ export function queryGraph(ast: QueryAst) {
       params.push(where.category, ...obsTemporal.params);
     }
 
-    const terms = where.text ? [...new Set(tokens(where.text))] : [];
+    const terms = where.text ? compileQueryTerms(where.text, where) : [];
     if (terms.length) {
-      const ftsQuery = terms.map((t) => `"${t.replaceAll('"', '""')}"*`).join(" OR ");
+      const ftsQuery = ftsClauseForTerms(terms);
       const nameLikes = terms.map(() => "n.name_key LIKE ?").join(" OR ");
       conditions.push(
         `(n.id IN (SELECT o.node_id FROM memory_fts f JOIN observations o ON o.id = f.rowid WHERE memory_fts MATCH ? AND ${obsTemporal.sql}) OR (${nameLikes}))`,
       );
-      params.push(ftsQuery, ...obsTemporal.params, ...terms.map((t) => `%${t}%`));
+      params.push(ftsQuery, ...obsTemporal.params, ...terms.map((t) => `%${t.prefix}%`));
     }
 
     const whereSql = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";

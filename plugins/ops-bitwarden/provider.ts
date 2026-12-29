@@ -1,5 +1,6 @@
 import {
   assertEnvTargetPath,
+  BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION,
   createLoginItem,
   getItemMetadata,
   getVaultStatus,
@@ -289,8 +290,7 @@ const provider: Provider = {
   cliAbortPatterns: [
     {
       re: /Master password:|Email address:/i,
-      message:
-        "Bitwarden CLI prompted interactively. Run `bw login` (if needed) and `ops bitwarden unlock` in your terminal (no restart needed).",
+      message: `Bitwarden CLI prompted interactively (vault locked or unauthenticated). ${BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION} (Run \`bw login\` first if unauthenticated.)`,
     },
   ],
   setup: [
@@ -311,9 +311,9 @@ const provider: Provider = {
     skill: "bitwarden-setup",
   },
   instructions: {
-    read: "Metadata-only Bitwarden vault access (status, folders, collections, item search/metadata). Passwords, TOTP seeds, notes, cards, identities, SSH keys, and custom field values are stripped. Reads ~/.ops/bitwarden.session (from `ops bitwarden unlock`) or host BW_SESSION live per tool call with no restart needed.",
+    read: "Metadata-only Bitwarden vault access (status, folders, collections, item search/metadata). Passwords, TOTP seeds, notes, cards, identities, SSH keys, and custom field values are stripped. Reads ~/.ops/bitwarden.session (from `ops bitwarden unlock`) or host BW_SESSION live per tool call with no restart needed. When a call reports a locked vault or missing/expired session, do not abandon the task: ask the user directly in-flow to run `ops bitwarden unlock` in their terminal (writes ~/.ops/bitwarden.session at mode 0600) and retry immediately once they confirm.",
     write:
-      "Blind Bitwarden secret broker (sync, create login with generated password, rotate login password, inject secrets into .env files with 0o600 permissions). Plaintext secrets are never returned. Every call requires user approval; inject_env and rotate_password also require typed confirmation.",
+      "Blind Bitwarden secret broker (sync, create login with generated password, rotate login password, inject secrets into .env files with 0o600 permissions). Plaintext secrets are never returned. Every call requires user approval; inject_env and rotate_password also require typed confirmation. If the vault is locked, ask the user in-flow to run `ops bitwarden unlock` in their terminal and retry on the next call with zero restart.",
   },
   tools,
   shellRules,

@@ -24,6 +24,57 @@
     }
   },
   {
+    "name": "youtube status read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-google-read",
+      "mcpTool": "google_youtube_status",
+      "toolInput": "{\"channelId\":\"UCaaaaaaaaaaaaaaaaaaaaaa\",\"videoId\":\"abcdefghijk\",\"waitForProcessing\":true}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "youtube thumbnail write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-google-write",
+      "mcpTool": "google_youtube_thumbnail",
+      "toolInput": "{\"channelId\":\"UCaaaaaaaaaaaaaaaaaaaaaa\",\"videoId\":\"abcdefghijk\",\"file\":\"${TMP}/thumb.png\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "youtube delete privileged tool denied by default",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-google-write",
+      "mcpTool": "google_youtube_delete",
+      "toolInput": "{\"channelId\":\"UCaaaaaaaaaaaaaaaaaaaaaa\",\"videoId\":\"abcdefghijk\",\"confirm\":\"delete-youtube:abcdefghijk\"}"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "youtube delete privileged tool asks when enabled",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-google-write",
+      "mcpTool": "google_youtube_delete",
+      "toolInput": "{\"channelId\":\"UCaaaaaaaaaaaaaaaaaaaaaa\",\"videoId\":\"abcdefghijk\",\"confirm\":\"delete-youtube:abcdefghijk\"}"
+    },
+    "env": {
+      "OPS_ALLOW_PRIVILEGED": "1"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
     "name": "gog send asks",
     "event": "beforeShell",
     "input": {
