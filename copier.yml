@@ -37,6 +37,15 @@ _exclude:
   - "{% if language == 'python' and profile == 'backend' %}/src/{{ package_name }}/py.typed{% endif %}"
   - "{% if language == 'python' and profile != 'backend' %}/.cursor/rules/backend.mdc{% endif %}"
   - "{% if language == 'python' and profile != 'backend' %}/.claude/rules/backend.md{% endif %}"
+  # typescript
+  - "{% if language == 'typescript' and profile != 'next' %}/next.config.ts{% endif %}"
+  - "{% if language == 'typescript' and profile != 'next' %}/app{% endif %}"
+  - "{% if language == 'typescript' and profile != 'next' %}/lib{% endif %}"
+  - "{% if language == 'typescript' and profile != 'next' %}/public{% endif %}"
+  - "{% if language == 'typescript' and profile != 'next' %}/.cursor/rules/nextjs.mdc{% endif %}"
+  - "{% if language == 'typescript' and profile != 'next' %}/.claude/rules/nextjs.md{% endif %}"
+  - "{% if language == 'typescript' and profile != 'library' %}/src{% endif %}"
+  - "{% if language == 'typescript' and profile != 'library' %}/tsconfig.build.json{% endif %}"
   # java
   - "{% if language == 'java' and profile != 'backend' %}/compose.yaml{% endif %}"
   - "{% if language == 'java' and profile != 'backend' %}/src/main/resources{% endif %}"
@@ -101,6 +110,7 @@ typescript_profile:
   when: "{{ language == 'typescript' }}"
   choices:
     Next.js app (App Router, Turbopack): next
+    Node library & CLI (Vitest, Biome): library
   default: next
 
 java_profile:

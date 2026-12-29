@@ -78,7 +78,7 @@ const tools = [
     title: "Search the literature",
     tier: "read",
     description:
-      "Search OpenAlex, arXiv and Semantic Scholar for real works. Results are deduplicated on DOI, then arXiv id, then title. OpenAlex and Semantic Scholar include an open-access PDF link only when that API returned one. An arXiv record includes https://arxiv.org/pdf/<id>. Abstracts are truncated. An empty list means the indexes returned nothing; never invent a paper to fill it.",
+      "Search OpenAlex, arXiv and Semantic Scholar for real works. Results are deduplicated on DOI, then arXiv id, then title, and include per-index sourceStatus (with rateLimited and retryAfterSeconds on HTTP 429). OpenAlex and Semantic Scholar include an open-access PDF link only when that API returned one. An arXiv record includes https://arxiv.org/pdf/<id>. Abstracts are truncated. An empty list means the indexes returned nothing; never invent a paper to fill it.",
     input: obj(
       {
         query,

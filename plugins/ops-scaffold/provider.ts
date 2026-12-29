@@ -50,7 +50,10 @@ export const CATALOG: Record<Language, LanguageSpec> = {
     runtime: { python_version: "3.14" },
   },
   typescript: {
-    profiles: { next: "Next.js 16 App Router app (React 19, Turbopack)" },
+    profiles: {
+      next: "Next.js 16 App Router app (React 19, Turbopack)",
+      library: "Node.js TypeScript library & CLI (Vitest, Biome, erasableSyntaxOnly)",
+    },
     toolchain: "pnpm, Biome, TypeScript 7, Vitest, prek",
     requires: ["node", "pnpm"],
     runtime: { node_version: "24" },
@@ -359,6 +362,10 @@ const tools = [
         rmSync(work, { recursive: true, force: true });
       }
       const answers = readAnswers(destination);
+      const nextSteps =
+        a.language === "typescript" && a.profile === "library"
+          ? ["pnpm run check", "pnpm run build"]
+          : NEXT_STEPS[a.language];
       return {
         created: destination,
         language: a.language,
@@ -368,7 +375,7 @@ const tools = [
         dependenciesInstalled: a.install_deps,
         nextSteps: [
           `Read ${join(destination, "AGENTS.md")}`,
-          ...NEXT_STEPS[a.language].map((c) => `cd ${destination} && ${c}`),
+          ...nextSteps.map((c) => `cd ${destination} && ${c}`),
         ],
       };
     },

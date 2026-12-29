@@ -1,3 +1,4 @@
+{% if profile == "next" -%}
 {
   "name": {{ project_slug | tojson }},
   "version": "0.1.0",
@@ -41,3 +42,47 @@
     "vitest": "5.1.0"
   }
 }
+{% else -%}
+{
+  "name": {{ project_slug | tojson }},
+  "version": "0.1.0",
+  "description": {{ description | tojson }},
+{%- if license != "none" %}
+  "license": {{ license | tojson }},
+{%- endif %}
+  "type": "module",
+  "bin": {
+    {{ project_slug | tojson }}: "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "packageManager": "pnpm@11.20.0",
+  "engines": {
+    "node": ">={{ node_version }}"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node src/cli.ts",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "biome ci . && pnpm run typecheck && pnpm run test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.7",
+    "@j178/prek": "0.5.10",
+    "@types/node": "24.19.2",
+    "typescript": "7.0.2",
+    "vitest": "5.1.0"
+  }
+}
+{% endif -%}

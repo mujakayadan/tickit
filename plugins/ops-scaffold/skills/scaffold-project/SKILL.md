@@ -1,6 +1,6 @@
 ---
 name: scaffold-project
-description: Create a new Python, TypeScript (Next.js) or Java project from the team's Copier templates with uv/Ruff/ty, pnpm/Biome or Gradle/Spring Boot preconfigured, plus AGENTS.md, Cursor/Claude rules, CI and git hooks. Use when the user asks to scaffold, bootstrap, start, generate or set up a new project, app, service, API, backend or library.
+description: Create a new Python, TypeScript (Next.js or Node library/CLI) or Java project from the team's Copier templates with uv/Ruff/ty, pnpm/Biome/Vitest or Gradle/Spring Boot preconfigured, plus AGENTS.md, Cursor/Claude rules, CI and git hooks. Use when the user asks to scaffold, bootstrap, start, generate or set up a new project, app, service, API, backend, CLI or library.
 ---
 
 # Scaffold a project
@@ -33,6 +33,7 @@ Map intent to profiles:
 - Java command-line program: `java/simple`. The program is `App.main`.
 - REST API, service, backend: `python/backend` (FastAPI) or `java/backend` (Spring Boot)
 - Reusable Java package or SDK: `java/library`. Add types under the package. The tree starts with `package-info.java`.
+- Node.js TypeScript library, SDK or CLI tool: `typescript/library`. Exports live in `src/index.ts` and the CLI entry point is `src/cli.ts`.
 - Web app, website, dashboard, frontend: `typescript/next`
 
 If `missingTools` lists something needed, tell the user first. Either they install it, or you generate with `install_deps: false` and tell them which install command to run later.

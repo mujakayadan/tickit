@@ -8,8 +8,13 @@ Requires Node.js {{ node_version }}+ and pnpm (`corepack enable`).
 
 ```shell
 pnpm install
+{%- if profile == "next" %}
 pnpm dev
+{%- endif %}
 pnpm run check
+{%- if profile == "library" %}
+pnpm run build
+{%- endif %}
 ```
 
 See [AGENTS.md](AGENTS.md) for the full command reference and conventions.

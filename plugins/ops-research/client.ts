@@ -1,11 +1,42 @@
 const TIMEOUT_MS = 20_000;
 const USER_AGENT = "tickit/ops-research (https://github.com/mujakayadan/tickit)";
 
+export interface SourceErrorOptions {
+  status?: number;
+  rateLimited?: boolean;
+  retryAfterSeconds?: number;
+}
+
 export class SourceError extends Error {
-  constructor(message: string) {
+  readonly status?: number;
+  readonly rateLimited: boolean;
+  readonly retryAfterSeconds?: number;
+
+  constructor(message: string, options?: SourceErrorOptions) {
     super(message);
     this.name = "SourceError";
+    if (options?.status !== undefined) this.status = options.status;
+    this.rateLimited = options?.rateLimited ?? options?.status === 429;
+    if (options?.retryAfterSeconds !== undefined) {
+      this.retryAfterSeconds = options.retryAfterSeconds;
+    }
   }
+}
+
+/** Parse RFC 9110 `Retry-After` header (delay-seconds or HTTP-date) into whole seconds. */
+export function parseRetryAfter(
+  header: string | null | undefined,
+  nowMs = Date.now(),
+): number | undefined {
+  const trimmed = header?.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Math.ceil(Number(trimmed));
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isNaN(dateMs)) return undefined;
+  return Math.max(0, Math.ceil((dateMs - nowMs) / 1000));
 }
 
 export interface ResearchClient {
@@ -42,12 +73,19 @@ async function read(url: string, headers?: Record<string, string>): Promise<Resp
   });
   if (res.status === 404) return undefined;
   if (res.status === 429) {
+    const retryAfterSeconds = parseRetryAfter(res.headers.get("retry-after"));
+    const retryNote =
+      retryAfterSeconds !== undefined ? ` (retryAfterSeconds: ${retryAfterSeconds})` : "";
     const hint = host.includes("semanticscholar")
       ? " Set SEMANTIC_SCHOLAR_API_KEY for a higher quota."
       : "";
-    throw new SourceError(`${host} rate-limited.${hint}`);
+    throw new SourceError(`${host} rate-limited${retryNote}.${hint}`, {
+      status: 429,
+      rateLimited: true,
+      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    });
   }
-  if (!res.ok) throw new SourceError(`${host} returned ${res.status}`);
+  if (!res.ok) throw new SourceError(`${host} returned ${res.status}`, { status: res.status });
   return res;
 }
 

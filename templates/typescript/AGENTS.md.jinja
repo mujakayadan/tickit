@@ -1,7 +1,7 @@
 # {{ project_name }}: agent guide
 
 {{ description }}
-
+{% if profile == "next" %}
 ## Stack
 
 - **Next.js 16** (App Router, React 19, Turbopack for dev and build), Node.js {{ node_version }}
@@ -43,5 +43,45 @@ Verification sequence: `pnpm run check && pnpm build`
 - Read server-only configuration from `process.env` in server code; expose values to the browser only through `NEXT_PUBLIC_*` variables.
 - No `any`; prefer `unknown` plus narrowing. Exhaustive `switch` statements end in a `never` check.
 - Typed routes are enabled: link with `<Link href="/path">` and let `tsc` catch broken routes.
+{% else %}
+## Stack
 
+- **Node.js {{ node_version }}** (`type: "module"`, direct `.ts` execution with `erasableSyntaxOnly`)
+- **pnpm** for packages and scripts (`packageManager` pins the version)
+- **TypeScript 7** in strict mode (`tsc --noEmit` for typecheck; `tsc -p tsconfig.build.json` emits `dist/` JavaScript and `.d.ts` declarations)
+- **Biome** for linting, formatting and import sorting (no ESLint or Prettier)
+- **Vitest** for unit tests (`src/**/*.test.ts`)
+- **prek** for git hooks (`.pre-commit-config.yaml`)
+
+## Layout
+
+- `src/index.ts`: public library exports (`exports["."]`)
+- `src/cli.ts`: CLI entry point (`bin`), delegating argument handling to library functions
+- `src/*.test.ts`: Vitest unit tests beside the source files they cover
+- `dist/`: compiled JavaScript and declaration files produced by `pnpm run build`
+
+## Commands
+
+```shell
+pnpm install
+pnpm start                  # node src/cli.ts
+pnpm run format             # biome check --write (format + lint fixes + import sorting)
+pnpm run lint               # biome check
+pnpm run typecheck          # tsc --noEmit
+pnpm test                   # vitest run
+pnpm run check              # biome ci + typecheck + tests
+pnpm run build              # tsc -p tsconfig.build.json -> dist/
+pnpm exec prek run --all-files
+```
+
+Verification sequence: `pnpm run check && pnpm run build`
+
+## Conventions
+
+- Use pnpm only (`pnpm add`, `pnpm add -D`, `pnpm remove`, `pnpm exec`, `pnpm dlx`). Never run npm, npx, yarn or bun here; never hand-edit `pnpm-lock.yaml`.
+- Keep `erasableSyntaxOnly` compatibility: use string literal unions and `as const` objects instead of `enum` or constructor parameter properties, and use `import type` for type-only imports.
+- Keep `src/cli.ts` thin; put core logic in `src/index.ts` (or sibling modules under `src/`) so it is directly unit-testable.
+- Write CLI diagnostics to `process.stderr` and reserve `process.stdout` for structured or primary command output.
+- No `any`; prefer `unknown` plus narrowing, handle `noUncheckedIndexedAccess`, and end union `switch` statements with an exhaustive `never` check.
+{% endif %}
 {% include 'templates/_shared/agents-common.md.jinja' %}
