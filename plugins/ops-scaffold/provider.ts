@@ -47,7 +47,7 @@ export const CATALOG: Record<Language, LanguageSpec> = {
     },
     toolchain: "uv, Ruff, ty, pytest, prek",
     requires: ["uv"],
-    runtime: { python_version: "3.13" },
+    runtime: { python_version: "3.14" },
   },
   typescript: {
     profiles: { next: "Next.js 16 App Router app (React 19, Turbopack)" },

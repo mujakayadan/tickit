@@ -26,7 +26,7 @@ Ask only what the request leaves open. Use one AskQuestion form where available:
 | Extra environment branches | only if the user mentions QA or staging | none; `main` and `dev` always |
 | Git LFS (`git_lfs`) | the project will hold media, models, datasets or other large binaries | `false`; needs `git-lfs` (`gitLfsAvailable`) |
 
-Runtime versions are fixed by the standard (Python 3.13, Node 24, Java 25) and are not options. If the user asks for a different one, say it is the team standard and that changing it is a template change (`scaffold-template-authoring`).
+Runtime versions are fixed by the standard (Python 3.14, Node 24, Java 25) and are not options. If the user asks for a different one, say it is the team standard and that changing it is a template change (`scaffold-template-authoring`).
 
 Map intent to profiles:
 - Python program (script, command, library, job): `python/package`. The project adds `__main__.py` or a `[project.scripts]` entry when it needs a process or a command name.
