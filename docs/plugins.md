@@ -125,7 +125,7 @@ Once approved, `github_issues_import` (`ops-github`) syncs milestones, epics, an
 
 | Language | Profiles | Runtime | Toolchain |
 |---|---|---|---|
-| Python | `package` (typed src layout), `backend` (FastAPI, SQLModel, Alembic) | 3.13 | uv, Ruff, ty, pytest, prek, `uv_build` |
+| Python | `package` (typed src layout), `backend` (FastAPI, SQLModel, Alembic) | 3.14 | uv, Ruff, ty, pytest, prek, `uv_build` |
 | TypeScript | `next` (Next.js App Router, Turbopack) | Node 24 | pnpm, Biome, TypeScript 7, Vitest + Testing Library, prek |
 | Java | `simple` (main class), `backend` (Spring Boot, JDBC, Flyway, Postgres, Testcontainers), `library` (package tree) | 25 | Gradle wrapper (Kotlin DSL, version catalog, foojay toolchains), Spotless, Error Prone + NullAway (JSpecify), JUnit, prek |
 
