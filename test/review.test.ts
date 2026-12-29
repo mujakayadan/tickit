@@ -228,6 +228,18 @@ describe("review scanner", () => {
     assert.deepEqual(rules("await Promise.all(users.map((u) => notify(u)));"), []);
   });
 
+  it("asks reviewers to justify extra CI runtimes", () => {
+    const workflow = ".github/workflows/ci.yml";
+    const rules = (text: string, file = workflow) =>
+      scanEdit("standards", file, [{ newString: text }]).map((hint) => hint.rule);
+    assert.deepEqual(rules('    python: ["3.13", "3.14"]'), ["standards/runtime-matrix"]);
+    assert.deepEqual(rules("node-version: [22, 24]"), ["standards/runtime-matrix"]);
+    assert.deepEqual(rules('python: ["3.14"]'), []);
+    assert.deepEqual(rules('python: ["3.14", ]'), []);
+    assert.deepEqual(rules('python: ["3.13", "3.14"]', "config.yml"), []);
+    assert.deepEqual(rules("os: [ubuntu, windows]"), []);
+  });
+
   it("flags history narration, dead code and shims but not present-tense code", () => {
     const rules = (text: string, path = "src/x.ts") =>
       scanEdit("standards", path, [{ newString: text }]).map((h) => h.rule);

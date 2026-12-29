@@ -213,6 +213,13 @@ function identityRule(identity: PersonalIdentity): LineRule | undefined {
 
 const STANDARDS_RULES: LineRule[] = [
   {
+    id: "standards/runtime-matrix",
+    files: WORKFLOW,
+    re: /^\s*(?:python|node|java|go|ruby|dotnet)(?:[-_]version)?\s*:\s*\[\s*[^,\]#]+,\s*[^,\]\s#]/i,
+    message:
+      "Check simplicity against deployed and supported runtimes. Keep required compatibility tests and run version-independent checks once.",
+  },
+  {
     id: "standards/history-comment",
     re: new RegExp(`${COMMENT.source}.*${HISTORY.source}`, "i"),
     message:

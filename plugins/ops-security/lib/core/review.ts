@@ -72,7 +72,7 @@ export const LENSES: Record<ReviewLensId, ReviewLens> = {
     skill: "standards-review",
     agent: "standards-reviewer",
     focus:
-      "code and docs that describe only the current state: no history or change narration in comments, docs or notes (git history is the record), no backward-compatibility shims, legacy, dead or commented-out code, no leftover TODOs, debug code or unexplained suppressions; clear names, small focused units, no duplication, idioms consistent with the surrounding code",
+      "simplicity: justify extra layers, dependencies, settings, runtime versions and CI jobs against current requirements. Check code and docs for current state only: no history or change narration in comments, docs or notes (git history is the record), no backward-compatibility shims, legacy, dead or commented-out code, no leftover TODOs, debug code or unexplained suppressions; clear names, small focused units, no duplication, idioms consistent with the surrounding code",
     relevant: (path) =>
       (CODE.test(path) || INFRA.test(path) || DOC.test(path)) && !HISTORY_FILE.test(path),
   },
