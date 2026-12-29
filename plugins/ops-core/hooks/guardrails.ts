@@ -5,8 +5,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, resolve, sep } from "node:path";
 import type { CanonicalHookInput, Decision, ShellRule } from "../lib/core/types.ts";
 
 const PROTECTED_BRANCHES = "(?:main|master|dev|qa|staging|production|prod|release|develop|trunk)";
@@ -31,13 +31,19 @@ export const BRANCH_TYPES = [
 const GIT_ARG = String.raw`(?:"[^"]+"|'[^']+'|\S+)`;
 const GIT = String.raw`\bgit(?:\.exe)?(?:\s+(?:-C|-c)\s+${GIT_ARG}|\s+--(?:git-dir|work-tree|no-pager|bare)(?:=${GIT_ARG})?)*\s+`;
 
-// Start of a command: beginning, after a separator or quote (`bash -c "..."`), or after a prefix like sudo.
-const CMD = String.raw`(?:^|[;&|(\x60"']\s*|\b(?:sudo|doas|exec|env|nohup|xargs)\s+(?:\S+=\S+\s+)*)`;
+// Start of a command: beginning, after a separator/block, after a nested shell flag (`bash -c "..."`, `pwsh -Command "..."`), or after sudo/env.
+const NESTED_SHELL_QUOTE = String.raw`(?:(?:^|\s)(?:-[a-zA-Z]*c|\/[ck]|-(?:Command|EncodedCommand)|--(?:command|eval)|-e)\s+|\b(?:ssh|su|wsl)\b[^;&|{}]*\s)["']\s*`;
+const CMD = String.raw`(?:^|[;&|({\x60]\s*|${NESTED_SHELL_QUOTE}|\b(?:sudo|doas|exec|env|nohup|xargs)\s+(?:\S+=\S+\s+)*)`;
 
-// Deletion targets that wipe a whole tree: roots, home, cwd, parent, glob-all, the repo's .git.
-const UNIX_TARGET = String.raw`['"]?(?:\/\*?|~\/?\*?|\$HOME\/?\*?|\.\/?\*?|\.\.\/?\*?|\*|\.git\/?|\/(?:etc|usr|bin|sbin|lib|boot|var|home|root|opt|Users|System|Applications)\/?)['"]?`;
-const WIN_TARGET = String.raw`['"]?(?:[A-Za-z]:\\?\*?|~[\\/]?|\$HOME|\$env:USERPROFILE|\$env:SystemRoot|\.[\\/]?\*?|\.\.[\\/]?|\*|\.git[\\/]?|[A-Za-z]:\\(?:Windows|Users|Program Files(?: \(x86\))?)\\?)['"]?`;
+// Deletion targets that wipe a whole tree: roots, home, OS temp roots, cwd, parent traversal, glob-all, or .git.
+const PATH_DOTDOT = String.raw`[^\s;&|{}'"]*(?:^|[\\/])\.\.(?:[\\/][^\s;&|{}'"]*)?`;
+const UNIX_TEMP_ROOT = String.raw`(?:\/tmp|(?:\$TMPDIR|\$\{TMPDIR\}))(?:\/\*?)?`;
+const WIN_TEMP_ROOT = String.raw`(?:(?:\$env:(?:TEMP|TMP|TMPDIR)|\$\{env:(?:TEMP|TMP|TMPDIR)\}|%(?:TEMP|TMP|TMPDIR)%)|(?:[A-Za-z]:[\\/]+Users[\\/]+[^\\/'"\s;&|{}]+|\$env:USERPROFILE|\$HOME|~)[\\/]+AppData[\\/]+Local[\\/]+Temp|(?:\$env:LOCALAPPDATA|%LOCALAPPDATA%)[\\/]+Temp)(?:[\\/]\*?)?`;
+const UNIX_TARGET = String.raw`['"]?(?:\/\*?|~\/?\*?|\$(?:HOME|\{HOME\})\/?\*?|\.\/?\*?|\.\.\/?\*?|\*|\.git\/?|${UNIX_TEMP_ROOT}|${PATH_DOTDOT}|\/(?:etc|usr|bin|sbin|lib|boot|var|home|root|opt|Users|System|Applications)\/?)['"]?`;
+const WIN_TARGET = String.raw`['"]?(?:[A-Za-z]:\\?\*?|~[\\/]?~?\*?|~[\\/]\*|\$(?:HOME|\{HOME\})(?:[\\/]\*?)?|\$env:USERPROFILE(?:[\\/]\*?)?|\$env:SystemRoot(?:[\\/]\*?)?|\.[\\/]?\*?|\.\.[\\/]?|\*|\.git[\\/]?|${WIN_TEMP_ROOT}|${PATH_DOTDOT}|[A-Za-z]:\\Users\\[^\\/'"\s;&|{}]+\\?\*?|[A-Za-z]:\\(?:Windows|Users|Program Files(?: \(x86\))?)\\?\*?)['"]?`;
 const END = String.raw`(?=\s|$|;|&|\|)`;
+const END_BLOCK = String.raw`(?=\s|$|[;&|{})])`;
+const A_RM = String.raw`(?:(?!\s#)[^;&|{}])*`;
 
 const re = (source: string, flags = "i"): RegExp => new RegExp(source, flags);
 
@@ -246,6 +252,18 @@ function lookupEnv(name: string, env: NodeJS.ProcessEnv = process.env): string |
   return undefined;
 }
 
+const TEMP_ENV_VARS = new Set(["TEMP", "TMP", "TMPDIR"]);
+const HOME_ENV_VARS = new Set(["HOME", "USERPROFILE"]);
+
+function lookupPathEnv(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const direct = lookupEnv(name, env);
+  if (direct) return direct;
+  const upper = name.toUpperCase();
+  if (TEMP_ENV_VARS.has(upper)) return tmpdir();
+  if (HOME_ENV_VARS.has(upper)) return homedir();
+  return undefined;
+}
+
 function lookupLocalVar(name: string, localVars?: ReadonlyMap<string, string>): string | undefined {
   if (!localVars) return undefined;
   const directLocal = localVars.get(name);
@@ -257,12 +275,24 @@ function lookupLocalVar(name: string, localVars?: ReadonlyMap<string, string>): 
   return undefined;
 }
 
-function lookupVar(
+type LocalPathVars = ReadonlyMap<string, string | null>;
+
+function lookupLocalPathVar(
   name: string,
-  localVars?: ReadonlyMap<string, string>,
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  return lookupLocalVar(name, localVars) ?? lookupEnv(name, env);
+  localVars?: LocalPathVars,
+): { shadowed: true; value: string | undefined } | { shadowed: false } {
+  if (!localVars) return { shadowed: false };
+  if (localVars.has(name)) {
+    const direct = localVars.get(name);
+    return { shadowed: true, value: direct?.trim() || undefined };
+  }
+  const upper = name.toUpperCase();
+  for (const [key, value] of localVars) {
+    if (key.toUpperCase() === upper) {
+      return { shadowed: true, value: value?.trim() || undefined };
+    }
+  }
+  return { shadowed: false };
 }
 
 /** Expand only same-command literal variables (`$var`, `${var}`); never reads process.env or `~`. */
@@ -472,14 +502,11 @@ function resolveGitBranchVars(normalized: string): string {
   return out;
 }
 
-function expandKnownPathVars(
-  raw: string,
-  localVars?: ReadonlyMap<string, string>,
-): string | undefined {
+function expandKnownPathVars(raw: string, localVars?: LocalPathVars): string | undefined {
   if (/`|\$\(/.test(raw)) return undefined;
   let missing = false;
   const subEnv = (_match: string, name: string): string => {
-    const value = lookupEnv(name);
+    const value = lookupPathEnv(name);
     if (!value) {
       missing = true;
       return "";
@@ -487,7 +514,8 @@ function expandKnownPathVars(
     return value;
   };
   const subAny = (_match: string, name: string): string => {
-    const value = lookupVar(name, localVars);
+    const local = lookupLocalPathVar(name, localVars);
+    const value = local.shadowed ? local.value : lookupPathEnv(name);
     if (!value) {
       missing = true;
       return "";
@@ -505,10 +533,14 @@ function expandKnownPathVars(
   return expanded;
 }
 
-function trackLocalVarAssignment(segment: string, localVars: Map<string, string>): boolean {
+function trackLocalVarAssignment(segment: string, localVars: Map<string, string | null>): boolean {
   const psMatch = segment.match(/^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/);
-  const shMatch = psMatch ? null : segment.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
-  const match = psMatch ?? shMatch;
+  const shDeclMatch = psMatch
+    ? null
+    : segment.match(/^(?:export|local|readonly)\s+([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
+  const shBareMatch =
+    psMatch || shDeclMatch ? null : segment.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
+  const match = psMatch ?? shDeclMatch ?? shBareMatch;
   if (!match?.[1] || match[2] === undefined) return false;
   const name = match[1];
   const rawVal = match[2].trim();
@@ -517,6 +549,10 @@ function trackLocalVarAssignment(segment: string, localVars: Map<string, string>
   const isDoubleQuoted =
     rawVal.startsWith('"') && rawVal.endsWith('"') && !rawVal.slice(1, -1).includes('"');
   const isBareToken = /^\S+$/.test(rawVal);
+  const isSingleCmdSub = /^(?:\$\([^;&|]+\)|`[^`]+`)$/.test(rawVal);
+  if (shBareMatch && !isSingleQuoted && !isDoubleQuoted && !isBareToken && !isSingleCmdSub) {
+    return false;
+  }
 
   let resolved: string | undefined;
   if (isSingleQuoted) {
@@ -529,7 +565,7 @@ function trackLocalVarAssignment(segment: string, localVars: Map<string, string>
   for (const existing of [...localVars.keys()]) {
     if (existing.toUpperCase() === name.toUpperCase()) localVars.delete(existing);
   }
-  if (resolved) localVars.set(name, resolved);
+  localVars.set(name, resolved ?? null);
   return true;
 }
 
@@ -541,7 +577,7 @@ interface ResolvedDir {
 function resolveTargetDir(
   base: string | undefined,
   target: string,
-  localVars?: ReadonlyMap<string, string>,
+  localVars?: LocalPathVars,
 ): ResolvedDir | undefined {
   const trimmed = target.trim();
   const singleQuoted = trimmed.startsWith("'") && trimmed.endsWith("'");
@@ -561,7 +597,7 @@ function resolveGitRepoForSegment(
   segment: string,
   activeCwd: string | undefined,
   fallbackCwd: string | undefined,
-  localVars?: ReadonlyMap<string, string>,
+  localVars?: LocalPathVars,
 ): { cwd: string | undefined; overridden: boolean } {
   const tokens = tokenizeArgs(segment);
   const gitIdx = tokens.findIndex((t) => /^git(?:\.exe)?$/i.test(t));
@@ -609,7 +645,7 @@ function gitTargetsEnvBranch(p: CanonicalHookInput, ruleRe: RegExp): boolean {
 
   const normalized = normalizeCommand(p.command);
   const dirStack: DirFrame[] = [{ dir: baseCwd, uncertain: false }];
-  const localVars = new Map<string, string>();
+  const localVars = new Map<string, string | null>();
   const currentFrame = (): DirFrame =>
     dirStack[dirStack.length - 1] ?? { dir: baseCwd, uncertain: false };
 
@@ -873,22 +909,212 @@ export const DATABASE_RULES: ShellRule[] = [
   },
 ];
 
+const RECURSIVE_DELETE_SEG_RE = re(
+  `(?:${CMD}\\brm\\b(?=${A_RM}\\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b)|${CMD}\\b(?:Remove-Item|ri|rmdir|del|erase|rd)\\b(?=${A_RM}\\s(?:-r(?:ecurse)?|\\/s)\\b))`,
+);
+const RM_SKIP_VALUE_FLAGS = new Set([
+  "-erroraction",
+  "-ea",
+  "-warningaction",
+  "-wa",
+  "-informationaction",
+  "-ia",
+  "-outvariable",
+  "-ov",
+  "-errorvariable",
+  "-ev",
+  "-include",
+  "-exclude",
+  "-filter",
+  "-stream",
+]);
+const RM_PATH_FLAGS = new Set(["-path", "-literalpath", "-lp"]);
+
+function normalizeRootForCompare(p: string): string {
+  const abs = resolve(p);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+
+function isSameOrAncestorPath(candidate: string, protectedRoot: string): boolean {
+  const normCandidate = normalizeRootForCompare(candidate);
+  const normRoot = normalizeRootForCompare(protectedRoot);
+  if (normCandidate === normRoot) return true;
+  const prefix = normCandidate.endsWith(sep) ? normCandidate : `${normCandidate}${sep}`;
+  return normRoot.startsWith(prefix);
+}
+
+function splitSubBlocks(rawSegment: string): string[] {
+  const blocks: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let exprBraceDepth = 0;
+  for (let i = 0; i < rawSegment.length; i += 1) {
+    const ch = rawSegment[i] ?? "";
+    const prev = i > 0 ? (rawSegment[i - 1] ?? "") : "";
+    if (quote) {
+      current += ch;
+      const escapedDoubleQuote =
+        quote === '"' && prev === "\\" && rawSegment.indexOf('"', i + 1) !== -1;
+      if (ch === quote && !escapedDoubleQuote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "{" && (prev === "$" || prev === "@" || exprBraceDepth > 0)) {
+      exprBraceDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "}" && exprBraceDepth > 0) {
+      exprBraceDepth -= 1;
+      current += ch;
+      continue;
+    }
+    if (ch === "{" || ch === "}") {
+      const cleaned = current.replace(/^(?:try|finally|else|catch)\b\s*/i, "").trim();
+      if (cleaned) blocks.push(cleaned);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const tail = current.replace(/^(?:try|finally|else|catch)\b\s*/i, "").trim();
+  if (tail) blocks.push(tail);
+  return blocks;
+}
+
+function recursiveDeleteTargetsProtectedRoot(p: CanonicalHookInput): boolean {
+  if (!p.command) return false;
+  const baseCwd = p.cwd || p.workspaceRoots?.[0];
+  const envRoots = ["TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE"]
+    .map((k) => lookupEnv(k))
+    .filter((v): v is string => Boolean(v && isAbsolute(v)));
+  const protectedRoots = [
+    tmpdir(),
+    homedir(),
+    ...(process.platform === "win32" ? [] : ["/tmp"]),
+    ...envRoots,
+    ...(p.workspaceRoots ?? []),
+    ...(p.cwd ? [p.cwd] : []),
+  ].filter(Boolean);
+  if (protectedRoots.length === 0) return false;
+
+  const normalized = normalizeCommand(p.command);
+  const dirStack: DirFrame[] = [{ dir: baseCwd, uncertain: false }];
+  const localVars = new Map<string, string | null>();
+  const currentFrame = (): DirFrame =>
+    dirStack[dirStack.length - 1] ?? { dir: baseCwd, uncertain: false };
+
+  for (const rawSegment of splitShellSegments(normalized)) {
+    const subBlocks = splitSubBlocks(rawSegment);
+
+    for (const segment of subBlocks) {
+      if (trackLocalVarAssignment(segment, localVars)) continue;
+
+      if (/^(?:popd|Pop-Location)(?:\s|$)/i.test(segment)) {
+        if (dirStack.length > 1) dirStack.pop();
+        continue;
+      }
+      const pushMatch = segment.match(
+        /^(?:pushd|Push-Location)\s+(?:-(?:Path|LiteralPath)\s+)?("[^"]+"|'[^']+'|\S+)/i,
+      );
+      if (pushMatch?.[1]) {
+        const cur = currentFrame();
+        const resolved = resolveTargetDir(cur.dir, pushMatch[1], localVars);
+        dirStack.push(
+          resolved
+            ? { dir: resolved.path, uncertain: resolved.absolute ? false : cur.uncertain }
+            : { dir: baseCwd, uncertain: true },
+        );
+        continue;
+      }
+      const cdMatch = segment.match(
+        /^(?:cd(?:\s+\/d)?|chdir|Set-Location|sl)\s+(?:-(?:Path|LiteralPath)\s+)?("[^"]+"|'[^']+'|\S+)/i,
+      );
+      if (cdMatch?.[1]) {
+        const cur = currentFrame();
+        const resolved = resolveTargetDir(cur.dir, cdMatch[1], localVars);
+        dirStack[dirStack.length - 1] = resolved
+          ? { dir: resolved.path, uncertain: resolved.absolute ? false : cur.uncertain }
+          : { dir: baseCwd, uncertain: true };
+        continue;
+      }
+
+      if (!RECURSIVE_DELETE_SEG_RE.test(segment)) continue;
+      const tokens = tokenizeArgs(segment);
+      const verbIdx = tokens.findIndex((t) =>
+        /^(?:rm|Remove-Item|ri|rmdir|del|erase|rd)$/i.test(t),
+      );
+      if (verbIdx === -1) continue;
+
+      const cur = currentFrame();
+      for (let i = verbIdx + 1; i < tokens.length; i += 1) {
+        const tok = tokens[i] ?? "";
+        if (tok === "#") break;
+        const lower = tok.toLowerCase();
+        if (RM_SKIP_VALUE_FLAGS.has(lower)) {
+          i += 1;
+          continue;
+        }
+        let rawTarget: string | undefined;
+        if (RM_PATH_FLAGS.has(lower)) {
+          rawTarget = tokens[i + 1];
+          i += 1;
+        } else if (tok.startsWith("-") || /^\/[a-z]$/i.test(tok)) {
+          continue;
+        } else {
+          rawTarget = tok;
+        }
+        if (!rawTarget) continue;
+        const cleanRaw = unquoteArg(rawTarget).replace(/[\\/]+\*$/, "");
+        if (!cleanRaw) continue;
+        const normalizedRaw =
+          process.platform === "win32" ? cleanRaw : cleanRaw.replace(/\\/g, "/");
+        const quotedRaw =
+          rawTarget.startsWith("'") && rawTarget.endsWith("'")
+            ? `'${normalizedRaw}'`
+            : normalizedRaw;
+        const resolved = resolveTargetDir(cur.dir, quotedRaw, localVars);
+        if (!resolved) continue;
+        const candidatePath =
+          process.platform === "win32" ? resolved.path : resolved.path.replace(/\\/g, "/");
+        if (protectedRoots.some((root) => isSameOrAncestorPath(candidatePath, root))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export const FILESYSTEM_RULES: ShellRule[] = [
   {
     id: "rm-tree",
     decision: "deny",
     re: re(
-      `\\brm\\b(?=[^;&|]*\\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b)[^;&|]*\\s${UNIX_TARGET}${END}`,
+      `${CMD}\\brm\\b(?=${A_RM}\\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b)${A_RM}\\s${UNIX_TARGET}${END_BLOCK}`,
     ),
-    reason: "Recursive delete of a root, home, current, parent or .git directory.",
+    reason: "Recursive delete of a root, home, OS temp root, current, parent or .git directory.",
   },
   {
     id: "ps-remove-tree",
     decision: "deny",
     re: re(
-      `\\b(?:Remove-Item|ri|rm|rmdir|del|erase|rd)\\b(?=[^;&|]*\\s(?:-r(?:ecurse)?|\\/s)\\b)[^;&|]*\\s${WIN_TARGET}${END}`,
+      `${CMD}\\b(?:Remove-Item|ri|rm|rmdir|del|erase|rd)\\b(?=${A_RM}\\s(?:-r(?:ecurse)?|\\/s)\\b)${A_RM}\\s${WIN_TARGET}${END_BLOCK}`,
     ),
-    reason: "Recursive delete of a drive, home, current, parent, system or .git directory.",
+    reason:
+      "Recursive delete of a drive, home, OS temp root, current, parent, system or .git directory.",
+  },
+  {
+    id: "protected-root-remove-tree",
+    decision: "deny",
+    re: RECURSIVE_DELETE_SEG_RE,
+    when: (p) => recursiveDeleteTargetsProtectedRoot(p),
+    reason:
+      "Recursive delete of a workspace root, home directory, or OS temp root is not allowed; delete only a named disposable subdirectory.",
   },
   {
     id: "disk-destroy",
@@ -908,7 +1134,7 @@ export const FILESYSTEM_RULES: ShellRule[] = [
     id: "chmod-tree",
     decision: "deny",
     re: re(
-      `\\b(?:chmod|chown|chgrp)\\s+(?:-\\w+\\s+)*-[a-zA-Z]*R[a-zA-Z]*\\s+(?:\\S+\\s+)?${UNIX_TARGET}${END}|\\bicacls\\s+[A-Za-z]:\\\\?\\s.*\\/(?:grant|reset)\\b.*\\/t\\b|\\btakeown\\b.*\\/r\\b`,
+      `\\b(?:chmod|chown|chgrp)\\s+(?:-\\w+\\s+)*-[a-zA-Z]*R[a-zA-Z]*\\s+(?:\\S+\\s+)?${UNIX_TARGET}${END_BLOCK}|\\bicacls\\s+[A-Za-z]:\\\\?\\s.*\\/(?:grant|reset)\\b.*\\/t\\b|\\btakeown\\b.*\\/r\\b`,
     ),
     reason: "Recursively changing ownership or permissions of a root or home directory.",
   },
@@ -919,10 +1145,12 @@ export interface WinSandboxContext {
   env?: NodeJS.ProcessEnv;
 }
 
-const REMOTE_HTTPS_URL = String.raw`https:\/\/(?!(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#"'\s;&|]|$))[^\s"';&|]+`;
+const REMOTE_HTTPS_URL = String.raw`https:\/\/(?!(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#"'\s;&|{})]|$))[^\s"';&|{}]+`;
 const WIN_SCHANNEL_TOOL = String.raw`(?:^|[;&|(\x60"'\s{}])(?:(?:[A-Za-z]:[\\/][^;&|]*[\\/])?curl\.exe|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)(?=\s|["')]|;|&|\||$)`;
+const LOOPBACK_URI_ARG = String.raw`\s-Uri(?:\s+|=)['"]?https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#"'\s;&|{})]|$)`;
+const A_SCHANNEL = "[^;&|{}]*";
 const WIN_SCHANNEL_HTTPS_RE = re(
-  `${WIN_SCHANNEL_TOOL}(?!${A}\\s(?:--insecure|-SkipCertificateCheck)(?=\\s|$|;|&|\\||"|'|:\\$?true\\b))${A}(?:\\s|--?[A-Za-z0-9_-]+=)['"]?${REMOTE_HTTPS_URL}`,
+  `${WIN_SCHANNEL_TOOL}(?!${A_SCHANNEL}\\s(?:--insecure|-SkipCertificateCheck)(?=\\s|$|;|&|\\||"|'|\\}|:\\$?true\\b))(?!${A_SCHANNEL}${LOOPBACK_URI_ARG})${A_SCHANNEL}(?:\\s|--?[A-Za-z0-9_-]+=)['"]?${REMOTE_HTTPS_URL}`,
 );
 
 /** True when running on Windows inside a proxy sandbox that sets proxy and CA bundle env vars. */
@@ -958,7 +1186,7 @@ export const SYSTEM_RULES: ShellRule[] = [
   {
     id: "kill-everything",
     decision: "deny",
-    re: /\bkill\s+-(?:9|KILL)\s+-1\b|\btaskkill\b.*\/IM\s+(?:explorer|svchost|csrss|winlogon|lsass|wininit|services)(?:\.exe)?\b|:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/i,
+    re: /\bkill\s+-(?:9|KILL)\s+-1\b|\btaskkill\b[^;&|{}]*\/IM\s+(?:explorer|svchost|csrss|winlogon|lsass|wininit|services)(?:\.exe)?\b|:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/i,
     reason: "Killing every process or critical system processes is not allowed.",
   },
   {
@@ -1014,7 +1242,7 @@ export const SECRET_RULES: ShellRule[] = [
 
 // Paths that hold the guardrails themselves or their configuration.
 const GUARD_PATHS = String.raw`(?:\.ops[\\/](?:config\.json|audit)|\.cursor[\\/](?:hooks\.json|hooks[\\/]|plugins[\\/])|ops-core[\\/](?:hooks|lib)[\\/]|[\\/]hooks[\\/]hooks\.json)`;
-const WRITE_OPS = String.raw`(?:>|\b(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content|ni|sc|ac|rm|rmdir|mv|cp|del|erase|rd|ren|move|copy|tee|truncate|unlink|ln|mklink|attrib|chmod|icacls)\b|\bsed\s+(?:-\w+\s+)*-i|\b(?:writeFile|appendFile|rmSync|unlinkSync|renameSync|copyFile|cpSync|symlink|WriteAll|AppendAll|write_text|write_bytes|rmtree)\w*)`;
+const WRITE_OPS = String.raw`(?:(?<![=-])>|\b(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content|ni|sc|ac|rm|rmdir|mv|cp|del|erase|rd|ren|move|copy|tee|truncate|unlink|ln|mklink|attrib|chmod|icacls)\b|\bsed\s+(?:-\w+\s+)*-i|\b(?:writeFile|appendFile|rmSync|unlinkSync|renameSync|copyFile|cpSync|symlink|WriteAll|AppendAll|write_text|write_bytes|rmtree)\w*)`;
 
 /** Rules that config overrides can never relax. */
 export const TAMPER_RULES: ShellRule[] = [
@@ -1079,13 +1307,120 @@ export function isTextOnly(command: string): boolean {
 
 const MESSAGE_ARG =
   /(\s(?:-m|--message|--title|--body|--notes|--subject))(=|\s+)("(?:[^"\\]|\\.)*"|'[^']*')/g;
+const GUARD_PATHS_RE = re(GUARD_PATHS);
+const PRIVILEGED_ENV_RE = /\b(?:OPS_ALLOW_PRIVILEGED|OPS_CONFIG)\b/i;
+const EXECUTABLE_WRITE_TARGET_RE =
+  /(?:^|[\s"'\\/])\.git[\\/]hooks\b|\.(?:ps1|psm1|psd1|bat|cmd|sh|bash|zsh|ksh|sql)(?:['"\s;|&)]|$)/i;
+
+function isSafeInertWriteTarget(clause: string): boolean {
+  return (
+    !GUARD_PATHS_RE.test(clause) &&
+    !PRIVILEGED_ENV_RE.test(clause) &&
+    !EXECUTABLE_WRITE_TARGET_RE.test(clause)
+  );
+}
+
+function isSafeInertLiteralBody(literal: string): boolean {
+  if (GUARD_PATHS_RE.test(literal) || PRIVILEGED_ENV_RE.test(literal)) return false;
+  if (literal.startsWith('@"') || literal.startsWith('"')) {
+    return !literal.includes("$(") && !literal.includes("`");
+  }
+  return true;
+}
 
 /**
- * Prepare a command for matching: newlines become separators so command-position anchors work,
- * and free-text message arguments (`git commit -m "drop user table"`) are blanked out.
+ * Blank inert literal bodies written directly to non-executable files via PowerShell
+ * `Set-Content` / `Add-Content` / `Out-File` / `[IO.File]::WriteAllText` or quoted POSIX
+ * `cat <<'EOF' > file` heredocs, so documentation prose and code examples inside files
+ * (such as `README.md`) are not misclassified as executed shell commands.
+ * Secret scanning runs on the raw command before `normalizeCommand`, and tamper/script targets
+ * are never blanked.
+ */
+function blankInertFileWriteLiterals(raw: string): string {
+  let out = raw;
+
+  // 1. Variable assigned a PowerShell here-string (`$doc = @'...'@`) consumed exclusively by safe file writes.
+  out = out.replace(
+    /(^[ \t]*\$([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*)(@'\r?\n[\s\S]*?\r?\n'@|@"\r?\n[\s\S]*?\r?\n"@)(?=[ \t]*(?:\r?\n|;|$))/gm,
+    (full, prefix: string, varName: string, body: string, offset: number) => {
+      if (!isSafeInertLiteralBody(body)) return full;
+      const rest = `${out.slice(0, offset)}${out.slice(offset + full.length)}`;
+      const varRef = new RegExp(`\\$(?:${varName}|\\{${varName}\\})(?![A-Za-z0-9_])`, "i");
+      if (!varRef.test(rest)) return full;
+      const clauses = rest
+        .split(/\r?\n|;|&&|\|\|/)
+        .map((c) => c.trim())
+        .filter((c) => c.length > 0 && varRef.test(c));
+      const safeVarWrite = new RegExp(
+        `^(?:\\$(?:${varName}|\\{${varName}\\})\\s*\\|\\s*(?:Set-Content|Add-Content|Out-File)\\b[^|]*(?:\\|\\s*Out-Null\\b\\s*)?|(?:Set-Content|Add-Content)\\b[^|]*\\s-Value\\s+\\$(?:${varName}|\\{${varName}\\})\\b[^|]*|\\[(?:System\\.)?IO\\.File\\]::WriteAllText\\s*\\([^)]*\\$(?:${varName}|\\{${varName}\\})[^)]*\\))$`,
+        "i",
+      );
+      if (
+        clauses.length === 0 ||
+        !clauses.every((c) => safeVarWrite.test(c) && isSafeInertWriteTarget(c))
+      ) {
+        return full;
+      }
+      return `${prefix}""`;
+    },
+  );
+
+  // 2. PowerShell here-string piped directly to Set-Content / Add-Content / Out-File.
+  out = out.replace(
+    /(@'\r?\n[\s\S]*?\r?\n'@|@"\r?\n[\s\S]*?\r?\n"@)([ \t]*\|[ \t]*(?:Set-Content|Add-Content|Out-File)\b[^\r\n;|&]*(?:[ \t]*\|[ \t]*Out-Null\b[^\r\n;|&]*)?)(?=[ \t]*(?:\r?\n|;|&&|\|\||$))/gi,
+    (full, body: string, writeClause: string) =>
+      isSafeInertLiteralBody(body) && isSafeInertWriteTarget(writeClause)
+        ? `""${writeClause}`
+        : full,
+  );
+
+  // 3. Set-Content / Add-Content with a here-string `-Value` (or positional here-string).
+  out = out.replace(
+    /(\b(?:Set-Content|Add-Content)\b[^\r\n;|&]*?\s(?:-Value\s+)?)(@'\r?\n[\s\S]*?\r?\n'@|@"\r?\n[\s\S]*?\r?\n"@)([^\r\n;|&]*)(?=[ \t]*(?:\r?\n|;|&&|\|\||$))/gi,
+    (full, prefix: string, body: string, suffix: string) =>
+      isSafeInertLiteralBody(body) && isSafeInertWriteTarget(`${prefix} ${suffix}`)
+        ? `${prefix}""${suffix}`
+        : full,
+  );
+
+  // 4. [IO.File]::WriteAllText / [System.IO.File]::WriteAllText with a here-string body.
+  out = out.replace(
+    /(\[(?:System\.)?IO\.File\]::WriteAllText\s*\([^\r\n,]+,\s*)(@'\r?\n[\s\S]*?\r?\n'@|@"\r?\n[\s\S]*?\r?\n"@)(\s*(?:,[^\r\n)]+)?\))/gi,
+    (full, prefix: string, body: string, suffix: string) =>
+      isSafeInertLiteralBody(body) && isSafeInertWriteTarget(`${prefix} ${suffix}`)
+        ? `${prefix}""${suffix}`
+        : full,
+  );
+
+  // 5. Set-Content / Add-Content single-line quoted `-Value`.
+  out = out.replace(
+    /(\b(?:Set-Content|Add-Content)\b[^;&|\r\n]*?\s-Value\s+)('[^']*'|"(?:[^"\\$`]|\\.)*")([^;&|\r\n]*)/gi,
+    (full, prefix: string, body: string, suffix: string) =>
+      isSafeInertLiteralBody(body) && isSafeInertWriteTarget(`${prefix} ${suffix}`)
+        ? `${prefix}""${suffix}`
+        : full,
+  );
+
+  // 6. Quoted POSIX `cat <<'EOF' > file` / `cat > file <<'EOF'` heredoc without piping.
+  out = out.replace(
+    /(\bcat\b[^\r\n;|&]*?<<-?[ \t]*['"]([A-Za-z_][A-Za-z0-9_]*)['"][^\r\n;|&]*)\r?\n([\s\S]*?)\r?\n\2(?=[ \t]*(?:\r?\n|;|&&|\|\||$))/g,
+    (full, header: string, _tag: string, body: string) =>
+      header.includes(">") && isSafeInertLiteralBody(body) && isSafeInertWriteTarget(header)
+        ? `${header} ""`
+        : full,
+  );
+
+  return out;
+}
+
+/**
+ * Prepare a command for matching: inert file-write bodies and free-text message arguments
+ * (`git commit -m "drop user table"`) are blanked out, and newlines become separators so
+ * command-position anchors work.
  */
 export function normalizeCommand(command: string | undefined): string {
-  const normalized = (command ?? "").replace(/\r?\n/g, " ; ").replace(MESSAGE_ARG, '$1$2""');
+  const sanitized = blankInertFileWriteLiterals(command ?? "");
+  const normalized = sanitized.replace(/\r?\n/g, " ; ").replace(MESSAGE_ARG, '$1$2""');
   return resolveGitBranchVars(normalized);
 }
 

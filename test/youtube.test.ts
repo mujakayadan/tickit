@@ -12,9 +12,12 @@ import { callTool } from "../plugins/ops-google/lib/core/mcp-server.ts";
 import { ToolError } from "../plugins/ops-google/lib/core/schema-helpers.ts";
 import google from "../plugins/ops-google/provider.ts";
 import {
+  checkYouTubeUploadPath,
   clientFor,
+  extractChannelIdFromHandleHtml,
   formatYouTubeApiError,
   lookupPublicYouTubeChannel,
+  parseAtomFeed,
   parseYouTubeApiError,
   youtubeChannelReadiness,
 } from "../plugins/ops-google/youtube-api.ts";
@@ -1201,5 +1204,386 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
     const unknownTop = runOps(["nonexistent-subcommand"]);
     assert.equal(unknownTop.status, 64);
     assert.match(unknownTop.stderr, /Unknown command "nonexistent-subcommand"/);
+  });
+});
+
+describe("YouTube public discovery, status polling, thumbnail upload, and deletion (RPT-0063, RPT-0065, RPT-0068, RPT-0069, RPT-0071)", () => {
+  it("preserves the UC prefix when YouTube public Atom feeds omit leading UC (RPT-0065)", async () => {
+    const bare22 = "a".repeat(22);
+    const full24 = `UC${bare22}`;
+    const parsedStripped = parseAtomFeed(
+      `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015">
+        <yt:channelId>${bare22}</yt:channelId>
+        <title>Stripped Feed</title>
+      </feed>`,
+      full24,
+    );
+    assert.equal(parsedStripped.channelId, full24);
+    assert.equal(parsedStripped.channelUrl, `https://www.youtube.com/channel/${full24}`);
+
+    // Even a 22-char bare ID starting with "UC" (from a 24-char UCUC... channel) receives the leading UC
+    const bareStartingWithUc = `UC${"b".repeat(20)}`;
+    const fullUcUc = `UC${bareStartingWithUc}`;
+    const parsedUcUc = parseAtomFeed(
+      `<feed><yt:channelId>${bareStartingWithUc}</yt:channelId><title>UCUC</title></feed>`,
+      fullUcUc,
+    );
+    assert.equal(parsedUcUc.channelId, fullUcUc);
+    assert.equal(parsedUcUc.channelUrl, `https://www.youtube.com/channel/${fullUcUc}`);
+
+    // Already-prefixed 24-char ID is preserved as-is, and malformed/missing tag falls back to channelId arg
+    assert.equal(
+      parseAtomFeed(`<feed><yt:channelId>${full24}</yt:channelId></feed>`, full24).channelId,
+      full24,
+    );
+    assert.equal(parseAtomFeed(`<feed><title>No tag</title></feed>`, full24).channelId, full24);
+
+    const home = await mkdtemp(join(tmpdir(), "ops-yt-atom-uc-"));
+    dirs.push(home);
+    const feedRes = await lookupPublicYouTubeChannel(
+      { channelId: full24 },
+      {
+        env: { OPS_HOME: home },
+        fetchImpl: async () =>
+          new Response(`<feed><yt:channelId>${bare22}</yt:channelId><title>Live</title></feed>`, {
+            status: 200,
+          }),
+      },
+    );
+    assert.equal(feedRes.channelId, full24);
+    assert.equal(feedRes.channelUrl, `https://www.youtube.com/channel/${full24}`);
+  });
+
+  it("extracts channel IDs from RSS links, JSON-escaped channel paths, browseId, and consent-bypassed @handle HTML (RPT-0063)", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ops-yt-handle-html-"));
+    dirs.push(home);
+    const env: NodeJS.ProcessEnv = { OPS_HOME: home };
+    const rssId = `UC${"r".repeat(22)}`;
+    const escapedId = `UC${"e".repeat(22)}`;
+    const browseId = `UC${"b".repeat(22)}`;
+
+    assert.equal(
+      extractChannelIdFromHandleHtml(
+        `<link rel="alternate" type="application/rss+xml" title="RSS" href="https://www.youtube.com/feeds/videos.xml?channel_id=${rssId}">`,
+      ),
+      rssId,
+    );
+    assert.equal(
+      extractChannelIdFromHandleHtml(
+        `<link href="https://www.youtube.com/feeds/videos.xml?channel_id=${rssId}" rel="alternate" type="application/rss+xml">`,
+      ),
+      rssId,
+    );
+    assert.equal(
+      extractChannelIdFromHandleHtml(
+        `<script>var ytInitialData = {"metadata":{"canonicalBaseUrl":"\\/channel\\/${escapedId}"}};</script>`,
+      ),
+      escapedId,
+    );
+    assert.equal(
+      extractChannelIdFromHandleHtml(
+        `<script>var ytInitialData = {"header":{"pageHeaderRenderer":{"browseId":"${browseId}"}}};</script>`,
+      ),
+      browseId,
+    );
+
+    let seenCookie = "";
+    const resolved = await lookupPublicYouTubeChannel(
+      { handle: "@creator_dev" },
+      {
+        env,
+        fetchImpl: async (_url, init) => {
+          seenCookie = new Headers(init?.headers).get("cookie") ?? "";
+          return new Response(
+            `<!doctype html><html><head>
+              <meta property="og:title" content="Creator Dev">
+              <link rel="alternate" type="application/rss+xml" title="RSS" href="https://www.youtube.com/feeds/videos.xml?channel_id=${rssId}">
+            </head><body><script>{"browseId":"${browseId}"}</script></body></html>`,
+            { status: 200 },
+          );
+        },
+      },
+    );
+    assert.match(seenCookie, /SOCS=CAI/);
+    assert.match(seenCookie, /CONSENT=YES\+/);
+    assert.equal(resolved.channelId, rssId);
+    assert.equal(resolved.channelUrl, `https://www.youtube.com/channel/${rssId}`);
+    assert.equal(resolved.title, "Creator Dev");
+  });
+
+  it("distinguishes absent or deleted YouTube videos from channel ownership mismatch (RPT-0071)", async () => {
+    const otherChannel = `UC${"z".repeat(22)}`;
+
+    const absent = mock(channel(), Response.json({ items: [] }));
+    await assert.rejects(
+      () => absent.client.inspect(channelId, videoId),
+      (err: unknown) =>
+        err instanceof ToolError &&
+        err.message ===
+          `YouTube video ${videoId} was not found or is unavailable (it may have been deleted in YouTube Studio).`,
+    );
+
+    const mismatch = mock(
+      channel(),
+      Response.json({
+        items: [
+          {
+            id: videoId,
+            snippet: { channelId: otherChannel, title: "Foreign Video" },
+            status: { privacyStatus: "private", uploadStatus: "processed" },
+          },
+        ],
+      }),
+    );
+    await assert.rejects(
+      () => mismatch.client.inspect(channelId, videoId),
+      (err: unknown) =>
+        err instanceof ToolError &&
+        err.message === "Video does not belong to the selected YouTube channel",
+    );
+  });
+
+  it("polls uploadStatus until processing leaves 'uploaded' or bounds timeout cleanly (RPT-0068)", async () => {
+    let clock = 1_000_000;
+    const sleeps: number[] = [];
+    const { client, calls } = mock(
+      channel(),
+      video({ uploadStatus: "uploaded" }),
+      video({ uploadStatus: "uploaded" }),
+      video({ uploadStatus: "processed" }),
+      tracks(),
+    );
+    const ready = await client.inspect(channelId, videoId, {
+      waitForProcessing: true,
+      timeoutSec: 30,
+      pollIntervalMs: 4_000,
+      nowMs: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+    });
+    assert.equal(ready.status.uploadStatus, "processed");
+    assert.equal(ready.timedOut, false);
+    assert.deepEqual(sleeps, [4_000, 4_000]);
+    // 1 channel call + 3 video polls + 1 captions call at completion
+    assert.equal(calls.length, 5);
+
+    // Timeout returns latest 'uploaded' status with timedOut: true
+    let timeoutClock = 2_000_000;
+    const slow = mock(
+      channel(),
+      video({ uploadStatus: "uploaded" }),
+      video({ uploadStatus: "uploaded" }),
+      video({ uploadStatus: "uploaded" }),
+      tracks(),
+    );
+    const timedOut = await slow.client.inspect(channelId, videoId, {
+      waitForProcessing: true,
+      timeoutSec: 5,
+      pollIntervalMs: 3_000,
+      nowMs: () => timeoutClock,
+      sleep: async (ms) => {
+        timeoutClock += ms;
+      },
+    });
+    assert.equal(timedOut.status.uploadStatus, "uploaded");
+    assert.equal(timedOut.timedOut, true);
+
+    await assert.rejects(
+      () => mock().client.inspect(channelId, videoId, { waitForProcessing: true, timeoutSec: 3 }),
+      /between 5 and 120/,
+    );
+    await assert.rejects(
+      () => mock().client.inspect(channelId, videoId, { waitForProcessing: true, timeoutSec: 121 }),
+      /between 5 and 120/,
+    );
+  });
+
+  it("validates ownership, path fencing, ~/.ops block, and PNG/JPEG magic bytes for google_youtube_thumbnail (RPT-0068)", async () => {
+    const home = await mkdtemp(join(tmpdir(), "ops-yt-thumb-home-"));
+    const allowedDir = await mkdtemp(join(tmpdir(), "ops-yt-thumb-allowed-"));
+    const outsideDir = await mkdtemp(join(tmpdir(), "ops-yt-thumb-outside-"));
+    dirs.push(home, allowedDir, outsideDir);
+
+    const pngBytes = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(64, 0x11),
+    ]);
+    const jpegBytes = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      Buffer.alloc(64, 0x22),
+    ]);
+    const pngFile = join(allowedDir, "cover.png");
+    const jpegFile = join(allowedDir, "cover.jpg");
+    const badMagicFile = join(allowedDir, "fake.png");
+    const hugeFile = join(allowedDir, "huge.png");
+    const outsideFile = join(outsideDir, "outside.png");
+    const opsHomeFile = join(home, "credentials.png");
+    await writeFile(pngFile, pngBytes);
+    await writeFile(jpegFile, jpegBytes);
+    await writeFile(badMagicFile, "<html>not an image</html>");
+    await writeFile(
+      hugeFile,
+      Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.alloc(2 * 1024 * 1024),
+      ]),
+    );
+    await writeFile(outsideFile, pngBytes);
+    await writeFile(opsHomeFile, pngBytes);
+
+    // Path fencing & ~/.ops blocking
+    assert.throws(
+      () => checkYouTubeUploadPath(outsideFile, [allowedDir], { OPS_HOME: home }),
+      /outside providers\.google\.scope\.allowedRoots/,
+    );
+    assert.throws(
+      () => checkYouTubeUploadPath(opsHomeFile, undefined, { OPS_HOME: home }),
+      /ops home directory/,
+    );
+    await assert.rejects(
+      callTool(
+        google,
+        google.tools,
+        "google_youtube_thumbnail",
+        { channelId, videoId, file: outsideFile },
+        deepMerge(loadConfig(), {
+          providers: { google: { scope: { allowedRoots: [allowedDir] } } },
+        }),
+      ),
+      /Scope policy:.*allowedRoots/,
+    );
+
+    // Invalid magic bytes & > 2 MB rejected before hitting thumbnails/set
+    const badMagicMock = mock(channel(), video());
+    await assert.rejects(
+      () =>
+        badMagicMock.client.thumbnail(channelId, videoId, badMagicFile, {
+          allowedRoots: [allowedDir],
+          env: { OPS_HOME: home },
+        }),
+      /PNG or JPEG thumbnail \(invalid magic bytes\)/,
+    );
+    assert.equal(badMagicMock.calls.length, 2);
+
+    const hugeMock = mock(channel(), video());
+    await assert.rejects(
+      () =>
+        hugeMock.client.thumbnail(channelId, videoId, hugeFile, {
+          allowedRoots: [allowedDir],
+          env: { OPS_HOME: home },
+        }),
+      /up to 2 MB/,
+    );
+    assert.equal(hugeMock.calls.length, 2);
+
+    // Valid PNG upload
+    const pngUpload = mock(
+      channel(),
+      video(),
+      Response.json({
+        items: [{ maxres: { url: "https://i.ytimg.com/vi/abcdefghijk/maxresdefault.jpg" } }],
+      }),
+    );
+    const pngOut = await pngUpload.client.thumbnail(channelId, videoId, pngFile, {
+      allowedRoots: [allowedDir],
+      env: { OPS_HOME: home },
+    });
+    assert.equal(pngOut.mimeType, "image/png");
+    assert.equal(pngOut.bytes, pngBytes.byteLength);
+    assert.equal(pngOut.thumbnailUrl, "https://i.ytimg.com/vi/abcdefghijk/maxresdefault.jpg");
+    assert.equal(
+      pngUpload.calls[2]?.url,
+      `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${videoId}`,
+    );
+    assert.equal(pngUpload.calls[2]?.options.method, "POST");
+    assert.equal(new Headers(pngUpload.calls[2]?.options.headers).get("content-type"), "image/png");
+
+    // Valid JPEG upload
+    const jpegUpload = mock(
+      channel(),
+      video(),
+      Response.json({
+        items: [{ default: { url: "https://i.ytimg.com/vi/abcdefghijk/default.jpg" } }],
+      }),
+    );
+    const jpegOut = await jpegUpload.client.thumbnail(channelId, videoId, jpegFile, {
+      allowedRoots: [allowedDir],
+      env: { OPS_HOME: home },
+    });
+    assert.equal(jpegOut.mimeType, "image/jpeg");
+    assert.equal(
+      new Headers(jpegUpload.calls[2]?.options.headers).get("content-type"),
+      "image/jpeg",
+    );
+  });
+
+  it("enforces privileged gating, typed confirmation, and channel ownership for google_youtube_delete (RPT-0069)", async () => {
+    await assert.rejects(
+      callTool(
+        google,
+        google.tools,
+        "google_youtube_delete",
+        { channelId, videoId, confirm: `delete-youtube:${videoId}` },
+        deepMerge(loadConfig(), { providers: { google: { allowPrivileged: false } } }),
+      ),
+      /allowPrivileged is false/,
+    );
+
+    await assert.rejects(
+      callTool(
+        google,
+        google.tools,
+        "google_youtube_delete",
+        { channelId, videoId, confirm: "delete-youtube:wrongvideo1" },
+        deepMerge(loadConfig(), { providers: { google: { allowPrivileged: true } } }),
+      ),
+      /Confirmation mismatch.*delete-youtube:abcdefghijk/,
+    );
+
+    // Refuses to call DELETE if video belongs to a different channel
+    const foreign = mock(
+      channel(),
+      Response.json({
+        items: [
+          {
+            id: videoId,
+            snippet: { channelId: `UC${"x".repeat(22)}`, title: "Foreign" },
+            status: { privacyStatus: "private" },
+          },
+        ],
+      }),
+    );
+    await assert.rejects(
+      () => foreign.client.deleteVideo(channelId, videoId),
+      /does not belong to the selected YouTube channel/,
+    );
+    assert.equal(foreign.calls.length, 2);
+
+    // Verifies ownership and issues DELETE /youtube/v3/videos?id=<videoId>
+    const ok = mock(
+      channel(),
+      Response.json({
+        items: [
+          {
+            id: videoId,
+            snippet: { channelId, title: "Obsolete Draft" },
+            status: { privacyStatus: "private", uploadStatus: "processed" },
+          },
+        ],
+      }),
+      new Response(null, { status: 204 }),
+    );
+    const deleted = await ok.client.deleteVideo(channelId, videoId);
+    assert.deepEqual(deleted, {
+      channelId,
+      videoId,
+      deleted: true,
+      title: "Obsolete Draft",
+    });
+    assert.equal(ok.calls[2]?.url, `https://www.googleapis.com/youtube/v3/videos?id=${videoId}`);
+    assert.equal(ok.calls[2]?.options.method, "DELETE");
   });
 });

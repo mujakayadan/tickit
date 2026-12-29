@@ -31,6 +31,14 @@ Every write tool prompts for user approval. Plaintext secret values are never re
   2. Obtain explicit user approval naming the target item UUID and name, then pass `confirm: "rotate:<item UUID>"`.
   3. Generates a new 20–128 character password in Node, updates the item, and returns only `{ id, name, revisionDate, passwordRevisionDate, rotated }`.
 
+## Locked or expired vault session (in-flow recovery)
+
+When `bitwarden_status`, `bitwarden_whoami`, `bitwarden_search_items`, or a write tool reports that the vault is locked or `BW_SESSION` is missing/expired:
+
+1. **Do not abandon the task** and never ask for the master password or `BW_SESSION` in chat.
+2. Ask the user directly in-flow to run `ops bitwarden unlock` in their own terminal (after `bw login` if unauthenticated). `ops bitwarden unlock` prompts for their master password locally and writes `~/.ops/bitwarden.session` atomically at mode `0600`.
+3. As soon as the user confirms, retry the `bitwarden_*` tool call immediately — both `ops-bitwarden-read` and `ops-bitwarden-write` reload `~/.ops/bitwarden.session` live on every call with zero hub or harness restart.
+
 ## Shell restrictions
 
 Never run secret-printing or vault-exposing `bw` commands in the shell (`bw get password|totp|notes|exposed|exposure|item|attachment`, `bw list items`, `bw export`, `bw unlock --raw`, `bw login --raw`, `bw serve`, or `--session=...`). Those commands are denied by `beforeShell`; mutating `bw` CLI commands prompt for approval.

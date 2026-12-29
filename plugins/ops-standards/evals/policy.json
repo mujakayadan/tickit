@@ -133,5 +133,45 @@
     "match": {
       "followupMessage": "simplicity[\\s\\S]*standards/runtime-matrix"
     }
+  },
+  {
+    "name": "record OS matrix and repeated static checks across matrix legs",
+    "event": "afterFileEdit",
+    "input": {
+      "conversationId": "std-matrix-checks",
+      "workspaceRoots": [
+        "${TMP}"
+      ],
+      "filePath": "${TMP}/.github/workflows/ci.yml",
+      "edits": [
+        {
+          "oldString": "",
+          "newString": "jobs:\n  test:\n    strategy:\n      matrix:\n        os: [ubuntu-latest, windows-latest]\n        python-version:\n          - \"3.13\"\n          - \"3.14\"\n    steps:\n      - run: ruff check .\n      - run: mypy src\n      - run: pytest"
+        }
+      ]
+    },
+    "expect": {}
+  },
+  {
+    "name": "request review flagging repeated lint and typecheck steps in CI matrix",
+    "event": "stop",
+    "input": {
+      "conversationId": "std-matrix-checks",
+      "status": "completed",
+      "loopCount": 0
+    },
+    "expect": {},
+    "match": {
+      "followupMessage": "standards/runtime-matrix[\\s\\S]*standards/matrix-repeated-checks"
+    }
+  },
+  {
+    "name": "afterShell hook succeeds cleanly",
+    "event": "afterShell",
+    "input": {
+      "conversationId": "std-shell-noop",
+      "command": "git status"
+    },
+    "expect": {}
   }
 ]

@@ -1173,6 +1173,8 @@ export function searchNodes(
   return db.prepare(sql).all(...params, limit) as unknown as FsNode[];
 }
 
+export const DEFAULT_TREE_MAX_CHARS = 45_000;
+
 export interface TreeEntry {
   path: string;
   name: string;
@@ -1183,40 +1185,376 @@ export interface TreeEntry {
   children?: TreeEntry[];
 }
 
-export function getTree(
-  db: DatabaseSync,
-  options: { path?: string; depth?: number; maxEntries?: number } = {},
-): TreeEntry[] {
-  const depth = Math.max(0, Math.min(options.depth ?? 2, 5));
-  const maxEntries = Math.max(1, Math.min(options.maxEntries ?? 100, 300));
+export interface BrowseTreeOptions {
+  path?: string | undefined;
+  depth?: number | undefined;
+  maxEntries?: number | undefined;
+  offset?: number | undefined;
+  maxChars?: number | undefined;
+  refresh?: boolean | undefined;
+}
 
-  const roots = options.path
-    ? [getNode(db, normalizePath(options.path))].filter((n): n is FsNode => Boolean(n))
-    : listRoots(db);
+export interface BrowseTreeResult {
+  tree: TreeEntry[];
+  offset: number;
+  returnedEntries: number;
+  totalEntries: number;
+  truncated: boolean;
+  nextOffset: number | null;
+  refreshed: boolean;
+  indexedAt: string | null;
+}
 
-  const selectChildren = db.prepare(
-    "SELECT * FROM nodes WHERE parent_path = ? ORDER BY kind ASC, name ASC LIMIT ?",
-  );
+function toTreeEntry(node: FsNode): TreeEntry {
+  return {
+    path: node.path,
+    name: node.name,
+    kind: node.kind,
+    label: node.label,
+    size: node.size,
+    summary: node.summary,
+  };
+}
 
-  let remaining = maxEntries;
-  const build = (node: FsNode, currentDepth: number): TreeEntry => {
-    const entry: TreeEntry = {
-      path: node.path,
-      name: node.name,
-      kind: node.kind,
-      label: node.label,
-      size: node.size,
-      summary: node.summary,
-    };
-    if (node.kind === "dir" && node.label !== "skip" && currentDepth < depth && remaining > 0) {
-      const children = selectChildren.all(node.path, remaining) as unknown as FsNode[];
-      remaining -= children.length;
-      if (children.length > 0) {
-        entry.children = children.map((c) => build(c, currentDepth + 1));
+/**
+ * Check an existing on-disk directory against its immediate indexed children in SQLite.
+ * When new or deleted top-level entries (such as a newly created `videos/` folder) are
+ * detected on disk, incrementally syncs only the changed immediate entries while respecting
+ * default and user skip/noise rules.
+ */
+export function refreshShallowDirectory(db: DatabaseSync, rawDirPath: string, depth = 2): boolean {
+  const dirPath = normalizePath(rawDirPath);
+  let dirStat: ReturnType<typeof lstatSync>;
+  try {
+    dirStat = lstatSync(dirPath);
+  } catch {
+    return false;
+  }
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return false;
+
+  const existing = getNode(db, dirPath);
+  if (existing?.label === "skip") return false;
+
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+
+  const diskEntries = entries.filter((e) => !e.isSymbolicLink() && (e.isDirectory() || e.isFile()));
+  const dbChildren = db
+    .prepare("SELECT * FROM nodes WHERE parent_path = ?")
+    .all(dirPath) as unknown as FsNode[];
+  const dbByPath = new Map<string, FsNode>();
+  for (const row of dbChildren) {
+    dbByPath.set(row.path, row);
+  }
+
+  const diskPaths = new Set<string>();
+  const addedEntries: Dirent[] = [];
+  const kindChangedPaths = new Set<string>();
+  const staleChildDirs: string[] = [];
+
+  for (const entry of diskEntries) {
+    const childPath = join(dirPath, entry.name);
+    diskPaths.add(childPath);
+    const expectedKind: NodeKind = entry.isDirectory() ? "dir" : "file";
+    const dbRow = dbByPath.get(childPath);
+    if (!dbRow) {
+      addedEntries.push(entry);
+    } else if (dbRow.kind !== expectedKind) {
+      kindChangedPaths.add(childPath);
+      addedEntries.push(entry);
+    } else if (
+      depth >= 2 &&
+      expectedKind === "dir" &&
+      dbRow.label !== "skip" &&
+      staleChildDirs.length < 40
+    ) {
+      try {
+        const childStat = lstatSync(childPath);
+        if (
+          childStat.isDirectory() &&
+          !childStat.isSymbolicLink() &&
+          childStat.mtimeMs !== dbRow.mtime_ms
+        ) {
+          staleChildDirs.push(childPath);
+        }
+      } catch {
+        // Ignore unreadable child directory during shallow drift check.
       }
     }
-    return entry;
+  }
+
+  const removedNodes = dbChildren.filter(
+    (n) => !diskPaths.has(n.path) || kindChangedPaths.has(n.path),
+  );
+
+  if (
+    existing &&
+    addedEntries.length === 0 &&
+    removedNodes.length === 0 &&
+    staleChildDirs.length === 0
+  ) {
+    return false;
+  }
+
+  const now = Date.now();
+  const dirName = nameOf(dirPath);
+  let effectiveLabel: FolderLabel | null = existing?.label ?? null;
+  let effectiveSource: LabelSource | null = existing?.label_source ?? null;
+  if (existing?.label_source !== "user") {
+    if (entries.some((e) => isProjectMarker(e.name))) {
+      effectiveLabel = "project";
+      effectiveSource = "auto";
+    } else if (existing?.label === "project" && existing.label_source === "auto") {
+      effectiveLabel = null;
+      effectiveSource = null;
+    }
+  }
+
+  const insertNode = db.prepare(
+    `INSERT INTO nodes (path, parent_path, name, kind, label, label_source, mtime_ms, size, ext, scanned_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const dirsToScan: string[] = [...staleChildDirs];
+
+  db.exec("BEGIN");
+  try {
+    if (!existing) {
+      insertNode.run(
+        dirPath,
+        parentOf(dirPath),
+        dirName,
+        "dir",
+        effectiveLabel,
+        effectiveSource,
+        dirStat.mtimeMs,
+        0,
+        "",
+        now,
+      );
+    } else {
+      db.prepare(
+        `UPDATE nodes
+         SET parent_path = ?, name = ?, kind = 'dir', label = ?, label_source = ?, mtime_ms = ?, scanned_at = ?
+         WHERE path = ?`,
+      ).run(
+        parentOf(dirPath),
+        dirName,
+        effectiveLabel,
+        effectiveSource,
+        dirStat.mtimeMs,
+        now,
+        dirPath,
+      );
+    }
+
+    for (const removed of removedNodes) {
+      deleteNodeAndDescendants(db, removed.path);
+    }
+
+    for (const entry of addedEntries) {
+      const childPath = join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        if (isDefaultSkip(childPath, entry.name)) {
+          let childMtime = now;
+          try {
+            childMtime = lstatSync(childPath).mtimeMs;
+          } catch {
+            // Keep fallback timestamp when stat fails on restricted system folder.
+          }
+          insertNode.run(
+            childPath,
+            dirPath,
+            entry.name,
+            "dir",
+            "skip",
+            "auto",
+            childMtime,
+            0,
+            "",
+            now,
+          );
+        } else {
+          dirsToScan.push(childPath);
+        }
+      } else if (entry.isFile()) {
+        try {
+          const fileStat = lstatSync(childPath);
+          if (fileStat.isFile() && !fileStat.isSymbolicLink()) {
+            const ext = extname(entry.name).toLowerCase();
+            insertNode.run(
+              childPath,
+              dirPath,
+              entry.name,
+              "file",
+              null,
+              null,
+              fileStat.mtimeMs,
+              fileStat.size,
+              ext,
+              now,
+            );
+          }
+        } catch {
+          // Skip transient or unreadable file.
+        }
+      }
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+
+  if (dirsToScan.length > 0) {
+    const subDepth = Math.max(1, Math.min(depth, 2));
+    scanTree(db, { roots: dirsToScan, maxDepth: subDepth });
+    db.prepare("UPDATE nodes SET scanned_at = ? WHERE path = ?").run(Date.now(), dirPath);
+  }
+
+  return true;
+}
+
+export function browseTree(db: DatabaseSync, options: BrowseTreeOptions = {}): BrowseTreeResult {
+  const depth = Math.max(0, Math.min(options.depth ?? 2, 5));
+  const maxEntries = Math.max(1, Math.min(options.maxEntries ?? 100, 300));
+  const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+  const maxChars = Math.max(2_000, Math.min(options.maxChars ?? DEFAULT_TREE_MAX_CHARS, 55_000));
+
+  let refreshed = false;
+  let roots: FsNode[];
+  if (options.path) {
+    const targetPath = normalizePath(options.path);
+    if (options.refresh !== false) {
+      refreshed = refreshShallowDirectory(db, targetPath, depth);
+    }
+    const rootNode = getNode(db, targetPath);
+    roots = rootNode ? [rootNode] : [];
+  } else {
+    let currentRoots = listRoots(db);
+    if (options.refresh !== false) {
+      for (const root of currentRoots) {
+        if (refreshShallowDirectory(db, root.path, depth)) {
+          refreshed = true;
+        }
+      }
+      if (refreshed) {
+        currentRoots = listRoots(db);
+      }
+    }
+    roots = currentRoots;
+  }
+
+  const latestScannedAt = roots.reduce((acc, r) => Math.max(acc, r.scanned_at), 0);
+  const indexedAt =
+    roots.length > 0 && latestScannedAt > 0 ? new Date(latestScannedAt).toISOString() : null;
+
+  const selectAllChildren = db.prepare(
+    "SELECT * FROM nodes WHERE parent_path = ? ORDER BY kind ASC, name ASC",
+  );
+  const childrenByParent = new Map<string, FsNode[]>();
+  const parentByChildPath = new Map<string, string>();
+  const items: FsNode[] = [];
+
+  let frontier: { node: FsNode; curDepth: number }[] = roots.map((node) => ({
+    node,
+    curDepth: 0,
+  }));
+
+  while (frontier.length > 0) {
+    const nextFrontier: { node: FsNode; curDepth: number }[] = [];
+    for (const { node, curDepth } of frontier) {
+      if (node.kind !== "dir" || node.label === "skip" || curDepth >= depth) continue;
+      const children = selectAllChildren.all(node.path) as unknown as FsNode[];
+      childrenByParent.set(node.path, children);
+      for (const child of children) {
+        parentByChildPath.set(child.path, node.path);
+        items.push(child);
+        if (child.kind === "dir" && child.label !== "skip" && curDepth + 1 < depth) {
+          nextFrontier.push({ node: child, curDepth: curDepth + 1 });
+        }
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  const totalEntries = items.length;
+
+  const makeResponse = (count: number): BrowseTreeResult => {
+    const slice = items.slice(offset, offset + count);
+    const returnedEntries = slice.length;
+    const truncated = offset + returnedEntries < totalEntries;
+    const nextOffset = truncated ? offset + returnedEntries : null;
+
+    let tree: TreeEntry[];
+    if (returnedEntries === 0) {
+      tree = offset === 0 ? roots.map(toTreeEntry) : [];
+    } else {
+      const neededPaths = new Set<string>();
+      if (offset === 0) {
+        for (const r of roots) neededPaths.add(r.path);
+      }
+      for (const child of slice) {
+        let cur: string | undefined = child.path;
+        while (cur !== undefined && !neededPaths.has(cur)) {
+          neededPaths.add(cur);
+          cur = parentByChildPath.get(cur);
+        }
+      }
+
+      const buildEntry = (node: FsNode): TreeEntry => {
+        const entry = toTreeEntry(node);
+        const kids = childrenByParent.get(node.path)?.filter((c) => neededPaths.has(c.path));
+        if (kids && kids.length > 0) {
+          entry.children = kids.map(buildEntry);
+        }
+        return entry;
+      };
+
+      tree = roots.filter((r) => neededPaths.has(r.path)).map(buildEntry);
+    }
+
+    return {
+      tree,
+      offset,
+      returnedEntries,
+      totalEntries,
+      truncated,
+      nextOffset,
+      refreshed,
+      indexedAt,
+    };
   };
 
-  return roots.map((r) => build(r, 0));
+  const available = Math.max(0, Math.min(maxEntries, totalEntries - offset));
+  if (available === 0) {
+    return makeResponse(0);
+  }
+
+  const fullCandidate = makeResponse(available);
+  if (JSON.stringify(fullCandidate, null, 2).length <= maxChars) {
+    return fullCandidate;
+  }
+
+  let lo = 1;
+  let hi = available - 1;
+  let best = makeResponse(1);
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = makeResponse(mid);
+    if (JSON.stringify(candidate, null, 2).length <= maxChars) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+export function getTree(db: DatabaseSync, options: BrowseTreeOptions = {}): TreeEntry[] {
+  return browseTree(db, options).tree;
 }

@@ -10,7 +10,7 @@ import {
   YOUTUBE_DEFAULT_SCOPE,
   youtubeCredentialsPath,
 } from "../plugins/ops-google/youtube-auth.ts";
-import { googleYouTubeRow, readHubRow, signInFix } from "../scripts/doctor.ts";
+import { gitConfigEnvRow, googleYouTubeRow, readHubRow, signInFix } from "../scripts/doctor.ts";
 
 const tempDirs: string[] = [];
 const prevOpsConfig = process.env.OPS_CONFIG;
@@ -184,5 +184,68 @@ describe("doctor googleYouTubeRow", () => {
     const corrupt = googleYouTubeRow(env, now);
     assert.equal(corrupt.status, "FAIL");
     assert.equal(corrupt.fix, "ops google youtube-login");
+  });
+});
+
+describe("doctor gitConfigEnvRow", () => {
+  it("returns null for unset, zero, or complete GIT_CONFIG_COUNT pairs and WARN when GIT_CONFIG_VALUE_<i> is missing or lost on Windows", () => {
+    assert.equal(gitConfigEnvRow({}), null);
+    assert.equal(gitConfigEnvRow({ GIT_CONFIG_COUNT: "0" }), null);
+    assert.equal(
+      gitConfigEnvRow(
+        {
+          GIT_CONFIG_COUNT: "2",
+          GIT_CONFIG_KEY_0: "core.autocrlf",
+          GIT_CONFIG_VALUE_0: "false",
+          GIT_CONFIG_KEY_1: "fetch.prune",
+          GIT_CONFIG_VALUE_1: "true",
+        },
+        "win32",
+      ),
+      null,
+    );
+
+    const missingVal = gitConfigEnvRow({
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: "core.autocrlf",
+      GIT_CONFIG_VALUE_0: "false",
+      GIT_CONFIG_KEY_1: "http.extraHeader",
+    });
+    assert.ok(missingVal);
+    assert.equal(missingVal.area, "git");
+    assert.equal(missingVal.status, "WARN");
+    assert.match(missingVal.detail, /GIT_CONFIG_VALUE_1/);
+    assert.match(missingVal.detail, /exit 128/);
+    assert.match(missingVal.fix ?? "", /GIT_CONFIG_COUNT/);
+
+    // Empty string GIT_CONFIG_VALUE_0 on Windows is dropped when Python/PowerShell hooks invoke git.
+    const emptyWin = gitConfigEnvRow(
+      {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "credential.helper",
+        GIT_CONFIG_VALUE_0: "",
+      },
+      "win32",
+    );
+    assert.ok(emptyWin);
+    assert.equal(emptyWin.area, "git");
+    assert.equal(emptyWin.status, "WARN");
+    assert.match(emptyWin.detail, /GIT_CONFIG_VALUE_0/);
+    assert.equal(
+      gitConfigEnvRow(
+        {
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "credential.helper",
+          GIT_CONFIG_VALUE_0: "",
+        },
+        "linux",
+      ),
+      null,
+    );
+
+    const invalidCount = gitConfigEnvRow({ GIT_CONFIG_COUNT: "abc" });
+    assert.ok(invalidCount);
+    assert.equal(invalidCount.area, "git");
+    assert.equal(invalidCount.status, "WARN");
   });
 });

@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { deepMerge, loadConfig } from "../packages/core/config.ts";
 import { localIdentity } from "../packages/core/identity.ts";
 import {
+  canonicalPath,
   displayPath,
   REVIEW_MARKER,
   recordEdit,
@@ -15,6 +26,11 @@ import {
 import { referenceHints, removedIdentifiers, staleMentions } from "../packages/core/review-docs.ts";
 import { scanEdit } from "../packages/core/review-scan.ts";
 import type { CanonicalHookInput, Config } from "../packages/core/types.ts";
+import { withoutGitRepoEnv } from "../plugins/ops-core/hooks/guardrails.ts";
+import {
+  scanStandardsWorkflowSimplicity,
+  standardsReviewHooks,
+} from "../plugins/ops-standards/hooks/review.ts";
 
 let dir: string;
 let root: string;
@@ -396,5 +412,297 @@ describe("review scanner", () => {
       displayPath(join(dir, "other.ts"), [root]),
       join(dir, "other.ts").replaceAll("\\", "/"),
     );
+  });
+
+  it("relativizes workspace aliases, Windows 8.3 short paths, and deleted files via realpathSync.native", () => {
+    const realWs = join(dir, "canonical-workspace-root");
+    const aliasWs = join(dir, "workspace-alias");
+    mkdirSync(join(realWs, "src"), { recursive: true });
+    const realFile = join(realWs, "src", "app.ts");
+    writeFileSync(realFile, "export const ok = true;\n");
+    symlinkSync(realWs, aliasWs, "junction");
+
+    const nativeWs = realpathSync.native(realWs);
+    const nativeFile = realpathSync.native(realFile);
+
+    assert.equal(displayPath(nativeFile, [aliasWs]), "src/app.ts");
+    assert.equal(displayPath(join(aliasWs, "src", "app.ts"), [nativeWs]), "src/app.ts");
+
+    // Deleted or not-yet-created files still canonicalize through their nearest existing ancestor.
+    assert.equal(
+      displayPath(join(nativeWs, "src", "deleted", "gone.ts"), [aliasWs]),
+      "src/deleted/gone.ts",
+    );
+    assert.equal(
+      displayPath(join(aliasWs, "src", "deleted", "gone.ts"), [nativeWs]),
+      "src/deleted/gone.ts",
+    );
+    assert.equal(
+      canonicalPath(join(aliasWs, "src", "deleted", "gone.ts")),
+      join(nativeWs, "src", "deleted", "gone.ts"),
+    );
+
+    const shortWs = join(dir, "CANONI~1");
+    if (process.platform === "win32" && existsSync(shortWs)) {
+      assert.equal(displayPath(nativeFile, [shortWs]), "src/app.ts");
+      assert.equal(
+        displayPath(join(nativeWs, "src", "deleted", "gone.ts"), [shortWs]),
+        "src/deleted/gone.ts",
+      );
+    }
+  });
+});
+
+describe("ops-standards shell worktree tracking and CI matrix simplicity", () => {
+  const GIT_ID = {
+    GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@example.com",
+    GIT_COMMITTER_NAME: "t",
+    GIT_COMMITTER_EMAIL: "t@example.com",
+  };
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, {
+      cwd,
+      stdio: "ignore",
+      env: withoutGitRepoEnv({ ...process.env, ...GIT_ID }),
+    });
+
+  it("wires afterShell in ops-standards hooks.json", () => {
+    const hooksJson = JSON.parse(
+      readFileSync(
+        join(import.meta.dirname, "..", "plugins", "ops-standards", "hooks", "hooks.json"),
+        "utf8",
+      ),
+    ) as { hooks: Record<string, Array<{ command: string }>> };
+    assert.ok(hooksJson.hooks.beforePrompt?.length);
+    assert.ok(hooksJson.hooks.afterFileEdit?.length);
+    assert.ok(hooksJson.hooks.afterShell?.length);
+    assert.ok(hooksJson.hooks.stop?.length);
+  });
+
+  it("tracks shell-written and committed changes inside linked worktrees and runs standards review", async () => {
+    const repo = join(dir, "repo");
+    const wt = join(dir, "linked-wt");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    git(repo, "init", "-q", "-b", "dev");
+    writeFileSync(join(repo, "src", "base.py"), "def run():\n    return 1\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "chore: init");
+    // Pre-existing dirty file before the turn starts must not be reviewed if untouched.
+    writeFileSync(join(repo, "src", "untouched.py"), "# TODO pre-existing\nx = 1\n");
+
+    const hooks = standardsReviewHooks();
+    await hooks.beforePrompt?.({
+      harness: "codex",
+      event: "beforePrompt",
+      conversationId: "codex-wt-1",
+      cwd: repo,
+      prompt: "implement feature in linked worktree",
+    });
+
+    // Simulate shell-driven worktree creation, file write, and git commit in the linked worktree.
+    git(repo, "worktree", "add", "-q", "-b", "octocat/feat/ci-cleanup", wt, "HEAD");
+    mkdirSync(join(wt, ".github", "workflows"), { recursive: true });
+    writeFileSync(
+      join(wt, "src", "service.py"),
+      "# TODO finish cleanup\ndef load_items():\n    return []\n",
+    );
+    writeFileSync(
+      join(wt, ".github", "workflows", "ci.yml"),
+      [
+        "name: CI",
+        "jobs:",
+        "  test:",
+        "    strategy:",
+        "      matrix:",
+        "        python-version:",
+        '          - "3.13"',
+        '          - "3.14"',
+        "    steps:",
+        "      - run: ruff check .",
+        "      - run: pytest",
+      ].join("\n"),
+    );
+    git(wt, "add", ".");
+    git(wt, "commit", "-q", "-m", "feat: add service and ci");
+
+    await hooks.afterShell?.({
+      harness: "codex",
+      event: "afterShell",
+      conversationId: "codex-wt-1",
+      cwd: repo,
+      command: `git -C "${wt}" commit -m "feat: add service and ci"`,
+    });
+
+    const reviewRes = await hooks.stop?.({
+      harness: "codex",
+      event: "stop",
+      conversationId: "codex-wt-1",
+      cwd: repo,
+      status: "completed",
+      loopCount: 0,
+    });
+    const msg = reviewRes?.followupMessage ?? "";
+    assert.ok(msg.startsWith(REVIEW_MARKER), msg);
+    assert.match(msg, /service\.py/);
+    assert.match(msg, /standards\/todo/);
+    assert.match(msg, /standards\/runtime-matrix/);
+    assert.match(msg, /standards\/matrix-repeated-checks/);
+    assert.doesNotMatch(msg, /untouched\.py/);
+
+    // Review round completes cleanly on loopCount 1 without re-triggering.
+    const afterRound = await hooks.stop?.({
+      harness: "codex",
+      event: "stop",
+      conversationId: "codex-wt-1",
+      cwd: repo,
+      status: "completed",
+      loopCount: 1,
+    });
+    assert.deepEqual(afterRound, {});
+  });
+
+  it("reconciles shell-written commits on stop even when PostToolUse did not fire", async () => {
+    const repo = join(dir, "repo-stop-only");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    git(repo, "init", "-q", "-b", "octocat/feat/direct");
+    writeFileSync(join(repo, "src", "app.ts"), "export const ok = true;\n");
+    git(repo, "add", ".");
+    git(repo, "commit", "-q", "-m", "chore: init");
+
+    const hooks = standardsReviewHooks();
+    await hooks.beforePrompt?.({
+      harness: "codex",
+      event: "beforePrompt",
+      conversationId: "codex-stop-only",
+      cwd: repo,
+      prompt: "update app via shell",
+    });
+
+    writeFileSync(
+      join(repo, "src", "app.ts"),
+      "// TODO remove debug\nexport const ok = true;\nexport const extra = 1;\nexport const more = 2;\n",
+    );
+    git(repo, "commit", "-q", "-am", "feat: update app");
+
+    const res = await hooks.stop?.({
+      harness: "codex",
+      event: "stop",
+      conversationId: "codex-stop-only",
+      cwd: repo,
+      status: "completed",
+      loopCount: 0,
+    });
+    assert.match(res?.followupMessage ?? "", /`src\/app\.ts`.*standards\/todo/s);
+  });
+
+  it("relativizes stop-reconciled git commits when cwd is an un-canonicalized workspace alias", async () => {
+    const realRepo = join(dir, "repo-canonical-target");
+    const aliasRepo = join(dir, "repo-workspace-alias");
+    mkdirSync(join(realRepo, "src"), { recursive: true });
+    symlinkSync(realRepo, aliasRepo, "junction");
+    git(realRepo, "init", "-q", "-b", "octocat/feat/short-path");
+    writeFileSync(join(realRepo, "src", "app.ts"), "export const ok = true;\n");
+    git(realRepo, "add", ".");
+    git(realRepo, "commit", "-q", "-m", "chore: init");
+
+    const hooks = standardsReviewHooks();
+    await hooks.beforePrompt?.({
+      harness: "codex",
+      event: "beforePrompt",
+      conversationId: "codex-short-path",
+      cwd: aliasRepo,
+      prompt: "update app from aliased temp path",
+    });
+
+    writeFileSync(
+      join(realpathSync.native(realRepo), "src", "app.ts"),
+      "// TODO remove debug\nexport const ok = true;\nexport const extra = 1;\nexport const more = 2;\n",
+    );
+    git(realRepo, "commit", "-q", "-am", "feat: update app");
+
+    const res = await hooks.stop?.({
+      harness: "codex",
+      event: "stop",
+      conversationId: "codex-short-path",
+      cwd: aliasRepo,
+      status: "completed",
+      loopCount: 0,
+    });
+    const msg = res?.followupMessage ?? "";
+    assert.match(msg, /`src\/app\.ts`.*standards\/todo/s);
+    assert.doesNotMatch(msg, /repo-canonical-target/);
+  });
+
+  it("flags OS/block-list CI matrices and repeated static checks across matrix legs while allowing separate lint jobs", () => {
+    const wf = ".github/workflows/ci.yml";
+
+    const repeated = [
+      "jobs:",
+      "  verify:",
+      "    strategy:",
+      "      matrix:",
+      "        os: [ubuntu-latest, windows-latest]",
+      "        python-version:",
+      '          - "3.13"',
+      '          - "3.14"',
+      "    steps:",
+      "      - name: Lint",
+      "        run: ruff check .",
+      "      - name: Typecheck",
+      "        run: mypy src",
+      "      - name: Test",
+      "        run: pytest",
+    ].join("\n");
+    const repeatedHints = scanStandardsWorkflowSimplicity(wf, [{ newString: repeated }], repeated);
+    assert.deepEqual(
+      repeatedHints.map((h) => [h.rule, h.line]),
+      [
+        ["standards/runtime-matrix", 5],
+        ["standards/runtime-matrix", 6],
+        ["standards/matrix-repeated-checks", 11],
+        ["standards/matrix-repeated-checks", 13],
+      ],
+    );
+
+    // Separate single-runner lint job + library test matrix (or matrix-guarded step) has no repeated-checks hint.
+    const cleanLibraryCi = [
+      "jobs:",
+      "  lint:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: ruff check .",
+      "      - run: mypy src",
+      "  compat:",
+      "    strategy:",
+      "      matrix:",
+      '        python: ["3.13", "3.14"]',
+      "    steps:",
+      "      - if: matrix.python == '3.14'",
+      "        run: ruff format --check .",
+      "      - run: pytest",
+    ].join("\n");
+    const cleanHints = scanStandardsWorkflowSimplicity(
+      wf,
+      [{ newString: cleanLibraryCi }],
+      cleanLibraryCi,
+    );
+    assert.deepEqual(cleanHints, []);
+
+    const skillText = readFileSync(
+      join(
+        import.meta.dirname,
+        "..",
+        "plugins",
+        "ops-standards",
+        "skills",
+        "standards-review",
+        "SKILL.md",
+      ),
+      "utf8",
+    );
+    assert.match(skillText, /single-runtime deployed applications/i);
+    assert.match(skillText, /published libraries/i);
+    assert.match(skillText, /lint, format, schema and typecheck/i);
   });
 });

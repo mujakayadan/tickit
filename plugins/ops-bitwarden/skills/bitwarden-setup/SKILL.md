@@ -63,6 +63,6 @@ When `allowedRoots` is empty, `bitwarden_inject_env` accepts any valid `.env`, `
 
 ## Troubleshooting
 
-- `unauthenticated` / `not logged in`: run `bw login` in your terminal, then `ops bitwarden unlock`.
-- `locked` / `Missing BW_SESSION`: run `ops bitwarden unlock` in your terminal, then retry immediately (no restart needed).
-- Interactive prompt abort (`Master password:` / `Email address:`): `bw` runs non-interactively under MCP; always log in and unlock in your own terminal first.
+- `unauthenticated` / `not logged in`: ask the user in-flow to run `bw login` and `ops bitwarden unlock` in their terminal, then retry on the next tool call.
+- `locked` / `Missing BW_SESSION` / expired session: do not abandon the task; ask the user directly in-flow to run `ops bitwarden unlock` in their terminal (writes `~/.ops/bitwarden.session` at `0600`), wait for confirmation, and retry immediately with zero hub or harness restart.
+- Interactive prompt abort (`Master password:` / `Email address:`): `bw` runs non-interactively under MCP; have the user log in and run `ops bitwarden unlock` in their own terminal, then continue in-flow.

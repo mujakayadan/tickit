@@ -8,8 +8,10 @@ updates:
       prefix: chore
       include: scope
     groups:
+{%- if profile == "next" %}
       next-react:
         patterns: ["next", "react", "react-dom", "@types/react", "@types/react-dom"]
+{%- endif %}
       dev:
         dependency-type: development
     ignore:

@@ -1,4 +1,6 @@
 # Dependencies allowed to run install scripts.
 onlyBuiltDependencies:
   - "@j178/prek"
+{%- if profile == "next" %}
   - sharp
+{%- endif %}

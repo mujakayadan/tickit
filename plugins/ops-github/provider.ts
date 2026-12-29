@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { resolveBinary } from "./lib/core/cli.ts";
+import { resolveBinary, tryParseJson } from "./lib/core/cli.ts";
 import { checkPath } from "./lib/core/paths.ts";
 import { redact } from "./lib/core/redact.ts";
 import {
@@ -414,6 +414,43 @@ function parseCreatedPr(output: string): { number: number; url: string } {
   return { number: 0, url: output.trim() };
 }
 
+function isPrAlreadyExistsError(err: unknown): boolean {
+  return /a pull request(?:\s+for branch\b[\s\S]*)?\s+already exists/i.test(errorMessage(err));
+}
+
+interface RestOpenPullRequest {
+  number?: number | undefined;
+  html_url?: string | undefined;
+  url?: string | undefined;
+  body?: string | null | undefined;
+}
+
+async function queryOpenPrByHeadBase(
+  cli: Cli,
+  repoSlug: string,
+  head: string,
+  base: string,
+): Promise<{ number: number; url: string; body: string } | undefined> {
+  const repoOwner = repoSlug.split("/")[0] ?? "";
+  const headFilter = head.includes(":")
+    ? head
+    : `${encodeURIComponent(repoOwner)}:${encodeBranchPath(head)}`;
+  const baseFilter = encodeBranchPath(base);
+  const items = await cli<RestOpenPullRequest[]>(
+    ["api", `repos/${repoSlug}/pulls?state=open&head=${headFilter}&base=${baseFilter}`],
+    { parse: "json" },
+  );
+  const first = Array.isArray(items) ? items[0] : undefined;
+  if (!first || typeof first.number !== "number") return undefined;
+  const url =
+    first.html_url || first.url || `https://github.com/${repoSlug}/pull/${String(first.number)}`;
+  return {
+    number: first.number,
+    url,
+    body: first.body ?? "",
+  };
+}
+
 /**
  * Ensures an open `chore: release` (`dev -> main`) promote PR exists and reflects `main...dev`
  * commits. Returns `undefined` when `dev` is not ahead of `main` or `main` does not exist.
@@ -462,27 +499,46 @@ export async function ensurePromotePr(
     ],
     { parse: "json" },
   );
-  const existing = Array.isArray(openPrs) ? openPrs[0] : undefined;
+  let existing = Array.isArray(openPrs) ? openPrs[0] : undefined;
   if (!existing) {
-    const created = await cli(
-      [
-        "pr",
-        "create",
-        "-R",
-        repo,
-        "--base",
-        "main",
-        "--head",
-        "dev",
-        "--title",
-        PROMOTE_PR_TITLE,
-        "--body",
-        body,
-      ],
-      { parse: "text" },
-    );
-    const parsed = parseCreatedPr(created);
-    return { number: parsed.number, url: parsed.url, action: "created" };
+    try {
+      const created = await cli(
+        [
+          "pr",
+          "create",
+          "-R",
+          repo,
+          "--base",
+          "main",
+          "--head",
+          "dev",
+          "--title",
+          PROMOTE_PR_TITLE,
+          "--body",
+          body,
+        ],
+        { parse: "text" },
+      );
+      const parsed = parseCreatedPr(created);
+      return { number: parsed.number, url: parsed.url, action: "created" };
+    } catch (err) {
+      if (!isPrAlreadyExistsError(err)) throw err;
+      const recovered = await queryOpenPrByHeadBase(cli, repo, "dev", "main").catch(
+        () => undefined,
+      );
+      if (recovered) {
+        existing = recovered;
+      } else {
+        const parsedFromErr = parseCreatedPr(errorMessage(err));
+        if (parsedFromErr.number > 0) {
+          await cli(["pr", "edit", String(parsedFromErr.number), "-R", repo, "--body", body], {
+            parse: "text",
+          });
+          return { number: parsedFromErr.number, url: parsedFromErr.url, action: "updated" };
+        }
+        throw err;
+      }
+    }
   }
 
   const existingBody = (existing.body ?? "").replace(/\r\n/g, "\n");
@@ -618,7 +674,9 @@ function repoApi(repo: string, cli: Cli) {
         parse: "json",
       }),
     text: (path: string, jq: string) =>
-      cli(["api", `repos/${repo}/${path}`, "--jq", jq], { parse: "text" }),
+      cli(["api", `repos/${repo}/${path}`, "--jq", jq], { parse: "text" }).then((out) =>
+        out.replace(/\r?\n$/, ""),
+      ),
     lines: (path: string, jq: string) =>
       cli(["api", `repos/${repo}/${path}`, "--paginate", "--jq", jq], { parse: "text" }).then(
         lines,
@@ -738,7 +796,7 @@ async function importIssues(a: PlanImport, cli: Cli) {
   const updated: IssueRef[] = [];
   for (const e of createdKeys.size ? existingWithRefs : []) {
     const current = await api.text(`issues/${e.ref.number}`, '.body // ""');
-    const body = updatedBody(current.replace(/\n$/, ""), e.body, refs, createdKeys);
+    const body = updatedBody(current.replace(/\r?\n$/, ""), e.body, refs, createdKeys);
     if (body === undefined) continue;
     await api.post(`issues/${e.ref.number}`, { body }, "PATCH");
     updated.push(e.ref);
@@ -804,9 +862,21 @@ function execGit(
       [...prefixArgs, ...args],
       { cwd, env: cleanGitEnv(), timeout, windowsHide: true, encoding: "utf8" },
       (err, stdout, stderr) => {
-        if (err && typeof (err as { code?: unknown }).code !== "number") {
-          reject(err);
-          return;
+        if (err) {
+          const errInfo = err as { code?: unknown; killed?: boolean; signal?: string | null };
+          if (errInfo.killed || errInfo.signal) {
+            const note = `(timed out or terminated after ${timeout}ms)`;
+            resolvePromise({
+              ok: false,
+              stdout: stdout ?? "",
+              stderr: [stderr ?? "", note].filter(Boolean).join("\n"),
+            });
+            return;
+          }
+          if (typeof errInfo.code !== "number") {
+            reject(err);
+            return;
+          }
         }
         resolvePromise({ ok: !err, stdout: stdout ?? "", stderr: stderr ?? "" });
       },
@@ -820,7 +890,9 @@ async function runGit(args: string[], cwd: string, timeout = 60000): Promise<str
     const parts = [res.stderr.trim(), res.stdout.trim()].filter(Boolean);
     const raw = redact(parts.join("\n"));
     const detail = raw.length > 4000 ? `...${raw.slice(-4000)}` : raw;
-    throw new ToolError(`git ${args.join(" ")} failed: ${detail}`);
+    throw new ToolError(
+      `git ${args.join(" ")} failed${detail ? `: ${detail}` : " (non-zero exit with empty output)"}`,
+    );
   }
   return res.stdout.trim();
 }
@@ -992,6 +1064,445 @@ export function sliceFailedRunLogs(raw: string, tailLines = 400, maxChars = 45_0
   });
   const combined = sections.join("\n\n");
   return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+}
+
+export interface WorkflowRunMeta {
+  id?: number | undefined;
+  name?: string | null | undefined;
+  display_title?: string | null | undefined;
+  status?: string | null | undefined;
+  conclusion?: string | null | undefined;
+  html_url?: string | null | undefined;
+  check_suite_id?: number | null | undefined;
+}
+
+export interface CheckRunDetail {
+  id?: number | undefined;
+  name?: string | null | undefined;
+  status?: string | null | undefined;
+  conclusion?: string | null | undefined;
+  html_url?: string | null | undefined;
+  output?:
+    | {
+        title?: string | null | undefined;
+        summary?: string | null | undefined;
+        text?: string | null | undefined;
+        annotations_count?: number | null | undefined;
+      }
+    | null
+    | undefined;
+}
+
+export interface CheckRunAnnotation {
+  path?: string | null | undefined;
+  start_line?: number | null | undefined;
+  end_line?: number | null | undefined;
+  annotation_level?: string | null | undefined;
+  title?: string | null | undefined;
+  message?: string | null | undefined;
+  raw_details?: string | null | undefined;
+}
+
+function isMissingRunLogError(err: unknown): boolean {
+  return /\blog not found\b|\bzip not found\b|\blogs? (?:are |is )?not (?:yet )?available\b/i.test(
+    errorMessage(err),
+  );
+}
+
+function isRunStillInProgressError(err: unknown): boolean {
+  return /\bstill in progress\b|\blogs? will be available when it is complete\b/i.test(
+    errorMessage(err),
+  );
+}
+
+function isMissingJobApiLogError(err: unknown): boolean {
+  return (
+    /\b404\b|\b410\b|not found|gone/i.test(errorMessage(err)) ||
+    isMissingRunLogError(err) ||
+    isRunStillInProgressError(err)
+  );
+}
+
+const PASSING_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+
+/** Formats check-run conclusions and annotations when an Actions job fails before producing step logs. */
+export function formatRunFailureFallback(
+  input: {
+    runId?: string | undefined;
+    jobId?: string | undefined;
+    run?: WorkflowRunMeta | undefined;
+    checks: ReadonlyArray<{
+      check: CheckRunDetail;
+      annotations: readonly CheckRunAnnotation[];
+    }>;
+  },
+  maxChars = 45_000,
+): string {
+  const out: string[] = [];
+  const label = input.run?.name || input.run?.display_title;
+  const runMeta = [
+    label ? label : "",
+    input.run?.conclusion ? `conclusion: ${input.run.conclusion}` : "",
+    input.run?.status ? `status: ${input.run.status}` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const targetDesc = input.runId
+    ? `workflow run ${input.runId}`
+    : `workflow job ${input.jobId ?? "unknown"}`;
+  out.push(`No step logs available for ${targetDesc}${runMeta ? ` (${runMeta})` : ""}.`);
+  if (input.run?.html_url) {
+    out.push(`URL: ${input.run.html_url}`);
+  }
+
+  for (const { check, annotations } of input.checks) {
+    const checkMeta = [
+      `conclusion: ${check.conclusion ?? "unknown"}`,
+      check.status ? `status: ${check.status}` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+    out.push("");
+    out.push(`=== Check run: ${check.name ?? String(check.id ?? "unknown")} (${checkMeta}) ===`);
+    const title = check.output?.title?.trim();
+    const summary = check.output?.summary?.trim();
+    if (title) out.push(`Title: ${title}`);
+    if (summary && summary !== title) out.push(`Summary: ${summary}`);
+    for (const ann of annotations) {
+      const level = ann.annotation_level ?? "failure";
+      const loc = ann.path
+        ? ann.start_line
+          ? `${ann.path}#L${String(ann.start_line)}`
+          : ann.path
+        : "";
+      const msg = [ann.title?.trim(), ann.message?.trim()].filter(Boolean).join(" — ");
+      out.push(`- [${level}]${loc ? ` ${loc}:` : ""} ${msg || "(empty annotation)"}`);
+    }
+    if (!annotations.length && !title && !summary) {
+      out.push("- No annotations reported (job terminated before uploading step logs).");
+    }
+  }
+
+  const joined = out.join("\n");
+  if (joined.length <= maxChars) return joined;
+  const suffix = `\n...[truncated to ${String(maxChars)} chars]`;
+  return `${joined.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
+}
+
+async function fetchPreStartFailureFallback(
+  cli: Cli,
+  repoSlug: string,
+  runId: string | undefined,
+  jobId: string | undefined,
+  maxChars: number,
+): Promise<string | undefined> {
+  let resolvedRunId = runId;
+  let directCheckId: string | undefined;
+
+  if (!resolvedRunId && jobId) {
+    const jobInfo = await cli<{ run_id?: number; check_run_url?: string }>(
+      ["api", `repos/${repoSlug}/actions/jobs/${jobId}`],
+      { parse: "json" },
+    ).catch(() => undefined);
+    if (jobInfo?.run_id) {
+      resolvedRunId = String(jobInfo.run_id);
+    }
+    const crMatch = /\/check-runs\/(\d+)$/.exec(jobInfo?.check_run_url ?? "");
+    directCheckId = crMatch?.[1] ?? jobId;
+  }
+
+  let run: WorkflowRunMeta | undefined;
+  let checkRuns: CheckRunDetail[] = [];
+
+  if (resolvedRunId) {
+    run = await cli<WorkflowRunMeta>(["api", `repos/${repoSlug}/actions/runs/${resolvedRunId}`], {
+      parse: "json",
+    }).catch(() => undefined);
+    if (run?.check_suite_id) {
+      const suite = await cli<{ check_runs?: CheckRunDetail[] }>(
+        ["api", `repos/${repoSlug}/check-suites/${String(run.check_suite_id)}/check-runs`],
+        { parse: "json" },
+      ).catch(() => undefined);
+      if (Array.isArray(suite?.check_runs)) {
+        checkRuns = suite.check_runs;
+      }
+    }
+  }
+
+  if (!checkRuns.length && (directCheckId || jobId)) {
+    const crId = directCheckId ?? jobId ?? "";
+    const single = await cli<CheckRunDetail>(["api", `repos/${repoSlug}/check-runs/${crId}`], {
+      parse: "json",
+    }).catch(() => undefined);
+    if (single) checkRuns = [single];
+  }
+
+  if (!run && !checkRuns.length) return undefined;
+
+  let relevant = checkRuns;
+  if (jobId) {
+    const matchingJob = checkRuns.filter((cr) => String(cr.id) === (directCheckId ?? jobId));
+    if (matchingJob.length) relevant = matchingJob;
+  }
+  if (relevant.length > 1) {
+    const nonPassing = relevant.filter(
+      (cr) => cr.conclusion && !PASSING_CONCLUSIONS.has(cr.conclusion),
+    );
+    if (nonPassing.length) relevant = nonPassing;
+  }
+
+  const capped = relevant.slice(0, 20);
+  const checksWithAnnotations = await Promise.all(
+    capped.map(async (check) => {
+      if (check.id === undefined || check.output?.annotations_count === 0) {
+        return { check, annotations: [] as CheckRunAnnotation[] };
+      }
+      const annotations = await cli<CheckRunAnnotation[]>(
+        ["api", `repos/${repoSlug}/check-runs/${String(check.id)}/annotations`],
+        { parse: "json" },
+      ).catch(() => [] as CheckRunAnnotation[]);
+      return {
+        check,
+        annotations: Array.isArray(annotations) ? annotations : [],
+      };
+    }),
+  );
+
+  return formatRunFailureFallback(
+    { runId: resolvedRunId, jobId, run, checks: checksWithAnnotations },
+    maxChars,
+  );
+}
+
+const MAX_API_GET_CHARS = 55_000;
+
+function isGitHubUserObject(value: Record<string, unknown>): boolean {
+  return (
+    typeof value.login === "string" &&
+    ("avatar_url" in value || "followers_url" in value || "node_id" in value)
+  );
+}
+
+function compactApiValue(
+  value: unknown,
+  options: {
+    maxStringChars: number;
+    maxNestedArrayItems?: number | undefined;
+    compactUsers?: boolean | undefined;
+    stats: {
+      truncatedStrings: number;
+      truncatedArrays: Record<string, { shown: number; total: number }>;
+    };
+    pathKey?: string | undefined;
+  },
+): unknown {
+  if (typeof value === "string") {
+    if (value.length <= options.maxStringChars) return value;
+    options.stats.truncatedStrings += 1;
+    const omitted = value.length - options.maxStringChars;
+    return `${value.slice(0, options.maxStringChars)}…[truncated ${String(omitted)} chars]`;
+  }
+  if (Array.isArray(value)) {
+    const cap = options.maxNestedArrayItems;
+    const sliced =
+      cap !== undefined && value.length > cap
+        ? (() => {
+            if (options.pathKey) {
+              options.stats.truncatedArrays[options.pathKey] = {
+                shown: cap,
+                total: value.length,
+              };
+            }
+            return value.slice(0, cap);
+          })()
+        : value;
+    return sliced.map((item) =>
+      compactApiValue(item, {
+        ...options,
+        pathKey: undefined,
+      }),
+    );
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (options.compactUsers && isGitHubUserObject(record)) {
+      return {
+        login: record.login,
+        ...(record.id !== undefined ? { id: record.id } : {}),
+        ...(record.type !== undefined ? { type: record.type } : {}),
+        ...(record.html_url !== undefined ? { html_url: record.html_url } : {}),
+      };
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(record)) {
+      out[k] = compactApiValue(v, {
+        ...options,
+        pathKey: options.pathKey ? `${options.pathKey}.${k}` : k,
+      });
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Ensures `github_api_get` responses stay valid, parseable JSON within `maxChars` (default 55,000)
+ * so large REST payloads such as `releases/latest` are compacted cleanly rather than cut mid-JSON.
+ */
+export function boundApiGetResponse(raw: unknown, maxChars = MAX_API_GET_CHARS): unknown {
+  if (typeof raw === "string") {
+    if (raw.length <= maxChars) return raw;
+    const parsed = tryParseJson(raw);
+    if (parsed !== undefined) {
+      return boundApiGetResponse(parsed, maxChars);
+    }
+    const rawLines = raw.split(/\r?\n/).filter((line) => line.length > 0);
+    if (rawLines.length > 1 && rawLines.every((line) => tryParseJson(line) !== undefined)) {
+      const parsedLines = rawLines.map((line) => JSON.parse(line) as unknown);
+      return boundApiGetResponse(parsedLines, maxChars);
+    }
+    const previewBudget = Math.max(100, maxChars - 300);
+    return {
+      preview: raw.slice(0, previewBudget),
+      truncated: true,
+      totalChars: raw.length,
+      hint: "Pass jq to select specific fields.",
+    };
+  }
+
+  const initialSerialized = JSON.stringify(raw, null, 2);
+  if (!initialSerialized || initialSerialized.length <= maxChars) {
+    return raw;
+  }
+
+  if (Array.isArray(raw)) {
+    const stats = {
+      truncatedStrings: 0,
+      truncatedArrays: {} as Record<string, { shown: number; total: number }>,
+    };
+    const compactedItems = raw.map((item) =>
+      compactApiValue(item, {
+        maxStringChars: 800,
+        maxNestedArrayItems: 5,
+        compactUsers: true,
+        stats,
+      }),
+    );
+    let low = 0;
+    let high = compactedItems.length;
+    let best: Record<string, unknown> = {
+      items: [],
+      truncated: true,
+      shown: 0,
+      total: raw.length,
+      hint: "Pass jq (e.g. '.[] | {id, name}') or query.per_page to narrow results.",
+    };
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      const candidate = {
+        items: compactedItems.slice(0, mid),
+        truncated: mid < raw.length || stats.truncatedStrings > 0,
+        shown: mid,
+        total: raw.length,
+        hint: "Pass jq (e.g. '.[] | {id, name}') or query.per_page to narrow results.",
+      };
+      if (JSON.stringify(candidate, null, 2).length <= maxChars) {
+        best = candidate;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return best;
+  }
+
+  if (raw && typeof raw === "object") {
+    const tiers: ReadonlyArray<{
+      maxStringChars: number;
+      maxNestedArrayItems?: number;
+      compactUsers: boolean;
+    }> = [
+      { maxStringChars: 4_000, compactUsers: false },
+      { maxStringChars: 1_200, maxNestedArrayItems: 15, compactUsers: true },
+      { maxStringChars: 300, maxNestedArrayItems: 3, compactUsers: true },
+    ];
+    for (const tier of tiers) {
+      const stats = {
+        truncatedStrings: 0,
+        truncatedArrays: {} as Record<string, { shown: number; total: number }>,
+      };
+      const compacted = compactApiValue(raw, {
+        maxStringChars: tier.maxStringChars,
+        maxNestedArrayItems: tier.maxNestedArrayItems,
+        compactUsers: tier.compactUsers,
+        stats,
+      }) as Record<string, unknown>;
+      const enriched: Record<string, unknown> = {
+        ...compacted,
+        _truncated: true,
+        ...(Object.keys(stats.truncatedArrays).length
+          ? { _truncatedArrays: stats.truncatedArrays }
+          : {}),
+        _hint: "Pass jq (e.g. '{tag_name, target_commitish, html_url}') to select specific fields.",
+      };
+      if (JSON.stringify(enriched, null, 2).length <= maxChars) {
+        return enriched;
+      }
+    }
+
+    const summary: Record<string, unknown> = {
+      _truncated: true,
+      _hint: "Pass jq to select specific fields.",
+    };
+    const omittedKeys: string[] = [];
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (v === null || typeof v === "number" || typeof v === "boolean") {
+        summary[k] = v;
+      } else if (typeof v === "string") {
+        summary[k] = v.length <= 200 ? v : `${v.slice(0, 200)}…`;
+      } else {
+        omittedKeys.push(k);
+        continue;
+      }
+      if (JSON.stringify({ ...summary, _omittedKeys: omittedKeys }, null, 2).length > maxChars) {
+        delete summary[k];
+        omittedKeys.push(k);
+      }
+    }
+    if (omittedKeys.length) summary._omittedKeys = omittedKeys;
+    return summary;
+  }
+
+  return raw;
+}
+
+const HEX_SHA_40_RE = /^[0-9a-f]{40}$/i;
+
+async function readBranchRefSha(
+  cli: Cli,
+  repoSlug: string,
+  branchName: string,
+): Promise<string | undefined> {
+  const encoded = encodeBranchPath(branchName);
+  try {
+    const res = await cli<unknown>(
+      ["api", `repos/${repoSlug}/git/ref/heads/${encoded}`, "--jq", ".object.sha"],
+      { parse: "text" },
+    );
+    const candidate =
+      typeof res === "string"
+        ? res.trim()
+        : typeof res === "object" &&
+            res !== null &&
+            "object" in res &&
+            typeof (res as { object?: { sha?: unknown } }).object?.sha === "string"
+          ? (res as { object: { sha: string } }).object.sha.trim()
+          : "";
+    return HEX_SHA_40_RE.test(candidate) ? candidate.toLowerCase() : undefined;
+  } catch (err) {
+    if (/\b404\b|not found|cannot index array/i.test(errorMessage(err))) return undefined;
+    throw err;
+  }
 }
 
 /** Validates `source` is a local git repo root with `main` matching `repoSlug`, then pushes initial `main`. */
@@ -1247,7 +1758,53 @@ const tools = [
       const args = a.jobId
         ? ["run", "view", "--job", a.jobId, "-R", a.repo, "--log-failed"]
         : ["run", "view", a.runId ?? "", "-R", a.repo, "--log-failed"];
-      const raw = await cli(args, { parse: "text" });
+      let raw: string;
+      try {
+        raw = await cli(args, { parse: "text" });
+      } catch (err) {
+        if (a.jobId && (isRunStillInProgressError(err) || isMissingRunLogError(err))) {
+          let jobLogs: string | undefined;
+          try {
+            jobLogs = await cli(["api", `repos/${a.repo}/actions/jobs/${a.jobId}/logs`], {
+              parse: "text",
+            });
+          } catch (jobErr) {
+            if (!isMissingJobApiLogError(jobErr)) throw jobErr;
+          }
+          if (jobLogs?.trim()) {
+            return sliceTailLog(jobLogs, a.tailLines, a.maxChars);
+          }
+          const fallback = await fetchPreStartFailureFallback(
+            cli,
+            a.repo,
+            a.runId,
+            a.jobId,
+            a.maxChars,
+          );
+          if (fallback) return fallback;
+          throw err;
+        }
+        if (!isMissingRunLogError(err)) throw err;
+        const fallback = await fetchPreStartFailureFallback(
+          cli,
+          a.repo,
+          a.runId,
+          a.jobId,
+          a.maxChars,
+        );
+        if (fallback) return fallback;
+        throw err;
+      }
+      if (!raw.trim()) {
+        const fallback = await fetchPreStartFailureFallback(
+          cli,
+          a.repo,
+          a.runId,
+          a.jobId,
+          a.maxChars,
+        );
+        if (fallback) return fallback;
+      }
       return a.jobId
         ? sliceTailLog(raw, a.tailLines, a.maxChars)
         : sliceFailedRunLogs(raw, a.tailLines, a.maxChars);
@@ -1281,13 +1838,17 @@ const tools = [
     title: "GitHub REST GET",
     tier: "read",
     description:
-      "Read-only GitHub REST call (GET only) for endpoints without a dedicated tool, e.g. 'repos/OWNER/REPO/branches/main/protection'.",
+      "Read-only GitHub REST call (GET only) for endpoints without a dedicated tool, e.g. 'repos/OWNER/REPO/branches/main/protection'. Pass `jq` to project specific fields on large endpoints such as 'releases/latest'; oversized JSON responses are compacted automatically.",
     input: obj(
       {
         path: str("REST path without host, e.g. repos/OWNER/REPO/pulls/1/reviews.", {
           pattern: "^/?[A-Za-z0-9_.\\-/]{1,300}$",
         }),
         query: dict("Query parameters."),
+        jq: str(
+          "Optional jq filter expression passed to gh api --jq to select fields (e.g. '{tag_name, target_commitish, html_url}').",
+          { minLength: 1, maxLength: 500 },
+        ),
         paginate: bool("Fetch all pages.", false),
       },
       ["path"],
@@ -1296,7 +1857,7 @@ const tools = [
       const match = a.path.replace(/^\/+/, "").match(/^repos\/([^/]+)\//i);
       return match?.[1] ? checkOwner(match[1], pcfg) : undefined;
     },
-    run: (a, { cli }) => {
+    run: async (a, { cli }) => {
       if (a.path.includes("..")) throw new ToolError("path must not contain '..'");
       if (SECRET_API_PATHS.test(a.path)) {
         throw new ToolError(
@@ -1306,7 +1867,17 @@ const tools = [
       const args = ["api", "-X", "GET", a.path.replace(/^\//, "")];
       for (const [k, v] of Object.entries(a.query ?? {})) args.push("-f", `${k}=${v}`);
       if (a.paginate) args.push("--paginate");
-      return cli(args);
+      if (a.jq !== undefined) {
+        if (/[\r\n\0]/.test(a.jq)) {
+          throw new ToolError("jq filter must be a single-line expression.");
+        }
+        if (/(?<![.\w])env\b|\$ENV\b/.test(a.jq)) {
+          throw new ToolError("jq filter must not access environment variables.");
+        }
+        args.push("--jq", a.jq);
+      }
+      const res = await cli(args);
+      return boundApiGetResponse(res);
     },
   }),
   tool({
@@ -1396,7 +1967,50 @@ const tools = [
       args.push(`--head=${a.head}`);
       if (a.base) args.push(`--base=${a.base}`);
       if (a.draft) args.push("--draft");
-      const url = (await cli(args, { parse: "text" })).trim();
+      let url: string;
+      try {
+        url = (await cli(args, { parse: "text" })).trim();
+      } catch (err) {
+        if (!isPrAlreadyExistsError(err)) throw err;
+        const baseBranch =
+          a.base ??
+          (await cli<{ default_branch?: string }>(["api", `repos/${a.repo}`], { parse: "json" })
+            .then((info) => info.default_branch || "main")
+            .catch(() => "main"));
+        const existing = await queryOpenPrByHeadBase(cli, a.repo, a.head, baseBranch).catch(
+          () => undefined,
+        );
+        if (existing) {
+          const existingBody = existing.body.replace(/\r\n/g, "\n");
+          const nextBody = a.body.replace(/\r\n/g, "\n");
+          let updated = false;
+          if (a.head === "dev" && baseBranch === "main" && existingBody !== nextBody) {
+            await cli(["pr", "edit", String(existing.number), "-R", a.repo, "--body", a.body], {
+              parse: "text",
+            });
+            updated = true;
+          }
+          return {
+            url: existing.url,
+            repo: a.repo,
+            number: existing.number,
+            alreadyExists: true,
+            ...(updated ? { updated: true } : {}),
+            watchCommand: `ops github pr-wait ${a.repo}#${String(existing.number)}`,
+          };
+        }
+        const parsedFromErr = parseCreatedPr(errorMessage(err));
+        if (parsedFromErr.number > 0) {
+          return {
+            url: parsedFromErr.url,
+            repo: a.repo,
+            number: parsedFromErr.number,
+            alreadyExists: true,
+            watchCommand: `ops github pr-wait ${a.repo}#${String(parsedFromErr.number)}`,
+          };
+        }
+        throw err;
+      }
       const numMatch = /\/pull\/([0-9]+)$/.exec(url);
       if (!numMatch?.[1]) return { url, repo: a.repo };
       const prNumber = Number(numMatch[1]);
@@ -1932,13 +2546,37 @@ const tools = [
     },
     summarize: (a) =>
       `${a.owner ? `${a.owner}/` : ""}${a.name} (${a.visibility})${a.source ? ` from ${a.source}` : ""}`,
-    run: (a, { cli, provider }) => {
-      if (a.source) checkPath(a.source, provider?.scope.allowedRoots, "github");
-      const args = ["repo", "create", a.owner ? `${a.owner}/${a.name}` : a.name];
-      args.push(`--${a.visibility}`);
+    run: async (a, { cli, provider }) => {
+      if (a.source) {
+        checkPath(a.source, provider?.scope.allowedRoots, "github");
+        await validateSourceRepo(a.source);
+        if (a.owner) {
+          await ensureMatchingOrigin(`${a.owner}/${a.name}`, a.source);
+        }
+      }
+      const target = a.owner ? `${a.owner}/${a.name}` : a.name;
+      const args = ["repo", "create", target, `--${a.visibility}`];
       if (a.description) args.push(`--description=${a.description}`);
-      if (a.source) args.push(`--source=${a.source}`, "--remote=origin", "--push");
-      return cli(args, { parse: "text" });
+      const createdOutput = (await cli(args, { parse: "text" })).trim();
+      if (!a.source) return createdOutput;
+
+      const parsedSlug = parseGitHubRemote(createdOutput.split(/\r?\n/).pop() ?? "");
+      let repoSlug = parsedSlug ?? (a.owner ? `${a.owner}/${a.name}` : "");
+      if (!repoSlug) {
+        const me = await cli<{ login?: string }>(["api", "user"], { parse: "json" });
+        if (!me.login) {
+          throw new ToolError("Could not determine authenticated GitHub owner for push.");
+        }
+        repoSlug = `${me.login}/${a.name}`;
+      }
+      try {
+        await seedEmptyMain(repoSlug, a.source);
+      } catch (err) {
+        throw new ToolError(
+          `Created repository ${repoSlug}, but pushing initial main failed (${errorMessage(err)}). Resolve the git error and run github_repo_bootstrap with repo="${repoSlug}" and source to finish seeding.`,
+        );
+      }
+      return createdOutput || `https://github.com/${repoSlug}`;
     },
   }),
   tool({
@@ -2455,39 +3093,59 @@ const tools = [
     scope: ownerScope,
     summarize: (a) => `${a.repo}: create branch ${a.branch} from ${a.from}`,
     run: async (a, { cli }) => {
-      if (a.branch.includes("..") || a.branch.endsWith(".lock") || a.branch.endsWith("/")) {
+      const branch = assertValidBranchName(a.branch.trim());
+      if (branch.endsWith(".lock")) {
         throw new ToolError(`Invalid branch name "${a.branch}".`);
       }
-      if (a.from.includes("..")) {
+      const from = a.from.trim();
+      if (
+        !from ||
+        from.includes("..") ||
+        /^\/|\/$|\/\/|\s/.test(from) ||
+        from.toLowerCase().startsWith("refs/")
+      ) {
         throw new ToolError(`Invalid source ref "${a.from}".`);
       }
       const api = repoApi(a.repo, cli);
-      const existingSha = await api
-        .text(`git/ref/heads/${encodeURIComponent(a.branch)}`, ".object.sha")
-        .catch(() => "");
+      const existingSha = await readBranchRefSha(cli, a.repo, branch);
       if (existingSha) {
         return {
           created: false,
           alreadyExists: true,
           repo: a.repo,
-          branch: a.branch,
-          from: a.from,
+          branch,
+          from,
           sha: existingSha,
         };
       }
-      const sha = /^[0-9a-fA-F]{40}$/.test(a.from)
-        ? await api.text(`git/commits/${a.from}`, ".sha")
-        : await api.text(`git/ref/heads/${encodeURIComponent(a.from)}`, ".object.sha");
+      const sha = HEX_SHA_40_RE.test(from)
+        ? from.toLowerCase()
+        : await readBranchRefSha(cli, a.repo, from);
       if (!sha) {
-        throw new ToolError(`Source ref "${a.from}" was not found in ${a.repo}.`);
+        throw new ToolError(`Source ref "${from}" was not found in ${a.repo}.`);
       }
-      await api.post("git/refs", { ref: `refs/heads/${a.branch}`, sha });
+      try {
+        await api.post("git/refs", { ref: `refs/heads/${branch}`, sha });
+      } catch (err) {
+        if (/reference already exists/i.test(errorMessage(err))) {
+          const racedSha = (await readBranchRefSha(cli, a.repo, branch)) ?? sha;
+          return {
+            created: false,
+            alreadyExists: true,
+            repo: a.repo,
+            branch,
+            from,
+            sha: racedSha,
+          };
+        }
+        throw err;
+      }
       return {
         created: true,
         alreadyExists: false,
         repo: a.repo,
-        branch: a.branch,
-        from: a.from,
+        branch,
+        from,
         sha,
       };
     },

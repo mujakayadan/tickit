@@ -4,12 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "vitest";
+import { validate } from "../packages/core/schema.ts";
 import {
+  COMPACT_OBSERVATION_LIMIT,
+  DEFAULT_SEARCH_LIMIT,
   legacyJsonPath,
   loadGraph,
   memoryPath,
   queryGraph,
   remember,
+  search,
   searchDb,
   statusDb,
 } from "../plugins/ops-memory/graph.ts";
@@ -298,5 +302,182 @@ describe("ops-memory sqlite knowledge graph", () => {
       res.entities.map((e) => e.name),
       ["node-sqlite"],
     );
+  });
+
+  it("filters generic user/stopword tokens on multi-term profile queries and excludes unrelated user-* dumps", async () => {
+    remember({
+      entities: [
+        {
+          name: "ui-theme-preference",
+          type: "preference",
+          scope: "user",
+          observations: ["User prefers dark theme across editors"],
+        },
+        {
+          name: "user-password-manager",
+          type: "tool",
+          scope: "user",
+          observations: ["User stores vault items in Bitwarden CLI"],
+        },
+        {
+          name: "lease-review-2026",
+          type: "matter",
+          scope: "user",
+          observations: ["User reviewed commercial lease addendum"],
+        },
+        {
+          name: "user-traits",
+          type: "trait",
+          scope: "user",
+          observations: ["User prefers concise direct technical summaries"],
+        },
+        {
+          name: "alex-profile",
+          type: "person",
+          scope: "user",
+          observations: [
+            "Independent systems researcher",
+            "Affiliated with Example University Computer Science Lab",
+          ],
+        },
+        {
+          name: "example-labs",
+          type: "organization",
+          scope: "user",
+          observations: ["Early-stage developer tools startup co-founded in 2025"],
+        },
+      ],
+      relations: [{ from: "alex-profile", to: "example-labs", type: "co-founded" }],
+    });
+
+    const searchTool = memory.tools.find((t) => t.name === "memory_search");
+    assert.ok(searchTool?.input);
+    const validated = validate(searchTool.input, {
+      scope: "user",
+      query: "user affiliation university startup independent researcher",
+    });
+    assert.deepEqual(validated.errors, []);
+
+    const res = (await searchTool.run(validated.value as never, {} as never)) as ReturnType<
+      typeof searchDb
+    >;
+    assert.deepEqual(
+      res.entities.map((e) => e.name),
+      ["alex-profile", "example-labs"],
+    );
+    assert.ok(!res.entities.some((e) => e.name === "ui-theme-preference"));
+    assert.ok(!res.entities.some((e) => e.name === "user-password-manager"));
+    assert.ok(!res.entities.some((e) => e.name === "lease-review-2026"));
+
+    // In-memory search helper applies the same informative-term filtering.
+    const inMemory = search(
+      loadGraph(),
+      "user affiliation university startup independent researcher",
+      { scope: "user" },
+    );
+    assert.deepEqual(
+      inMemory.entities.map((e) => e.name),
+      ["alex-profile", "example-labs"],
+    );
+  });
+
+  it("falls back gracefully on single-word and generic-only queries", () => {
+    remember({
+      entities: [
+        {
+          name: "user-password-manager",
+          type: "tool",
+          scope: "user",
+          observations: ["Uses Bitwarden CLI"],
+        },
+        {
+          name: "ui-theme-preference",
+          type: "preference",
+          scope: "user",
+          observations: ["Dark mode enabled"],
+        },
+      ],
+    });
+
+    const singleGeneric = searchDb("user", { scope: "user" });
+    assert.deepEqual(
+      singleGeneric.entities.map((e) => e.name),
+      ["user-password-manager"],
+    );
+
+    const phraseGeneric = searchDb("the user", { scope: "user" });
+    assert.deepEqual(
+      phraseGeneric.entities.map((e) => e.name),
+      ["user-password-manager"],
+    );
+
+    const singleSpecific = searchDb("Bitwarden", { scope: "user" });
+    assert.deepEqual(
+      singleSpecific.entities.map((e) => e.name),
+      ["user-password-manager"],
+    );
+  });
+
+  it("enforces compact default limit and caps per-entity observation previews", async () => {
+    const manyObservations = Array.from({ length: 20 }, (_, i) =>
+      i === 3
+        ? "Affiliated with Example University Robotics Institute"
+        : `Historical background note number ${i + 1}`,
+    );
+    remember({
+      entities: Array.from({ length: 16 }, (_, idx) => ({
+        name: `profile-item-${String(idx + 1).padStart(2, "0")}`,
+        type: "person",
+        scope: "user",
+        observations:
+          idx === 0
+            ? manyObservations
+            : [`Researcher profile entry ${idx + 1} at Example University`],
+      })),
+    });
+
+    const searchTool = memory.tools.find((t) => t.name === "memory_search");
+    assert.ok(searchTool?.input);
+
+    // Default limit (10) and compact (true) bound both entity count and per-entity observations.
+    const defaultValidated = validate(searchTool.input, {
+      scope: "user",
+      query: "university",
+    });
+    assert.deepEqual(defaultValidated.errors, []);
+    const compactRes = (await searchTool.run(
+      defaultValidated.value as never,
+      {} as never,
+    )) as ReturnType<typeof searchDb>;
+    assert.equal(compactRes.entities.length, DEFAULT_SEARCH_LIMIT);
+    assert.equal(compactRes.totalMatches, 16);
+
+    const heavy = compactRes.entities.find((e) => e.name === "profile-item-01");
+    assert.ok(heavy);
+    assert.equal(heavy.observations.length, COMPACT_OBSERVATION_LIMIT);
+    assert.equal(heavy.totalObservations, 20);
+    assert.ok(
+      heavy.observations.some((o) =>
+        o.text.includes("Affiliated with Example University Robotics Institute"),
+      ),
+      "compact preview must retain the query-matching observation",
+    );
+
+    // Explicit compact=false and higher limit return full observations and more entities.
+    const fullValidated = validate(searchTool.input, {
+      scope: "user",
+      query: "university",
+      limit: 20,
+      compact: false,
+    });
+    assert.deepEqual(fullValidated.errors, []);
+    const fullRes = (await searchTool.run(fullValidated.value as never, {} as never)) as ReturnType<
+      typeof searchDb
+    >;
+    assert.equal(fullRes.entities.length, 16);
+    assert.equal(fullRes.totalMatches, undefined);
+    const fullHeavy = fullRes.entities.find((e) => e.name === "profile-item-01");
+    assert.equal(fullHeavy?.observations.length, 20);
+    assert.equal(fullHeavy?.totalObservations, undefined);
   });
 });

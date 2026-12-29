@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "vitest";
 import {
+  applyPortfolioQuery,
   callYarbaMcpTool,
   createCoverLetter,
   createResume,
@@ -14,6 +15,7 @@ import {
   listApplications,
   listResumes,
   listResumeTemplates,
+  type PortfolioSummaryContent,
   parsePortfolio,
   readTokenFromEnvFile,
   resolveYarbaEndpoint,
@@ -23,6 +25,7 @@ import {
   yarbaStatus,
   yarbaTokenPath,
 } from "../plugins/ops-yarba/client.ts";
+import { render } from "../plugins/ops-yarba/lib/core/mcp-server.ts";
 import yarba from "../plugins/ops-yarba/provider.ts";
 
 const TOKEN = "yarba-pat-secret-token-value";
@@ -815,5 +818,135 @@ describe("yarba provider catalog", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("filters yarba_portfolio by section / sections and projects compact summaryOnly metadata below 60,000 chars (RPT-0095)", async () => {
+    const rawLargePortfolio = {
+      personal_information: {
+        full_name: "Ada Lovelace",
+        email: "ada@example.com",
+      },
+      life_story: "A".repeat(3_500),
+      sections: [
+        {
+          id: "career_summary",
+          type: "summary",
+          title: "Career Summary",
+          text: "B".repeat(3_500),
+        },
+        {
+          id: "core_skills",
+          type: "grouped_tags",
+          title: "Technical Skills",
+          groups: [
+            { label: "Languages", tags: ["TypeScript", "Rust", "Python"] },
+            { label: "Platforms", tags: ["Linux", "Kubernetes"] },
+          ],
+        },
+        {
+          id: "work_experience",
+          type: "timeline",
+          title: "Work Experience",
+          entries: [
+            {
+              id: "exp-1",
+              title: "Principal Engineer",
+              subtitle: "Analytical Labs",
+              description: "C".repeat(2_000),
+              bullets: ["D".repeat(450), "E".repeat(450)],
+            },
+            {
+              id: "exp-2",
+              title: "Staff Engineer",
+              subtitle: "Babbage Systems",
+              description: "F".repeat(2_000),
+              bullets: ["G".repeat(450)],
+            },
+          ],
+        },
+        ...Array.from({ length: 30 }, (_, sIdx) => ({
+          id: `archive_${sIdx}`,
+          type: "timeline",
+          title: `Project Archive ${sIdx}`,
+          entries: Array.from({ length: 25 }, (__, eIdx) => ({
+            id: `proj-${sIdx}-${eIdx}`,
+            title: `System Architecture Initiative ${sIdx}.${eIdx}`,
+            subtitle: "Distributed Runtime Group",
+            description: "X".repeat(1_500),
+            bullets: ["Y".repeat(450), "Z".repeat(450)],
+          })),
+        })),
+      ],
+    };
+
+    const parsed = parsePortfolio(rawLargePortfolio);
+    assert.ok(
+      JSON.stringify(parsed, null, 2).length > 60_000,
+      "fixture must exceed 60k chars unfiltered",
+    );
+
+    // Case-insensitive substring filter on `section`
+    const singleFiltered = applyPortfolioQuery(parsed, { section: "WORK EXP" });
+    assert.equal(singleFiltered.sections.length, 1);
+    assert.equal(singleFiltered.sections[0]?.id, "work_experience");
+    assert.ok(render(singleFiltered, 60_000).length < 60_000);
+    assert.equal(render(singleFiltered, 60_000).includes("[truncated"), false);
+
+    // Multiple `sections` filters matching id/key and title
+    const multiFiltered = applyPortfolioQuery(parsed, {
+      sections: ["core_skills", "career summary"],
+    });
+    assert.deepEqual(
+      multiFiltered.sections.map((s) => s.id),
+      ["career_summary", "core_skills"],
+    );
+
+    // `summaryOnly: true` strips full text, descriptions, bullets, tag arrays, and lifeStory body
+    const summaryView = applyPortfolioQuery(parsed, {
+      summaryOnly: true,
+    }) as PortfolioSummaryContent;
+    assert.equal(summaryView.summaryOnly, true);
+    assert.equal(summaryView.lifeStory, null);
+    assert.equal(summaryView.hasLifeStory, true);
+    assert.equal(summaryView.totalSections, 33);
+    assert.equal(summaryView.sections[0]?.key, "career_summary");
+    assert.equal(summaryView.sections[0]?.itemCount, 0);
+    assert.equal("text" in (summaryView.sections[0] ?? {}), false);
+    assert.equal(summaryView.sections[1]?.itemCount, 2);
+    assert.deepEqual(summaryView.sections[1]?.items, [
+      { title: "Languages" },
+      { title: "Platforms" },
+    ]);
+    assert.equal(summaryView.sections[2]?.itemCount, 2);
+    assert.deepEqual(summaryView.sections[2]?.items, [
+      { id: "exp-1", title: "Principal Engineer" },
+      { id: "exp-2", title: "Staff Engineer" },
+    ]);
+    // Archive sections with 25 entries report itemCount: 25 while capping preview items at 10
+    assert.equal(summaryView.sections[3]?.itemCount, 25);
+    assert.equal(summaryView.sections[3]?.items.length, 10);
+    assert.equal(summaryView.sections[3]?.itemsTruncated, true);
+
+    const renderedSummary = render(summaryView, 60_000);
+    assert.ok(renderedSummary.length < 60_000);
+    assert.equal(renderedSummary.includes("[truncated"), false);
+    assert.equal(renderedSummary.includes("XXXX"), false);
+    assert.equal(renderedSummary.includes("YYYY"), false);
+
+    // End-to-end getPortfolio with combined section + summaryOnly
+    await withTempOpsHome(async (home) => {
+      const env = { OPS_HOME: home, YARBA_AGENT_TOKEN: TOKEN };
+      const combined = (await getPortfolio({
+        env,
+        section: "experience",
+        summaryOnly: true,
+        fetchImpl: async () => rpcToolResult(rawLargePortfolio),
+      })) as PortfolioSummaryContent;
+      assert.equal(combined.summaryOnly, true);
+      assert.equal(combined.totalSections, 33);
+      assert.equal(combined.sections.length, 1);
+      assert.equal(combined.sections[0]?.id, "work_experience");
+      assert.equal(combined.sections[0]?.itemCount, 2);
+    });
   });
 });

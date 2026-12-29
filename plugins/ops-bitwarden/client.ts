@@ -85,6 +85,7 @@ export interface SanitizedStatus {
   userEmail: string | null;
   userId: string | null;
   sessionConfigured: boolean;
+  remediation?: string;
 }
 
 export interface SanitizedFolder {
@@ -260,11 +261,17 @@ export function hasSessionEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   return resolveBitwardenSession(env).session !== null;
 }
 
+export const BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION =
+  "Ask the user directly in-flow to run `ops bitwarden unlock` in their terminal (writes `~/.ops/bitwarden.session` at mode 0600 and takes effect live on the very next tool call with zero restart — do not abandon the task or ask for credentials in chat), then retry once they confirm.";
+
+export const BITWARDEN_IN_FLOW_LOGIN_REMEDIATION =
+  "Ask the user directly in-flow to run `bw login` and `ops bitwarden unlock` in their terminal (`~/.ops/bitwarden.session` at mode 0600 takes effect live on the very next tool call with zero restart — do not abandon the task or ask for credentials in chat), then retry once they confirm.";
+
 /** Require a live Bitwarden session from ~/.ops/bitwarden.session or BW_SESSION; never accepts session tokens via MCP args. */
 export function assertSessionEnv(env: NodeJS.ProcessEnv = process.env): void {
   if (!hasSessionEnv(env)) {
     throw new ToolError(
-      "Missing BW_SESSION in host environment or ~/.ops/bitwarden.session. Run `ops bitwarden unlock` in your terminal (or `bw unlock --raw` and export BW_SESSION); `ops bitwarden unlock` takes effect immediately with no restart needed.",
+      `Missing BW_SESSION in host environment or ~/.ops/bitwarden.session. ${BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION} (Alternative: \`bw unlock --raw\` and export BW_SESSION.)`,
     );
   }
 }
@@ -272,15 +279,13 @@ export function assertSessionEnv(env: NodeJS.ProcessEnv = process.env): void {
 function normalizeBwError(err: unknown): ToolError {
   const rawMessage = err instanceof Error ? err.message : String(err);
   const safe = redact(rawMessage);
-  if (/vault is locked/i.test(safe)) {
+  if (/vault is locked|session key is invalid/i.test(safe)) {
     return new ToolError(
-      "Bitwarden vault is locked (missing or expired BW_SESSION). Run `ops bitwarden unlock` in your terminal (takes effect immediately, no restart needed).",
+      `Bitwarden vault is locked (missing or expired BW_SESSION). ${BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION}`,
     );
   }
-  if (/not logged in/i.test(safe)) {
-    return new ToolError(
-      "Bitwarden CLI is not logged in. Run `bw login` in your terminal, then `ops bitwarden unlock`.",
-    );
+  if (/not logged in|unauthenticated/i.test(safe)) {
+    return new ToolError(`Bitwarden CLI is not logged in. ${BITWARDEN_IN_FLOW_LOGIN_REMEDIATION}`);
   }
   if (/more than one result/i.test(safe)) {
     return new ToolError(
@@ -339,14 +344,23 @@ export function sanitizeStatus(
   env: NodeJS.ProcessEnv = process.env,
 ): SanitizedStatus {
   const status = typeof raw.status === "string" && raw.status ? raw.status : "unknown";
+  const unlocked = status === "unlocked";
+  const sessionConfigured = hasSessionEnv(env);
+  const remediation =
+    status === "unauthenticated"
+      ? BITWARDEN_IN_FLOW_LOGIN_REMEDIATION
+      : !unlocked || !sessionConfigured
+        ? BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION
+        : undefined;
   return {
     status,
-    unlocked: status === "unlocked",
+    unlocked,
     serverUrl: raw.serverUrl ?? null,
     lastSync: raw.lastSync ?? null,
     userEmail: raw.userEmail ?? null,
     userId: raw.userId ?? null,
-    sessionConfigured: hasSessionEnv(env),
+    sessionConfigured,
+    ...(remediation ? { remediation } : {}),
   };
 }
 
@@ -428,13 +442,11 @@ export async function getWhoami(
 }> {
   const st = await getVaultStatus(cli, env);
   if (st.status === "unauthenticated") {
-    throw new ToolError(
-      "Bitwarden CLI is not logged in. Run `bw login` in your terminal, then `ops bitwarden unlock`.",
-    );
+    throw new ToolError(`Bitwarden CLI is not logged in. ${BITWARDEN_IN_FLOW_LOGIN_REMEDIATION}`);
   }
   if (!st.unlocked || !st.sessionConfigured) {
     throw new ToolError(
-      "Bitwarden vault is locked or BW_SESSION is missing. Run `ops bitwarden unlock` in your terminal (takes effect immediately, no restart needed).",
+      `Bitwarden vault is locked or BW_SESSION is missing. ${BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION}`,
     );
   }
   return {

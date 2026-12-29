@@ -156,7 +156,7 @@ export function userMemoryDigest(entities: Entity[] = loadUserEntities()): strin
     used += block.length + 1;
   }
   lines.push(
-    "Update outdated facts with `memory_forget` then `memory_remember` (approval required). For project work, call `memory_search` with scope `project:<owner>/<repo>`.",
+    'Before asking the user to re-enter profile fields on forms or applications (name, affiliation, role, location/country, preferences), check `memory_search` (`scope: "user"`) or `memory_open`. Update outdated facts with `memory_remember` (`conflictKey`) or `memory_forget` (approval required). For project work, call `memory_search` with scope `project:<owner>/<repo>`.',
   );
   return lines.join("\n");
 }
