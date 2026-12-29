@@ -57,7 +57,7 @@ Install any combination of `ops-security`, `ops-performance`, `ops-standards`, a
 |---|---|---|---|
 | Security | `ops-security` | code and infrastructure files | string-built SQL or shell commands, `eval`, raw HTML sinks, hardcoded secrets, disabled TLS, weak crypto, unsafe deserialization, CORS `*`, workflow script injection, permissive containers |
 | Performance | `ops-performance` | code (excludes tests) | queries or `await` inside loops, `forEach(async`, sync I/O, `SELECT *`, unbounded queries, nested scans, JSON clones |
-| Standards | `ops-standards` | code, infrastructure, and docs (excludes changelogs) | history narration, commented-out code, `legacy`/`V1`/`@deprecated` duplicates, TODO markers, unreasoned suppressions, debug leftovers, personal paths |
+| Standards | `ops-standards` | code, infrastructure, and docs (excludes changelogs) | simplicity, including multi-version runtime lists in CI, history narration, commented-out code, `legacy`/`V1`/`@deprecated` duplicates, TODO markers, unreasoned suppressions, debug leftovers, personal paths |
 | Docs | `ops-docs` | code, infrastructure, and docs (excludes tests and changelogs) | stale identifier references, broken relative links, missing backticked repo paths |
 
 1. **Track edits:** `afterFileEdit` hooks record changed files and static hints into a shared per-conversation log in `~/.ops/review/` (pruned after 7 days).

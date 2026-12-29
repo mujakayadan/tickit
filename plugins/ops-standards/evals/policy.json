@@ -102,5 +102,36 @@
     "match": {
       "followupMessage": "^$"
     }
+  },
+  {
+    "name": "record a CI runtime matrix",
+    "event": "afterFileEdit",
+    "input": {
+      "conversationId": "std-matrix",
+      "workspaceRoots": [
+        "${TMP}"
+      ],
+      "filePath": "${TMP}/.github/workflows/ci.yml",
+      "edits": [
+        {
+          "oldString": "",
+          "newString": "strategy:\n  matrix:\n    python: [\"3.13\", \"3.14\"]"
+        }
+      ]
+    },
+    "expect": {}
+  },
+  {
+    "name": "request a simplicity review for the runtime matrix",
+    "event": "stop",
+    "input": {
+      "conversationId": "std-matrix",
+      "status": "completed",
+      "loopCount": 0
+    },
+    "expect": {},
+    "match": {
+      "followupMessage": "simplicity[\\s\\S]*standards/runtime-matrix"
+    }
   }
 ]

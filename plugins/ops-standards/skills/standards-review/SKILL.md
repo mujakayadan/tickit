@@ -1,6 +1,6 @@
 ---
 name: standards-review
-description: Review changed code and docs against the clean-code standard (current state only, no history narration, no backward-compatibility shims, legacy, dead or commented-out code, no personal or machine-specific values, clean names and structure) and fix what violates it. Use when the ops-standards hook requests a review, before merging, or when asked to clean up code or docs.
+description: Review changed code and docs against the clean-code standard (simplicity, current state only, no history narration, no backward-compatibility shims, legacy, dead or commented-out code, no personal or machine-specific values, clean names and structure) and fix what violates it. Use when the ops-standards hook requests a review, before merging, or when asked to clean up code or docs.
 ---
 
 # Standards review
@@ -10,7 +10,7 @@ Review the **changes**: the files and hints in the request, or `git diff` (plus 
 ## Method
 
 1. **Read the diff and each changed file in full**, plus the callers of anything renamed or removed (`rg` for the old name).
-2. **Walk the checklist** below.
+2. **Walk the checklist** below. For each simplicity finding, name the unnecessary complexity and the smallest alternative that preserves required behavior. When the support contract is unclear, ask before narrowing it.
 3. **Triage static hints.** Each one is a heuristic. Confirm it or dismiss it with a reason; for example, "deprecated" may quote an external API's own status.
 4. **Fix in place.** Standards fixes are behavior-preserving by nature:
    - rewrite history narration as a present-tense description, or delete it;
@@ -25,6 +25,7 @@ Review the **changes**: the files and hints in the request, or `git diff` (plus 
 
 | Area | Look for |
 | --- | --- |
+| Simplicity | What current requirement justifies each extra dependency, layer, option, runtime version or CI job? Compare CI with the deployment image and documented support policy. For a single-runtime app, prefer one version. When multiple versions are supported, keep compatibility tests and run version-independent checks once. |
 | History | Comments, docs, rules, skills, notes or commit-style prose in files that say what changed, what it used to be, corrections or "now" narration. Docs that describe migrations or old behavior. |
 | Compatibility | Aliases for old names, re-exports kept "for compatibility", optional parameters that only serve old callers, fallbacks that read old config keys or file formats, `legacy`/`old`/`v1` duplicates, `@deprecated` code the repo itself still owns |
 | Dead code | Unused exports, functions, parameters, options, branches, feature flags, files, assets, config entries or dependencies; commented-out code; unreachable code after a refactor |
