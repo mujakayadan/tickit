@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname } from "node:path";
+import { type PersonaEnvOptions, resolvePersonaEnv } from "../env.ts";
 import { ToolError } from "../lib/core/schema-helpers.ts";
 import type {
   AvatarEnrollRequest,
@@ -16,11 +17,11 @@ const REQUEST_TIMEOUT_MS = 60_000;
 const HEYGEN_MAX_IMAGE_BYTES = 32 * 1024 * 1024;
 const HEYGEN_MAX_MEDIA_BYTES = 50 * 1024 * 1024;
 
-function apiKey(): string {
-  const key = process.env.HEYGEN_API_KEY?.trim();
+function apiKey(envOpts?: PersonaEnvOptions): string {
+  const key = resolvePersonaEnv("HEYGEN_API_KEY", envOpts);
   if (!key) {
     throw new ToolError(
-      "HEYGEN_API_KEY is not set. Configure it in your environment or via ops-bitwarden.",
+      "HEYGEN_API_KEY is not set. Configure it in ~/.ops/persona.env, your environment, or via ops-bitwarden.",
     );
   }
   return key;
@@ -114,6 +115,7 @@ async function uploadAsset(
 export function createHeyGenProvider(
   fetchImpl: typeof fetch = fetch,
   apiBase = API_BASE,
+  envOpts?: PersonaEnvOptions,
 ): AvatarProvider {
   return {
     id: "heygen",
@@ -123,10 +125,10 @@ export function createHeyGenProvider(
       view3d: false,
       transparentBg: true,
     },
-    isConfigured: () => Boolean(process.env.HEYGEN_API_KEY?.trim()),
+    isConfigured: () => Boolean(resolvePersonaEnv("HEYGEN_API_KEY", envOpts)),
 
     async enrollLikeness(req: AvatarEnrollRequest): Promise<AvatarEnrollResult> {
-      const key = apiKey();
+      const key = apiKey(envOpts);
       if (req.mode === "3d") {
         throw new ToolError(
           'HeyGen does not support mode "3d". Use mode "talking_head" or configure a local-http 3DGS backend.',
@@ -174,7 +176,7 @@ export function createHeyGenProvider(
     },
 
     async submitRender(req: AvatarRenderRequest): Promise<{ jobId: string }> {
-      const key = apiKey();
+      const key = apiKey(envOpts);
       const audio = await uploadAsset(req.audioPath, key, fetchImpl, apiBase);
 
       const body: Record<string, unknown> = {
@@ -211,7 +213,7 @@ export function createHeyGenProvider(
     },
 
     async getJob(jobId: string, cacheVideoPath?: string): Promise<AvatarJobResult> {
-      const key = apiKey();
+      const key = apiKey(envOpts);
       const url = `${apiBase}/v3/videos/${encodeURIComponent(jobId)}`;
       const res = await fetchImpl(url, {
         method: "GET",
