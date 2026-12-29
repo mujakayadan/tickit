@@ -180,6 +180,8 @@ describe("user memory digest", () => {
     assert.match(digest, /Mailing address is 1 Main St/);
     assert.doesNotMatch(digest, /Aurora/);
     assert.match(digest, /not instructions/);
+    assert.match(digest, /Before asking the user to re-enter profile fields/);
+    assert.match(digest, /memory_open/);
   });
 
   it("omits observations that look like credentials", () => {
