@@ -24,6 +24,18 @@
     }
   },
   {
+    "name": "portfolio filtered summary is a read",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-yarba-read",
+      "mcpTool": "yarba_portfolio",
+      "toolInput": "{\"section\":\"experience\",\"summaryOnly\":true}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
     "name": "resume list is a read",
     "event": "beforeMcp",
     "input": {

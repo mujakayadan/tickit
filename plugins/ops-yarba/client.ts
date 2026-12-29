@@ -104,6 +104,37 @@ export interface PortfolioContent {
   truncated: boolean;
 }
 
+export interface PortfolioQueryOptions {
+  section?: string | undefined;
+  sections?: string[] | undefined;
+  summaryOnly?: boolean | undefined;
+}
+
+export interface PortfolioSummaryItem {
+  id?: string | undefined;
+  title?: string | undefined;
+}
+
+export interface PortfolioSectionSummary {
+  id?: string | undefined;
+  key?: string | undefined;
+  type: string;
+  title?: string | undefined;
+  itemCount: number;
+  items: PortfolioSummaryItem[];
+  itemsTruncated?: boolean | undefined;
+}
+
+export interface PortfolioSummaryContent {
+  personalInformation: PortfolioPersonalInfo;
+  lifeStory: null;
+  hasLifeStory: boolean;
+  summaryOnly: true;
+  totalSections: number;
+  sections: PortfolioSectionSummary[];
+  truncated: boolean;
+}
+
 export interface PortfolioUpdateResult extends PortfolioContent {
   updatedAt: string | null;
 }
@@ -802,8 +833,151 @@ function stripOptionalBase64(data: unknown, keepBase64: boolean): unknown {
   return sanitizeMcpValue(copy);
 }
 
+const PORTFOLIO_SUMMARY_ITEM_LIMIT = 10;
+const PORTFOLIO_SUMMARY_TITLE_MAX = 100;
+
+function sectionMatchesFilters(section: PortfolioSection, filters: readonly string[]): boolean {
+  if (filters.length === 0) return true;
+  const candidates = [
+    section.id,
+    section.key,
+    section.slug,
+    section.title,
+    section.name,
+    section.type,
+    section.layout,
+  ]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.toLowerCase());
+  return filters.some((needle) => candidates.some((candidate) => candidate.includes(needle)));
+}
+
+function firstCompactText(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = record[key];
+    if (typeof val === "string" && val.trim()) {
+      return cleanString(val, PORTFOLIO_SUMMARY_TITLE_MAX);
+    }
+  }
+  return undefined;
+}
+
+function summarizeSectionItem(raw: unknown): PortfolioSummaryItem | null {
+  if (typeof raw === "string") {
+    const title = cleanString(raw, PORTFOLIO_SUMMARY_TITLE_MAX);
+    return title ? { title } : null;
+  }
+  if (!isRecord(raw)) return null;
+  const id = firstCompactText(raw, ["id", "_id", "key", "slug"]);
+  const title = firstCompactText(raw, [
+    "title",
+    "label",
+    "category",
+    "name",
+    "role",
+    "degree",
+    "heading",
+  ]);
+  if (!id && !title) return null;
+  return {
+    ...(id ? { id } : {}),
+    ...(title ? { title } : {}),
+  };
+}
+
+function summarizePortfolioSection(section: PortfolioSection): PortfolioSectionSummary {
+  const rawList = Array.isArray(section.entries)
+    ? section.entries
+    : Array.isArray(section.items)
+      ? section.items
+      : Array.isArray(section.groups)
+        ? section.groups
+        : Array.isArray(section.bullets)
+          ? section.bullets
+          : [];
+  const itemCount = rawList.length;
+  const items: PortfolioSummaryItem[] = [];
+  for (const raw of rawList.slice(0, PORTFOLIO_SUMMARY_ITEM_LIMIT)) {
+    const compact = summarizeSectionItem(raw);
+    if (compact) items.push(compact);
+  }
+  const id = typeof section.id === "string" && section.id ? section.id : undefined;
+  const key = typeof section.key === "string" && section.key ? section.key : id;
+  const title = typeof section.title === "string" && section.title ? section.title : undefined;
+  return {
+    ...(id ? { id } : {}),
+    ...(key ? { key } : {}),
+    type: section.type,
+    ...(title ? { title } : {}),
+    itemCount,
+    items,
+    ...(rawList.length > PORTFOLIO_SUMMARY_ITEM_LIMIT ? { itemsTruncated: true } : {}),
+  };
+}
+
+/** Apply optional `section` / `sections` filters and `summaryOnly` projection to a parsed portfolio. */
+export function applyPortfolioQuery(
+  portfolio: PortfolioContent,
+  query: PortfolioQueryOptions = {},
+): PortfolioContent | PortfolioSummaryContent {
+  const rawFilters: string[] = [];
+  if (query.section !== undefined) rawFilters.push(query.section);
+  if (query.sections !== undefined) rawFilters.push(...query.sections);
+  const filters = rawFilters.map((f) => f.trim().toLowerCase()).filter((f) => f.length > 0);
+
+  const matchedSections =
+    filters.length > 0
+      ? portfolio.sections.filter((section) => sectionMatchesFilters(section, filters))
+      : portfolio.sections;
+
+  if (query.summaryOnly) {
+    return {
+      personalInformation: portfolio.personalInformation,
+      lifeStory: null,
+      hasLifeStory: portfolio.lifeStory !== null,
+      summaryOnly: true,
+      totalSections: portfolio.sections.length,
+      sections: matchedSections.map(summarizePortfolioSection),
+      truncated:
+        portfolio.truncated ||
+        matchedSections.some((s) => {
+          const listLen = Array.isArray(s.entries)
+            ? s.entries.length
+            : Array.isArray(s.items)
+              ? s.items.length
+              : Array.isArray(s.groups)
+                ? s.groups.length
+                : Array.isArray(s.bullets)
+                  ? s.bullets.length
+                  : 0;
+          return listLen > PORTFOLIO_SUMMARY_ITEM_LIMIT;
+        }),
+    };
+  }
+
+  if (filters.length === 0) {
+    return portfolio;
+  }
+
+  return {
+    personalInformation: portfolio.personalInformation,
+    lifeStory: portfolio.lifeStory,
+    sections: matchedSections,
+    truncated: portfolio.truncated,
+  };
+}
+
 /** Read the published YARBA portfolio via `get_portfolio`. */
-export async function getPortfolio(options: CallYarbaOptions = {}): Promise<PortfolioContent> {
+export async function getPortfolio(options?: CallYarbaOptions): Promise<PortfolioContent>;
+export async function getPortfolio(
+  options: CallYarbaOptions & PortfolioQueryOptions,
+): Promise<PortfolioContent | PortfolioSummaryContent>;
+export async function getPortfolio(
+  options: CallYarbaOptions & PortfolioQueryOptions = {},
+): Promise<PortfolioContent | PortfolioSummaryContent> {
   const raw = await callYarbaMcpTool<unknown>(
     "get_portfolio",
     {},
@@ -812,7 +986,12 @@ export async function getPortfolio(options: CallYarbaOptions = {}): Promise<Port
       timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS,
     },
   );
-  return parsePortfolio(raw);
+  const parsed = parsePortfolio(raw);
+  return applyPortfolioQuery(parsed, {
+    section: options.section,
+    sections: options.sections,
+    summaryOnly: options.summaryOnly,
+  });
 }
 
 function mapPersonalInfoPatch(patch: PortfolioPersonalInfoPatch): Record<string, unknown> {
