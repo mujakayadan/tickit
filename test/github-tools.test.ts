@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "vitest";
 import { deepMerge, loadConfig } from "../packages/core/config.ts";
-import { callTool, toolsForTier } from "../packages/core/mcp-server.ts";
+import { callTool, render, toolsForTier } from "../packages/core/mcp-server.ts";
 import type { Cli, ToolContext } from "../packages/core/types.ts";
 import github, {
+  boundApiGetResponse,
   buildWorkflowDispatchArgs,
+  ensurePromotePr,
   filterAndFormatRepos,
   hasPromotionBranches,
   mergeMethodFor,
@@ -603,24 +609,32 @@ describe("github_pr_close", () => {
   });
 });
 
-describe("github_branch_create (RPT-0052)", () => {
-  it("creates a missing dev branch from main or commit SHA without changing protection, and is idempotent", async () => {
+describe("github_branch_create", () => {
+  it("creates a missing dev branch from main with CRLF-terminated gh output or direct 40-char SHA, and is idempotent", async () => {
     const tool = findTool("github_branch_create");
     const calls: Array<{ args: string[]; input?: string | undefined }> = [];
     let devExists = false;
     const mainSha = "a".repeat(40);
+    const directSha = "9a1d1668499c47d890ce10f9f37a65e763f97e8c";
     const cli = (async (args: string[], opts?: { input?: string }) => {
       calls.push({ args, input: opts?.input });
       const joined = args.join(" ");
       if (joined.includes("git/ref/heads/dev")) {
         if (!devExists) throw new Error("gh exited with code 1: 404 Not Found");
-        return mainSha;
+        return `${mainSha}\r\n`;
       }
-      if (joined.includes("git/ref/heads/main")) return mainSha;
-      if (joined.includes("git/commits/")) return "b".repeat(40);
+      if (
+        joined.includes("git/ref/heads/alice/feat/ direct") ||
+        joined.includes("git/ref/heads/alice/feat/sub")
+      ) {
+        throw new Error("gh exited with code 1: 404 Not Found");
+      }
+      if (joined.includes("git/ref/heads/main")) return `${mainSha}\r\n`;
       if (joined.includes("git/refs")) {
-        devExists = true;
-        return { ref: "refs/heads/dev", object: { sha: mainSha } };
+        const payload = JSON.parse(opts?.input ?? "{}") as { ref: string; sha: string };
+        assert.match(payload.sha, /^[0-9a-f]{40}$/);
+        if (payload.ref === "refs/heads/dev") devExists = true;
+        return { ref: payload.ref, object: { sha: payload.sha } };
       }
       throw new Error(`Unexpected gh args: ${joined}`);
     }) as unknown as Cli;
@@ -642,7 +656,7 @@ describe("github_branch_create (RPT-0052)", () => {
       sha: mainSha,
     });
 
-    // Idempotent when branch already exists
+    // Idempotent when branch already exists (trims trailing CRLF from existingSha)
     const existing = await tool.run({ repo: "acme/app", branch: "dev", from: "main" }, {
       cli,
     } as unknown as ToolContext);
@@ -655,6 +669,30 @@ describe("github_branch_create (RPT-0052)", () => {
       sha: mainSha,
     });
 
+    // Direct 40-char SHA (including uppercase hex) passes straight to POST git/refs as 40-char lowercase hex
+    calls.length = 0;
+    const fromSha = await tool.run(
+      { repo: "acme/app", branch: "alice/feat/sub", from: directSha.toUpperCase() },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(fromSha, {
+      created: true,
+      alreadyExists: false,
+      repo: "acme/app",
+      branch: "alice/feat/sub",
+      from: directSha.toUpperCase(),
+      sha: directSha,
+    });
+    assert.equal(
+      calls.some((c) => c.args.some((a) => a.includes("git/commits/"))),
+      false,
+    );
+    const shaPostCall = calls.find((c) => c.args.some((a) => a.includes("git/refs")));
+    assert.deepEqual(JSON.parse(shaPostCall?.input ?? "{}"), {
+      ref: "refs/heads/alice/feat/sub",
+      sha: directSha,
+    });
+
     // Rejects invalid branch names
     await assert.rejects(
       async () =>
@@ -663,5 +701,330 @@ describe("github_branch_create (RPT-0052)", () => {
         } as unknown as ToolContext),
       /Invalid branch name/,
     );
+  });
+});
+
+describe("github_run_failed_logs pre-start annotations fallback", () => {
+  it("falls back to workflow run check-suite check-runs and annotations on log not found or empty logs", async () => {
+    const tool = findTool("github_run_failed_logs");
+    const calls: string[][] = [];
+    let mode: "log-not-found" | "empty" = "log-not-found";
+
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "run" && args[1] === "view") {
+        if (mode === "log-not-found") {
+          throw new Error("gh exited with code 1: log not found: 161868476354");
+        }
+        return "   \n";
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/actions/runs/52336478672") {
+        return {
+          id: 52336478672,
+          name: "CI",
+          status: "completed",
+          conclusion: "failure",
+          html_url: "https://github.com/acme/app/actions/runs/52336478672",
+          check_suite_id: 777888,
+        };
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/check-suites/777888/check-runs") {
+        return {
+          total_count: 2,
+          check_runs: [
+            {
+              id: 161868476354,
+              name: "verify",
+              status: "completed",
+              conclusion: "failure",
+              output: { annotations_count: 1 },
+            },
+            {
+              id: 161868476355,
+              name: "skip-job",
+              status: "completed",
+              conclusion: "skipped",
+              output: { annotations_count: 0 },
+            },
+          ],
+        };
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/check-runs/161868476354/annotations") {
+        return [
+          {
+            path: ".github",
+            start_line: 1,
+            annotation_level: "failure",
+            message:
+              "The job was not started because recent account payments have failed or your spending limit needs to be increased.",
+          },
+        ];
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const out = (await tool.run(
+      { repo: "acme/app", runId: "52336478672", tailLines: 400, maxChars: 1000 },
+      { cli } as unknown as ToolContext,
+    )) as string;
+    assert.ok(out.length <= 1000);
+    assert.match(out, /No step logs available for workflow run 52336478672/);
+    assert.match(out, /Check run: verify \(conclusion: failure, status: completed\)/);
+    assert.match(out, /spending limit needs to be increased/);
+    assert.equal(
+      calls.some((c) => c[1]?.includes("161868476355/annotations")),
+      false,
+    );
+
+    mode = "empty";
+    calls.length = 0;
+    const emptyOut = (await tool.run(
+      {
+        repo: "acme/app",
+        runId: "52336478672",
+        jobId: "161868476354",
+        tailLines: 400,
+        maxChars: 1200,
+      },
+      { cli } as unknown as ToolContext,
+    )) as string;
+    assert.match(emptyOut, /spending limit needs to be increased/);
+  });
+});
+
+describe("github_api_get jq filter and bounded JSON compaction", () => {
+  it("passes optional jq filter to gh api and blocks env access", async () => {
+    const tool = findTool("github_api_get");
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      return { tag_name: "v1.4.0", target_commitish: "main" };
+    }) as unknown as Cli;
+
+    const projected = await tool.run(
+      {
+        path: "repos/acme/app/releases/latest",
+        jq: "{tag_name, target_commitish}",
+        paginate: false,
+      },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(projected, { tag_name: "v1.4.0", target_commitish: "main" });
+    assert.deepEqual(calls[0], [
+      "api",
+      "-X",
+      "GET",
+      "repos/acme/app/releases/latest",
+      "--jq",
+      "{tag_name, target_commitish}",
+    ]);
+
+    // Allows .env property access while blocking bare env / $ENV
+    await tool.run({ path: "repos/acme/app/contents/config", jq: ".env", paginate: false }, {
+      cli,
+    } as unknown as ToolContext);
+    await assert.rejects(
+      async () =>
+        tool.run({ path: "repos/acme/app", jq: "env.GH_TOKEN", paginate: false }, {
+          cli,
+        } as unknown as ToolContext),
+      /environment variables/,
+    );
+    await assert.rejects(
+      async () =>
+        tool.run({ path: "repos/acme/app", jq: "$ENV", paginate: false }, {
+          cli,
+        } as unknown as ToolContext),
+      /environment variables/,
+    );
+  });
+
+  it("compacts oversized release payloads and arrays into valid JSON under 55,000 chars", async () => {
+    const tool = findTool("github_api_get");
+    const hugeRelease = {
+      id: 901,
+      tag_name: "v0.9.0",
+      target_commitish: "abcdef1234567890abcdef1234567890abcdef12",
+      name: "v0.9.0",
+      draft: false,
+      prerelease: false,
+      html_url: "https://github.com/acme/tool/releases/tag/v0.9.0",
+      body: `## Changelog\n${"- Detailed release note entry with migration notes\n".repeat(1500)}`,
+      assets: Array.from({ length: 45 }, (_, i) => ({
+        id: 1000 + i,
+        name: `tool-target-${i}.tar.gz`,
+        size: 12_345_678,
+        browser_download_url: `https://github.com/acme/tool/releases/download/v0.9.0/tool-target-${i}.tar.gz`,
+        uploader: {
+          login: "github-actions[bot]",
+          id: 41898282,
+          node_id: "MDM6Qm90NDE4OTgyODI=",
+          avatar_url: "https://avatars.githubusercontent.com/in/15368?v=4",
+          followers_url: "https://api.github.com/users/github-actions%5Bbot%5D/followers",
+          following_url:
+            "https://api.github.com/users/github-actions%5Bbot%5D/following{/other_user}",
+          html_url: "https://github.com/apps/github-actions",
+          type: "Bot",
+        },
+      })),
+    };
+    assert.ok(JSON.stringify(hugeRelease, null, 2).length > 60_000);
+
+    const cli = (async () => hugeRelease) as unknown as Cli;
+    const result = await tool.run({ path: "repos/acme/tool/releases/latest", paginate: false }, {
+      cli,
+    } as unknown as ToolContext);
+    const rendered = render(result, 60_000);
+    assert.ok(rendered.length <= 55_000, `expected <= 55000 chars, got ${rendered.length}`);
+    const reparsed = JSON.parse(rendered) as Record<string, unknown>;
+    assert.equal(reparsed.tag_name, "v0.9.0");
+    assert.equal(reparsed.target_commitish, "abcdef1234567890abcdef1234567890abcdef12");
+    assert.equal(reparsed._truncated, true);
+    assert.match(String(reparsed.body), /truncated/);
+
+    const hugeArray = Array.from({ length: 120 }, (_, i) => ({
+      id: i + 1,
+      name: `release-${i + 1}`,
+      body: "x".repeat(900),
+    }));
+    const boundedArray = boundApiGetResponse(hugeArray, 10_000);
+    const arrayJson = JSON.stringify(boundedArray, null, 2);
+    assert.ok(arrayJson.length <= 10_000);
+    const parsedArray = JSON.parse(arrayJson) as {
+      items: unknown[];
+      truncated: boolean;
+      total: number;
+      shown: number;
+    };
+    assert.equal(parsedArray.truncated, true);
+    assert.equal(parsedArray.total, 120);
+    assert.equal(parsedArray.shown, parsedArray.items.length);
+    assert.ok(parsedArray.shown > 0 && parsedArray.shown < 120);
+  });
+});
+
+describe("release PR lookup vs create race recovery", () => {
+  it("recovers via REST pulls query in ensurePromotePr and github_pr_create when pr create reports already exists", async () => {
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "api" && args[1] === "repos/acme/app/compare/main...dev") {
+        return {
+          ahead_by: 1,
+          commits: [{ sha: "abcdef1234567", commit: { message: "feat: ship search" } }],
+        };
+      }
+      if (args[0] === "pr" && args[1] === "list") {
+        // Simulates lagging search/list returning empty right before create.
+        return [];
+      }
+      if (args[0] === "pr" && args[1] === "create") {
+        throw new Error(
+          'gh exited with code 1: a pull request for branch "dev" into branch "main" already exists:\nhttps://github.com/acme/app/pull/151',
+        );
+      }
+      if (
+        args[0] === "api" &&
+        args[1] === "repos/acme/app/pulls?state=open&head=acme:dev&base=main"
+      ) {
+        return [
+          {
+            number: 151,
+            html_url: "https://github.com/acme/app/pull/151",
+            body: "stale summary",
+          },
+        ];
+      }
+      if (args[0] === "pr" && args[1] === "edit") {
+        return "https://github.com/acme/app/pull/151\n";
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const promote = await ensurePromotePr(cli, "acme/app");
+    assert.deepEqual(promote, {
+      number: 151,
+      url: "https://github.com/acme/app/pull/151",
+      action: "updated",
+    });
+    assert.ok(
+      calls.some((c) => c[1] === "repos/acme/app/pulls?state=open&head=acme:dev&base=main"),
+    );
+
+    calls.length = 0;
+    const createTool = findTool("github_pr_create");
+    const createdOrExisting = await createTool.run(
+      {
+        repo: "acme/app",
+        title: "chore: release",
+        body: "## Changes (`dev` → `main`)\n\n- feat: ship search (abcdef1)",
+        base: "main",
+        head: "dev",
+        draft: false,
+      },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(createdOrExisting, {
+      url: "https://github.com/acme/app/pull/151",
+      repo: "acme/app",
+      number: 151,
+      alreadyExists: true,
+      updated: true,
+      watchCommand: "ops github pr-wait acme/app#151",
+    });
+  });
+});
+
+describe("github_repo_create push diagnostics", () => {
+  it("surfaces underlying git push stderr instead of swallowing it", async () => {
+    const tool = findTool("github_repo_create");
+    const dir = mkdtempSync(join(tmpdir(), "ops-gh-create-src-"));
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of [
+      "GIT_DIR",
+      "GIT_WORK_TREE",
+      "GIT_INDEX_FILE",
+      "GIT_COMMON_DIR",
+      "GIT_PREFIX",
+    ]) {
+      delete cleanEnv[k];
+    }
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: dir, env: cleanEnv, windowsHide: true, encoding: "utf8" });
+
+    try {
+      git("init", "-b", "main");
+      git("config", "user.name", "CI");
+      git("config", "user.email", "ci@example.com");
+      writeFileSync(join(dir, "README.md"), "# demo\n");
+      git("add", "README.md");
+      git("commit", "-m", "chore: initial commit");
+      // Point origin at the matching slug, then override pushurl to an unreachable local path so git push emits a clear fatal stderr.
+      git("remote", "add", "origin", "https://github.com/acme/demo.git");
+      git("remote", "set-url", "--push", "origin", join(dir, "missing-bare-remote.git"));
+
+      const calls: string[][] = [];
+      const cli = (async (args: string[]) => {
+        calls.push(args);
+        return "https://github.com/acme/demo\n";
+      }) as unknown as Cli;
+
+      await assert.rejects(
+        async () =>
+          tool.run(
+            {
+              name: "demo",
+              owner: "acme",
+              visibility: "private",
+              source: dir,
+            },
+            { cli, provider: { scope: {} } } as unknown as ToolContext,
+          ),
+        /Created repository acme\/demo, but pushing initial main failed.*does not appear to be a git repository/s,
+      );
+      assert.deepEqual(calls[0], ["repo", "create", "acme/demo", "--private"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
