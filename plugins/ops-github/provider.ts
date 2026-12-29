@@ -1109,6 +1109,20 @@ function isMissingRunLogError(err: unknown): boolean {
   );
 }
 
+function isRunStillInProgressError(err: unknown): boolean {
+  return /\bstill in progress\b|\blogs? will be available when it is complete\b/i.test(
+    errorMessage(err),
+  );
+}
+
+function isMissingJobApiLogError(err: unknown): boolean {
+  return (
+    /\b404\b|\b410\b|not found|gone/i.test(errorMessage(err)) ||
+    isMissingRunLogError(err) ||
+    isRunStillInProgressError(err)
+  );
+}
+
 const PASSING_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
 
 /** Formats check-run conclusions and annotations when an Actions job fails before producing step logs. */
@@ -1748,6 +1762,28 @@ const tools = [
       try {
         raw = await cli(args, { parse: "text" });
       } catch (err) {
+        if (a.jobId && (isRunStillInProgressError(err) || isMissingRunLogError(err))) {
+          let jobLogs: string | undefined;
+          try {
+            jobLogs = await cli(["api", `repos/${a.repo}/actions/jobs/${a.jobId}/logs`], {
+              parse: "text",
+            });
+          } catch (jobErr) {
+            if (!isMissingJobApiLogError(jobErr)) throw jobErr;
+          }
+          if (jobLogs?.trim()) {
+            return sliceTailLog(jobLogs, a.tailLines, a.maxChars);
+          }
+          const fallback = await fetchPreStartFailureFallback(
+            cli,
+            a.repo,
+            a.runId,
+            a.jobId,
+            a.maxChars,
+          );
+          if (fallback) return fallback;
+          throw err;
+        }
         if (!isMissingRunLogError(err)) throw err;
         const fallback = await fetchPreStartFailureFallback(
           cli,

@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { deepMerge, loadConfig } from "../packages/core/config.ts";
 import { localIdentity } from "../packages/core/identity.ts";
 import {
+  canonicalPath,
   displayPath,
   REVIEW_MARKER,
   recordEdit,
@@ -403,6 +413,44 @@ describe("review scanner", () => {
       join(dir, "other.ts").replaceAll("\\", "/"),
     );
   });
+
+  it("relativizes workspace aliases, Windows 8.3 short paths, and deleted files via realpathSync.native", () => {
+    const realWs = join(dir, "canonical-workspace-root");
+    const aliasWs = join(dir, "workspace-alias");
+    mkdirSync(join(realWs, "src"), { recursive: true });
+    const realFile = join(realWs, "src", "app.ts");
+    writeFileSync(realFile, "export const ok = true;\n");
+    symlinkSync(realWs, aliasWs, "junction");
+
+    const nativeWs = realpathSync.native(realWs);
+    const nativeFile = realpathSync.native(realFile);
+
+    assert.equal(displayPath(nativeFile, [aliasWs]), "src/app.ts");
+    assert.equal(displayPath(join(aliasWs, "src", "app.ts"), [nativeWs]), "src/app.ts");
+
+    // Deleted or not-yet-created files still canonicalize through their nearest existing ancestor.
+    assert.equal(
+      displayPath(join(nativeWs, "src", "deleted", "gone.ts"), [aliasWs]),
+      "src/deleted/gone.ts",
+    );
+    assert.equal(
+      displayPath(join(aliasWs, "src", "deleted", "gone.ts"), [nativeWs]),
+      "src/deleted/gone.ts",
+    );
+    assert.equal(
+      canonicalPath(join(aliasWs, "src", "deleted", "gone.ts")),
+      join(nativeWs, "src", "deleted", "gone.ts"),
+    );
+
+    const shortWs = join(dir, "CANONI~1");
+    if (process.platform === "win32" && existsSync(shortWs)) {
+      assert.equal(displayPath(nativeFile, [shortWs]), "src/app.ts");
+      assert.equal(
+        displayPath(join(nativeWs, "src", "deleted", "gone.ts"), [shortWs]),
+        "src/deleted/gone.ts",
+      );
+    }
+  });
 });
 
 describe("ops-standards shell worktree tracking and CI matrix simplicity", () => {
@@ -546,6 +594,44 @@ describe("ops-standards shell worktree tracking and CI matrix simplicity", () =>
       loopCount: 0,
     });
     assert.match(res?.followupMessage ?? "", /`src\/app\.ts`.*standards\/todo/s);
+  });
+
+  it("relativizes stop-reconciled git commits when cwd is an un-canonicalized workspace alias", async () => {
+    const realRepo = join(dir, "repo-canonical-target");
+    const aliasRepo = join(dir, "repo-workspace-alias");
+    mkdirSync(join(realRepo, "src"), { recursive: true });
+    symlinkSync(realRepo, aliasRepo, "junction");
+    git(realRepo, "init", "-q", "-b", "octocat/feat/short-path");
+    writeFileSync(join(realRepo, "src", "app.ts"), "export const ok = true;\n");
+    git(realRepo, "add", ".");
+    git(realRepo, "commit", "-q", "-m", "chore: init");
+
+    const hooks = standardsReviewHooks();
+    await hooks.beforePrompt?.({
+      harness: "codex",
+      event: "beforePrompt",
+      conversationId: "codex-short-path",
+      cwd: aliasRepo,
+      prompt: "update app from aliased temp path",
+    });
+
+    writeFileSync(
+      join(realpathSync.native(realRepo), "src", "app.ts"),
+      "// TODO remove debug\nexport const ok = true;\nexport const extra = 1;\nexport const more = 2;\n",
+    );
+    git(realRepo, "commit", "-q", "-am", "feat: update app");
+
+    const res = await hooks.stop?.({
+      harness: "codex",
+      event: "stop",
+      conversationId: "codex-short-path",
+      cwd: aliasRepo,
+      status: "completed",
+      loopCount: 0,
+    });
+    const msg = res?.followupMessage ?? "";
+    assert.match(msg, /`src\/app\.ts`.*standards\/todo/s);
+    assert.doesNotMatch(msg, /repo-canonical-target/);
   });
 
   it("flags OS/block-list CI matrices and repeated static checks across matrix legs while allowing separate lint jobs", () => {

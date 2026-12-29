@@ -5,10 +5,11 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { loadConfig, reviewDir } from "./config.ts";
 import { type HookHandler, hashPrompt, isMidTurnPrompt } from "./hook-runtime.ts";
 import { localIdentity } from "./identity.ts";
@@ -91,14 +92,52 @@ export const LENSES: Record<ReviewLensId, ReviewLens> = {
   },
 };
 
+/**
+ * Canonicalize a filesystem path via `realpathSync.native` so Windows 8.3 short names
+ * (`RUNNER~1`) and OS symlinks (`/var` -> `/private/var`) resolve identically. When `target`
+ * no longer exists on disk (e.g. a deleted file), canonicalize the nearest existing ancestor
+ * and append the remaining segments, falling back to `resolve(target)`.
+ */
+export function canonicalPath(target: string): string {
+  if (!target) return target;
+  const abs = resolve(target);
+  try {
+    return realpathSync.native(abs);
+  } catch {
+    const missing: string[] = [];
+    let cursor = abs;
+    while (true) {
+      const parent = dirname(cursor);
+      if (parent === cursor) return abs;
+      missing.unshift(basename(cursor));
+      cursor = parent;
+      try {
+        return join(realpathSync.native(cursor), ...missing);
+      } catch {
+        // Keep walking up until an existing ancestor directory resolves.
+      }
+    }
+  }
+}
+
+function effectiveRoots(payload: CanonicalHookInput): string[] {
+  return payload.workspaceRoots && payload.workspaceRoots.length > 0
+    ? payload.workspaceRoots
+    : payload.cwd
+      ? [payload.cwd]
+      : [];
+}
+
 /** Workspace root that contains `file`, or the file's directory when it is outside every root. */
 function rootOf(file: string, roots: string[] = []): string {
-  return (
-    roots.find((r) => {
-      const rel = relative(r, file);
-      return !rel.startsWith("..") && !isAbsolute(rel);
-    }) ?? dirname(file)
-  );
+  const canonicalFile = canonicalPath(file);
+  for (const r of roots) {
+    if (!r) continue;
+    const canonicalRoot = canonicalPath(r);
+    const rel = relative(canonicalRoot, canonicalFile);
+    if (!rel.startsWith("..") && !isAbsolute(rel)) return canonicalRoot;
+  }
+  return dirname(canonicalFile);
 }
 
 function hintsFor(
@@ -115,7 +154,7 @@ function hintsFor(
       return scanEdit(lens, file, edits, text, lens === "standards" ? localIdentity() : undefined);
     case "docs": {
       const abs = payload.filePath ?? "";
-      const root = rootOf(abs, payload.workspaceRoots);
+      const root = rootOf(abs, effectiveRoots(payload));
       if (DOC.test(file)) {
         return edits.flatMap((e) => {
           const added = e.newString ?? "";
@@ -205,8 +244,10 @@ export function reviewEnabled(lens: ReviewLensId, cfg: Config): boolean {
 
 /** Workspace-relative, forward-slash path; absolute when outside every workspace root. */
 export function displayPath(file: string, roots: string[] = []): string {
+  const canonicalFile = canonicalPath(file);
   for (const root of roots) {
-    const rel = relative(root, file);
+    if (!root) continue;
+    const rel = relative(canonicalPath(root), canonicalFile);
     if (rel && !rel.startsWith("..") && !isAbsolute(rel)) return rel.replaceAll("\\", "/");
   }
   return file.replaceAll("\\", "/");
@@ -253,7 +294,7 @@ export function recordPrompt(payload: CanonicalHookInput, lens: ReviewLensId, cf
 
 export function recordEdit(payload: CanonicalHookInput, lens: ReviewLensId, cfg: Config): void {
   if (!payload.conversationId || !payload.filePath || !reviewEnabled(lens, cfg)) return;
-  const file = displayPath(payload.filePath, payload.workspaceRoots);
+  const file = displayPath(payload.filePath, effectiveRoots(payload));
   if (ignored(file, cfg) || !LENSES[lens].relevant(file)) return;
   let text: string | undefined;
   try {

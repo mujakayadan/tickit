@@ -16,6 +16,7 @@ import { pathToFileURL } from "node:url";
 import { loadConfig, reviewDir } from "../lib/core/config.ts";
 import { type HookHandler, hashPrompt, runHook } from "../lib/core/hook-runtime.ts";
 import {
+  canonicalPath,
   displayPath,
   LENSES,
   REVIEW_MARKER,
@@ -388,11 +389,7 @@ function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string } {
 }
 
 function canonicalFsPath(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
-  }
+  return canonicalPath(p);
 }
 
 function normPathKey(p: string): string {

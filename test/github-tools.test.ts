@@ -448,6 +448,117 @@ describe("github_run_failed_logs jobId and multi-job tail split", () => {
       /runId or jobId/,
     );
   });
+
+  it("falls back to actions/jobs/<jobId>/logs when workflow run is still in_progress (or annotations on 404/empty)", async () => {
+    const tool = findTool("github_run_failed_logs");
+    const calls: string[][] = [];
+    let jobApiMode: "logs" | "404" | "empty" | "500" = "logs";
+
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "run" && args[1] === "view") {
+        throw new Error(
+          "gh exited with code 1: run 52336478672 is still in progress; logs will be available when it is complete",
+        );
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/actions/jobs/987654321/logs") {
+        if (jobApiMode === "logs") {
+          const prefix = Array.from({ length: 10 }, (_, i) => `2026-01-01T00:00:0${i}Z step-${i}`);
+          return [...prefix, "2026-01-01T00:00:10Z FAIL test/review.test.ts > windows-latest"].join(
+            "\n",
+          );
+        }
+        if (jobApiMode === "empty") return "  \n";
+        if (jobApiMode === "404") throw new Error("gh: Not Found (HTTP 404)");
+        throw new Error("gh: Internal Server Error (HTTP 500)");
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/actions/jobs/987654321") {
+        return {
+          run_id: 52336478672,
+          check_run_url: "https://api.github.com/repos/acme/app/check-runs/987654321",
+        };
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/actions/runs/52336478672") {
+        return {
+          id: 52336478672,
+          name: "CI",
+          status: "in_progress",
+          conclusion: null,
+          html_url: "https://github.com/acme/app/actions/runs/52336478672",
+          check_suite_id: 777888,
+        };
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/check-suites/777888/check-runs") {
+        return {
+          total_count: 2,
+          check_runs: [
+            {
+              id: 987654321,
+              name: "verify (windows-latest)",
+              status: "completed",
+              conclusion: "failure",
+              output: { annotations_count: 1 },
+            },
+            {
+              id: 987654322,
+              name: "verify (ubuntu-latest)",
+              status: "in_progress",
+              conclusion: null,
+              output: { annotations_count: 0 },
+            },
+          ],
+        };
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/check-runs/987654321/annotations") {
+        return [
+          {
+            path: "test/review.test.ts",
+            start_line: 548,
+            annotation_level: "failure",
+            message: "Process completed with exit code 1.",
+          },
+        ];
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const tailed = (await tool.run(
+      { repo: "acme/app", runId: "52336478672", jobId: "987654321", tailLines: 3, maxChars: 2000 },
+      { cli } as unknown as ToolContext,
+    )) as string;
+    assert.deepEqual(calls, [
+      ["run", "view", "--job", "987654321", "-R", "acme/app", "--log-failed"],
+      ["api", "repos/acme/app/actions/jobs/987654321/logs"],
+    ]);
+    assert.match(tailed, /omitted 8 leading lines/);
+    assert.match(tailed, /FAIL test\/review\.test\.ts > windows-latest/);
+
+    jobApiMode = "404";
+    calls.length = 0;
+    const from404 = (await tool.run(
+      { repo: "acme/app", jobId: "987654321", tailLines: 50, maxChars: 2000 },
+      { cli } as unknown as ToolContext,
+    )) as string;
+    assert.match(from404, /Check run: verify \(windows-latest\)/);
+    assert.match(from404, /Process completed with exit code 1/);
+
+    jobApiMode = "empty";
+    calls.length = 0;
+    const fromEmpty = (await tool.run(
+      { repo: "acme/app", runId: "52336478672", jobId: "987654321", tailLines: 50, maxChars: 2000 },
+      { cli } as unknown as ToolContext,
+    )) as string;
+    assert.match(fromEmpty, /Process completed with exit code 1/);
+
+    jobApiMode = "500";
+    await assert.rejects(
+      async () =>
+        tool.run({ repo: "acme/app", jobId: "987654321", tailLines: 50, maxChars: 2000 }, {
+          cli,
+        } as unknown as ToolContext),
+      /HTTP 500/,
+    );
+  });
 });
 
 describe("github_repo_list", () => {
