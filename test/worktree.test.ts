@@ -162,6 +162,26 @@ describe("ops temp clean disposable temporary directory helper (RPT-0128)", () =
       const again = cleanDisposableTempDir(disposablePgDir, opts);
       assert.equal(again.removed, false);
       assert.equal(again.reason, "already removed");
+
+      // Handles alias/short-path root vs canonicalized root on ENOENT idempotent re-run.
+      const canonicalTempRoot = join(sandboxRoot, "temp-root");
+      const aliasRoot = join(sandboxRoot, "temp-root-alias");
+      try {
+        symlinkSync(
+          canonicalTempRoot,
+          aliasRoot,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        const viaAlias = cleanDisposableTempDir(join(aliasRoot, "already-gone-subdir"), {
+          tempRoots: [canonicalTempRoot],
+          cwd: fakeCwd,
+          opsHomeDir: fakeOpsHome,
+        });
+        assert.equal(viaAlias.removed, false);
+        assert.equal(viaAlias.reason, "already removed");
+      } finally {
+        rmSync(aliasRoot, { recursive: true, force: true });
+      }
     } finally {
       rmSync(sandboxRoot, { recursive: true, force: true });
     }

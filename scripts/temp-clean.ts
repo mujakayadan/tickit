@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { opsHome } from "../packages/core/config.ts";
 import { REPO_ROOT } from "./lib.ts";
@@ -21,15 +21,26 @@ function toFsLongPath(absPath: string): string {
   return `\\\\?\\${resolved}`;
 }
 
+function canonicalizeWithExistingAncestor(p: string): string {
+  const abs = resolve(p);
+  const missing: string[] = [];
+  let cursor = abs;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return abs;
+    missing.unshift(basename(cursor));
+    cursor = parent;
+  }
+  const realBase = realpathSync.native(cursor);
+  return missing.length > 0 ? join(realBase, ...missing) : realBase;
+}
+
 function normalizePathKey(p: string): string {
-  const resolved = resolve(p);
-  let canonical = resolved;
-  if (existsSync(resolved)) {
-    try {
-      canonical = realpathSync.native(resolved);
-    } catch {
-      canonical = resolved;
-    }
+  let canonical: string;
+  try {
+    canonical = canonicalizeWithExistingAncestor(p);
+  } catch {
+    canonical = resolve(p);
   }
   return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
