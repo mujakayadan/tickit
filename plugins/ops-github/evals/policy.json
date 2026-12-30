@@ -385,6 +385,42 @@
     }
   },
   {
+    "name": "discussion list read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-read",
+      "mcpTool": "github_discussion_list",
+      "toolInput": "{\"repo\":\"acme/app\"}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "discussion create on read server denied",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-read",
+      "mcpTool": "github_discussion_create",
+      "toolInput": "{}"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "repo fork asks for approval",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-write",
+      "mcpTool": "github_repo_fork",
+      "toolInput": "{\"repo\":\"upstream/app\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
     "name": "unrelated command skips gh guard",
     "event": "beforeShell",
     "input": {

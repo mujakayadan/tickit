@@ -361,6 +361,16 @@ export function repoArchiveConfirmFor(repoSlug: string, archived: boolean): stri
 const REPO_NAME_PATTERN = "^[A-Za-z0-9_.-]{1,100}$";
 const REPO_NAME_RE = new RegExp(REPO_NAME_PATTERN);
 
+/** Validates a repository name slug (not a full owner/name path) for rename or fork. */
+export function assertValidRepoSlugName(value: string, field = "name"): string {
+  if (!REPO_NAME_RE.test(value) || value === "." || value === ".." || /\.git$/i.test(value)) {
+    throw new ToolError(
+      `Invalid ${field} "${value}": must match ${REPO_NAME_PATTERN} and must not be ".", "..", or end with ".git".`,
+    );
+  }
+  return value;
+}
+
 /** Builds the exact typed confirmation string for `github_repo_rename`. */
 export function repoRenameConfirmFor(repoSlug: string, newName: string): string {
   return `rename:${repoSlug}->${newName}`;
@@ -2064,6 +2074,245 @@ export async function seedEmptyMain(repoSlug: string, source: string): Promise<v
   );
 }
 
+export interface DiscussionCategory {
+  id: string;
+  name: string;
+  slug: string;
+  isAnswerable?: boolean | undefined;
+}
+
+interface RawDiscussionLabelNode {
+  name?: string | null | undefined;
+}
+
+interface RawDiscussionListNode {
+  id?: string | undefined;
+  number?: number | undefined;
+  title?: string | undefined;
+  url?: string | undefined;
+  createdAt?: string | undefined;
+  updatedAt?: string | undefined;
+  isAnswered?: boolean | undefined;
+  author?: { login?: string | null | undefined } | null | undefined;
+  category?: { id?: string; name?: string; slug?: string } | null | undefined;
+  comments?: { totalCount?: number | undefined } | null | undefined;
+  labels?: { nodes?: Array<RawDiscussionLabelNode | null> | undefined } | null | undefined;
+}
+
+interface RawDiscussionReplyNode {
+  id?: string | undefined;
+  body?: string | null | undefined;
+  createdAt?: string | undefined;
+  author?: { login?: string | null | undefined } | null | undefined;
+  authorAssociation?: string | null | undefined;
+  isMinimized?: boolean | undefined;
+  minimizedReason?: string | null | undefined;
+}
+
+interface RawDiscussionCommentNode extends RawDiscussionReplyNode {
+  replies?:
+    | {
+        totalCount?: number | undefined;
+        nodes?: Array<RawDiscussionReplyNode | null> | undefined;
+      }
+    | null
+    | undefined;
+}
+
+interface RawDiscussionViewNode extends RawDiscussionListNode {
+  body?: string | null | undefined;
+  authorAssociation?: string | null | undefined;
+  comments?:
+    | {
+        totalCount?: number | undefined;
+        pageInfo?:
+          | { hasNextPage?: boolean | undefined; endCursor?: string | null | undefined }
+          | null
+          | undefined;
+        nodes?: Array<RawDiscussionCommentNode | null> | undefined;
+      }
+    | null
+    | undefined;
+}
+
+interface GraphqlResponse<T> {
+  data?: T | undefined;
+  errors?: Array<{ message?: string | undefined; type?: string | undefined }> | undefined;
+}
+
+function splitRepo(repoSlug: string): [string, string] {
+  const [repoOwner = "", repoName = ""] = repoSlug.split("/");
+  return [repoOwner, repoName];
+}
+
+async function runGraphql<T>(
+  cli: Cli,
+  query: string,
+  variables: Record<string, unknown>,
+): Promise<T> {
+  const res = await cli<GraphqlResponse<T>>(["api", "graphql", "--input", "-"], {
+    input: JSON.stringify({ query, variables }),
+    parse: "json",
+  });
+  if (res?.errors?.length) {
+    const msg = res.errors
+      .map((e) => e.message?.trim())
+      .filter(Boolean)
+      .join("; ");
+    throw new ToolError(msg || "GitHub GraphQL request failed.");
+  }
+  if (!res?.data) {
+    throw new ToolError("GitHub GraphQL response did not include data.");
+  }
+  return res.data;
+}
+
+/** Resolves a discussion category by slug first, then case-insensitive name. */
+export function resolveDiscussionCategory(
+  categories: readonly DiscussionCategory[],
+  category: string,
+): DiscussionCategory {
+  const needle = category.trim().toLowerCase();
+  if (!needle) {
+    throw new ToolError("Discussion category must not be empty.");
+  }
+  const bySlug = categories.find((c) => c.slug.toLowerCase() === needle);
+  if (bySlug) return bySlug;
+  const byName = categories.find((c) => c.name.toLowerCase() === needle);
+  if (byName) return byName;
+  const available = categories.map((c) => `${c.slug} (${c.name})`).join(", ");
+  throw new ToolError(
+    available
+      ? `Discussion category "${category}" not found. Available categories: ${available}.`
+      : `Discussion category "${category}" not found (repository has no discussion categories).`,
+  );
+}
+
+/** Builds a repository-scoped GitHub Discussion search query with optional category and sort qualifiers. */
+export function buildDiscussionSearchQuery(input: {
+  repo: string;
+  search?: string | undefined;
+  categorySlug?: string | undefined;
+  orderBy: "UPDATED_AT" | "CREATED_AT";
+  direction: "DESC" | "ASC";
+}): string {
+  const raw = (input.search ?? "").trim();
+  if (/(?:^|[\s(])-?(?:repo|org|user):/i.test(raw)) {
+    throw new ToolError(
+      "Do not pass 'repo:', 'org:', or 'user:' inside search; use the `repo` parameter.",
+    );
+  }
+  if (/(?:^|[\s(])OR(?:$|[\s)])/.test(raw)) {
+    throw new ToolError("Boolean 'OR' is not allowed in scoped discussion search.");
+  }
+  const parts = [`repo:${input.repo}`];
+  if (input.categorySlug && !/(?:^|\s)category:/i.test(raw)) {
+    const safeSlug = /[\s"]/.test(input.categorySlug)
+      ? `"${input.categorySlug.replace(/"/g, '\\"')}"`
+      : input.categorySlug;
+    parts.push(`category:${safeSlug}`);
+  }
+  if (!/(?:^|\s)sort:/i.test(raw)) {
+    const field = input.orderBy === "CREATED_AT" ? "created" : "updated";
+    parts.push(`sort:${field}-${input.direction.toLowerCase()}`);
+  }
+  if (raw) {
+    parts.push(raw);
+  }
+  return parts.join(" ");
+}
+
+function formatDiscussionCategories(categories: readonly DiscussionCategory[]) {
+  return categories.map((c) => ({
+    id: c.id,
+    name: c.name,
+    slug: c.slug,
+    isAnswerable: Boolean(c.isAnswerable),
+  }));
+}
+
+function formatDiscussionLabels(
+  labels: { nodes?: Array<RawDiscussionLabelNode | null> | undefined } | null | undefined,
+): string[] {
+  return (labels?.nodes ?? [])
+    .map((l) => l?.name)
+    .filter((name): name is string => typeof name === "string" && name.length > 0);
+}
+
+function formatDiscussionCategory(
+  category: { id?: string; name?: string; slug?: string } | null | undefined,
+) {
+  return category
+    ? { id: category.id ?? "", name: category.name ?? "", slug: category.slug ?? "" }
+    : null;
+}
+
+function formatDiscussionSummary(d: RawDiscussionListNode) {
+  return {
+    number: d.number ?? 0,
+    id: d.id ?? "",
+    title: d.title ?? "",
+    url: d.url ?? "",
+    category: formatDiscussionCategory(d.category),
+    author: d.author?.login ?? null,
+    createdAt: d.createdAt ?? "",
+    updatedAt: d.updatedAt ?? "",
+    isAnswered: Boolean(d.isAnswered),
+    commentsCount: d.comments?.totalCount ?? 0,
+    labels: formatDiscussionLabels(d.labels),
+  };
+}
+
+const MAX_DISCUSSION_BODY_CHARS = 12_000;
+const MAX_DISCUSSION_COMMENT_CHARS = 4_000;
+
+function capDiscussionBody(text: string | null | undefined, max: number): string {
+  const s = text ?? "";
+  return s.length <= max ? s : `${s.slice(0, max)}…[truncated ${String(s.length - max)} chars]`;
+}
+
+function formatDiscussionReply(r: RawDiscussionReplyNode) {
+  return {
+    id: r.id ?? "",
+    author: r.author?.login ?? null,
+    authorAssociation: r.authorAssociation ?? null,
+    body: capDiscussionBody(r.body, MAX_DISCUSSION_COMMENT_CHARS),
+    createdAt: r.createdAt ?? "",
+    isMinimized: Boolean(r.isMinimized),
+    minimizedReason: r.minimizedReason ?? null,
+  };
+}
+
+const DISCUSSION_SUMMARY_FIELDS = `
+  id
+  number
+  title
+  url
+  createdAt
+  updatedAt
+  isAnswered
+  author { login }
+  category { id name slug }
+  comments { totalCount }
+  labels(first: 10) { nodes { name } }
+`;
+
+const DISCUSSION_META_FIELDS = `
+  hasDiscussionsEnabled
+  discussionCategories(first: 50) {
+    nodes { id name slug isAnswerable }
+  }
+`;
+
+const DISCUSSION_CATEGORIES_QUERY = `
+  query($owner: String!, $name: String!) {
+    repository(owner: $owner, name: $name) {
+      id
+      ${DISCUSSION_META_FIELDS}
+    }
+  }
+`;
+
 const tools = [
   tool({
     name: "github_whoami",
@@ -2504,6 +2753,287 @@ const tools = [
         parse: "json",
       }),
   }),
+  tool({
+    name: "github_discussion_list",
+    title: "List discussions",
+    tier: "read",
+    description:
+      "List or search GitHub Discussions in a repository via GraphQL, with optional category (slug or name), search query (e.g. 'is:unanswered'), sort order, and repository discussionCategories.",
+    input: obj(
+      {
+        repo,
+        category: str("Optional discussion category slug or name (e.g. 'q-a' or 'Q&A').", {
+          minLength: 1,
+          maxLength: 100,
+        }),
+        search: str("Optional GitHub discussion search query (e.g. 'is:unanswered' or keywords).", {
+          minLength: 1,
+          maxLength: 256,
+        }),
+        orderBy: oneOf(["UPDATED_AT", "CREATED_AT"], "Discussion sort field.", "UPDATED_AT"),
+        direction: oneOf(["DESC", "ASC"], "Sort direction.", "DESC"),
+        limit: limit(),
+      },
+      ["repo"],
+    ),
+    scope: ownerScope,
+    run: async (a, { cli }) => {
+      const [repoOwner, repoName] = splitRepo(a.repo);
+      let categories: DiscussionCategory[] = [];
+      let hasDiscussionsEnabled = true;
+      let resolvedCategory: DiscussionCategory | undefined;
+
+      if (a.category) {
+        const meta = await runGraphql<{
+          repository?: {
+            id?: string;
+            hasDiscussionsEnabled?: boolean;
+            discussionCategories?: { nodes?: DiscussionCategory[] | undefined };
+          } | null;
+        }>(cli, DISCUSSION_CATEGORIES_QUERY, { owner: repoOwner, name: repoName });
+        if (!meta.repository) {
+          throw new ToolError(`Repository "${a.repo}" was not found.`);
+        }
+        hasDiscussionsEnabled = meta.repository.hasDiscussionsEnabled !== false;
+        categories = meta.repository.discussionCategories?.nodes ?? [];
+        resolvedCategory = resolveDiscussionCategory(categories, a.category);
+      }
+
+      interface DiscussionMetaRepo {
+        hasDiscussionsEnabled?: boolean;
+        discussionCategories?: { nodes?: DiscussionCategory[] | undefined };
+      }
+
+      let rawTotalCount: number | undefined;
+      let rawNodes: Array<RawDiscussionListNode | null> | undefined;
+
+      if (a.search) {
+        const searchQuery = buildDiscussionSearchQuery({
+          repo: a.repo,
+          search: a.search,
+          categorySlug: resolvedCategory?.slug,
+          orderBy: a.orderBy,
+          direction: a.direction,
+        });
+        const query = resolvedCategory
+          ? `
+            query($searchQuery: String!, $limit: Int!) {
+              search(query: $searchQuery, type: DISCUSSION, first: $limit) {
+                discussionCount
+                nodes { ... on Discussion { ${DISCUSSION_SUMMARY_FIELDS} } }
+              }
+            }
+          `
+          : `
+            query($owner: String!, $name: String!, $searchQuery: String!, $limit: Int!) {
+              repository(owner: $owner, name: $name) {
+                ${DISCUSSION_META_FIELDS}
+              }
+              search(query: $searchQuery, type: DISCUSSION, first: $limit) {
+                discussionCount
+                nodes { ... on Discussion { ${DISCUSSION_SUMMARY_FIELDS} } }
+              }
+            }
+          `;
+        const data = await runGraphql<{
+          repository?: DiscussionMetaRepo | null;
+          search?: {
+            discussionCount?: number;
+            nodes?: Array<RawDiscussionListNode | null>;
+          };
+        }>(
+          cli,
+          query,
+          resolvedCategory
+            ? { searchQuery, limit: a.limit }
+            : { owner: repoOwner, name: repoName, searchQuery, limit: a.limit },
+        );
+        if (!resolvedCategory) {
+          if (!data.repository) throw new ToolError(`Repository "${a.repo}" was not found.`);
+          hasDiscussionsEnabled = data.repository.hasDiscussionsEnabled !== false;
+          categories = data.repository.discussionCategories?.nodes ?? [];
+        }
+        rawTotalCount = data.search?.discussionCount;
+        rawNodes = data.search?.nodes;
+      } else {
+        const listQuery = resolvedCategory
+          ? `
+            query($owner: String!, $name: String!, $limit: Int!, $categoryId: ID!, $orderBy: DiscussionOrderField!, $direction: OrderDirection!) {
+              repository(owner: $owner, name: $name) {
+                discussions(first: $limit, categoryId: $categoryId, orderBy: { field: $orderBy, direction: $direction }) {
+                  totalCount
+                  nodes { ${DISCUSSION_SUMMARY_FIELDS} }
+                }
+              }
+            }
+          `
+          : `
+            query($owner: String!, $name: String!, $limit: Int!, $orderBy: DiscussionOrderField!, $direction: OrderDirection!) {
+              repository(owner: $owner, name: $name) {
+                ${DISCUSSION_META_FIELDS}
+                discussions(first: $limit, orderBy: { field: $orderBy, direction: $direction }) {
+                  totalCount
+                  nodes { ${DISCUSSION_SUMMARY_FIELDS} }
+                }
+              }
+            }
+          `;
+        const data = await runGraphql<{
+          repository?:
+            | (DiscussionMetaRepo & {
+                discussions?: {
+                  totalCount?: number;
+                  nodes?: Array<RawDiscussionListNode | null>;
+                };
+              })
+            | null;
+        }>(cli, listQuery, {
+          owner: repoOwner,
+          name: repoName,
+          limit: a.limit,
+          orderBy: a.orderBy,
+          direction: a.direction,
+          ...(resolvedCategory ? { categoryId: resolvedCategory.id } : {}),
+        });
+        if (!data.repository) throw new ToolError(`Repository "${a.repo}" was not found.`);
+        if (!resolvedCategory) {
+          hasDiscussionsEnabled = data.repository.hasDiscussionsEnabled !== false;
+          categories = data.repository.discussionCategories?.nodes ?? [];
+        }
+        rawTotalCount = data.repository.discussions?.totalCount;
+        rawNodes = data.repository.discussions?.nodes;
+      }
+
+      const nodes = (rawNodes ?? []).filter((n): n is RawDiscussionListNode =>
+        Boolean(n && typeof n.number === "number"),
+      );
+      return {
+        repo: a.repo,
+        hasDiscussionsEnabled,
+        totalCount: rawTotalCount ?? nodes.length,
+        discussionCategories: formatDiscussionCategories(categories),
+        discussions: nodes.map(formatDiscussionSummary),
+      };
+    },
+  }),
+  tool({
+    name: "github_discussion_view",
+    title: "View discussion",
+    tier: "read",
+    description:
+      "Fetch a GitHub Discussion by number via GraphQL, including node ID, body, category, authorAssociation, labels, and paginated comments with replies.",
+    input: obj(
+      {
+        repo,
+        number: int("Discussion number.", { minimum: 1 }),
+        commentsLimit: limit(20, 50),
+        commentsAfter: str("Optional GraphQL cursor for the next page of comments.", {
+          minLength: 1,
+          maxLength: 256,
+        }),
+        repliesLimit: int("Maximum replies per comment to return.", {
+          minimum: 1,
+          maximum: 20,
+          default: 10,
+        }),
+      },
+      ["repo", "number"],
+    ),
+    scope: ownerScope,
+    run: async (a, { cli }) => {
+      const [repoOwner, repoName] = splitRepo(a.repo);
+      const query = `
+        query($owner: String!, $name: String!, $number: Int!, $commentsLimit: Int!, $commentsAfter: String, $repliesLimit: Int!) {
+          repository(owner: $owner, name: $name) {
+            discussion(number: $number) {
+              id
+              number
+              title
+              body
+              url
+              createdAt
+              updatedAt
+              isAnswered
+              authorAssociation
+              author { login }
+              category { id name slug }
+              labels(first: 20) { nodes { name } }
+              comments(first: $commentsLimit, after: $commentsAfter) {
+                totalCount
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  id
+                  author { login }
+                  authorAssociation
+                  body
+                  createdAt
+                  isMinimized
+                  minimizedReason
+                  replies(first: $repliesLimit) {
+                    totalCount
+                    nodes {
+                      id
+                      author { login }
+                      authorAssociation
+                      body
+                      createdAt
+                      isMinimized
+                      minimizedReason
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      `;
+      const data = await runGraphql<{
+        repository?: { discussion?: RawDiscussionViewNode | null } | null;
+      }>(cli, query, {
+        owner: repoOwner,
+        name: repoName,
+        number: a.number,
+        commentsLimit: a.commentsLimit,
+        commentsAfter: a.commentsAfter ?? null,
+        repliesLimit: a.repliesLimit,
+      });
+      if (!data.repository) {
+        throw new ToolError(`Repository "${a.repo}" was not found.`);
+      }
+      const d = data.repository.discussion;
+      if (!d) {
+        throw new ToolError(`Discussion #${String(a.number)} was not found in "${a.repo}".`);
+      }
+      return {
+        id: d.id ?? "",
+        number: d.number ?? a.number,
+        title: d.title ?? "",
+        body: capDiscussionBody(d.body, MAX_DISCUSSION_BODY_CHARS),
+        url: d.url ?? "",
+        category: formatDiscussionCategory(d.category),
+        author: d.author?.login ?? null,
+        authorAssociation: d.authorAssociation ?? null,
+        createdAt: d.createdAt ?? "",
+        updatedAt: d.updatedAt ?? "",
+        isAnswered: Boolean(d.isAnswered),
+        labels: formatDiscussionLabels(d.labels),
+        commentsTotalCount: d.comments?.totalCount ?? 0,
+        commentsPageInfo: {
+          hasNextPage: Boolean(d.comments?.pageInfo?.hasNextPage),
+          endCursor: d.comments?.pageInfo?.endCursor ?? null,
+        },
+        comments: (d.comments?.nodes ?? [])
+          .filter((c): c is RawDiscussionCommentNode => Boolean(c))
+          .map((c) => ({
+            ...formatDiscussionReply(c),
+            repliesTotalCount: c.replies?.totalCount ?? c.replies?.nodes?.length ?? 0,
+            replies: (c.replies?.nodes ?? [])
+              .filter((r): r is RawDiscussionReplyNode => Boolean(r))
+              .map(formatDiscussionReply),
+          })),
+      };
+    },
+  }),
 
   tool({
     name: "github_pr_create",
@@ -2776,6 +3306,167 @@ const tools = [
       cli(["issue", "comment", String(a.number), "-R", a.repo, `--body=${a.body}`], {
         parse: "text",
       }),
+  }),
+  tool({
+    name: "github_discussion_create",
+    title: "Create discussion",
+    tier: "write",
+    description:
+      "Create a GitHub Discussion on a repository, resolving `category` (slug or name) to its GraphQL categoryId.",
+    input: obj(
+      {
+        repo,
+        category: str("Discussion category slug or name (e.g. 'general', 'q-a', 'Q&A').", {
+          minLength: 1,
+          maxLength: 100,
+        }),
+        title: str("Discussion title.", { minLength: 1, maxLength: 256 }),
+        body,
+      },
+      ["repo", "category", "title", "body"],
+    ),
+    scope: ownerScope,
+    summarize: (a) => `${a.repo} [${a.category}]: "${a.title}"`,
+    run: async (a, { cli }) => {
+      const [repoOwner, repoName] = splitRepo(a.repo);
+      const meta = await runGraphql<{
+        repository?: {
+          id?: string;
+          hasDiscussionsEnabled?: boolean;
+          discussionCategories?: { nodes?: DiscussionCategory[] | undefined };
+        } | null;
+      }>(cli, DISCUSSION_CATEGORIES_QUERY, { owner: repoOwner, name: repoName });
+      if (!meta.repository?.id) {
+        throw new ToolError(`Repository "${a.repo}" was not found.`);
+      }
+      if (meta.repository.hasDiscussionsEnabled === false) {
+        throw new ToolError(`GitHub Discussions are not enabled on "${a.repo}".`);
+      }
+      const cat = resolveDiscussionCategory(
+        meta.repository.discussionCategories?.nodes ?? [],
+        a.category,
+      );
+      const mutation = `
+        mutation($repositoryId: ID!, $categoryId: ID!, $title: String!, $body: String!) {
+          createDiscussion(input: {
+            repositoryId: $repositoryId,
+            categoryId: $categoryId,
+            title: $title,
+            body: $body
+          }) {
+            discussion {
+              id
+              number
+              title
+              url
+              category { id name slug }
+            }
+          }
+        }
+      `;
+      const created = await runGraphql<{
+        createDiscussion?: {
+          discussion?: {
+            id?: string;
+            number?: number;
+            title?: string;
+            url?: string;
+            category?: { id?: string; name?: string; slug?: string } | null;
+          } | null;
+        } | null;
+      }>(cli, mutation, {
+        repositoryId: meta.repository.id,
+        categoryId: cat.id,
+        title: a.title,
+        body: a.body,
+      });
+      const discussion = created.createDiscussion?.discussion;
+      if (!discussion?.id) {
+        throw new ToolError(`GitHub did not return a created discussion for "${a.repo}".`);
+      }
+      return {
+        number: discussion.number ?? 0,
+        id: discussion.id,
+        url: discussion.url ?? "",
+        title: discussion.title ?? a.title,
+        category: discussion.category ?? { id: cat.id, name: cat.name, slug: cat.slug },
+      };
+    },
+  }),
+  tool({
+    name: "github_discussion_comment",
+    title: "Comment on discussion",
+    tier: "write",
+    description:
+      "Add a comment (or threaded reply when `replyToId` is provided) to a GitHub Discussion.",
+    input: obj(
+      {
+        repo,
+        number: int("Discussion number.", { minimum: 1 }),
+        body,
+        replyToId: str(
+          "Optional parent DiscussionComment node ID (e.g. 'DC_...') to post a threaded reply.",
+          { minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_=-]{1,128}$" },
+        ),
+      },
+      ["repo", "number", "body"],
+    ),
+    scope: ownerScope,
+    summarize: (a) =>
+      `${a.repo} discussion #${a.number}${a.replyToId ? ` (reply to ${a.replyToId})` : ""}: ${a.body.slice(0, 160)}`,
+    run: async (a, { cli }) => {
+      const [repoOwner, repoName] = splitRepo(a.repo);
+      const lookupQuery = `
+        query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) {
+            discussion(number: $number) { id }
+          }
+        }
+      `;
+      const found = await runGraphql<{
+        repository?: { discussion?: { id?: string } | null } | null;
+      }>(cli, lookupQuery, { owner: repoOwner, name: repoName, number: a.number });
+      if (!found.repository) {
+        throw new ToolError(`Repository "${a.repo}" was not found.`);
+      }
+      const discussionId = found.repository.discussion?.id;
+      if (!discussionId) {
+        throw new ToolError(`Discussion #${String(a.number)} was not found in "${a.repo}".`);
+      }
+      const mutation = `
+        mutation($input: AddDiscussionCommentInput!) {
+          addDiscussionComment(input: $input) {
+            comment {
+              id
+              url
+              createdAt
+            }
+          }
+        }
+      `;
+      const res = await runGraphql<{
+        addDiscussionComment?: {
+          comment?: { id?: string; url?: string; createdAt?: string } | null;
+        } | null;
+      }>(cli, mutation, {
+        input: {
+          discussionId,
+          body: a.body,
+          ...(a.replyToId ? { replyToId: a.replyToId } : {}),
+        },
+      });
+      const comment = res.addDiscussionComment?.comment;
+      if (!comment?.id) {
+        throw new ToolError(
+          `GitHub did not return a created comment for ${a.repo} discussion #${String(a.number)}.`,
+        );
+      }
+      return {
+        id: comment.id,
+        url: comment.url ?? "",
+        createdAt: comment.createdAt ?? "",
+      };
+    },
   }),
   tool({
     name: "github_run_rerun",
@@ -3139,6 +3830,58 @@ const tools = [
         );
       }
       return createdOutput || `https://github.com/${repoSlug}`;
+    },
+  }),
+  tool({
+    name: "github_repo_fork",
+    title: "Fork repository",
+    tier: "write",
+    description:
+      "Fork a GitHub repository into the authenticated user's account or a target organization via REST (`POST /repos/{owner}/{repo}/forks`), optionally renaming or copying only the default branch.",
+    input: obj(
+      {
+        repo,
+        org: str("Optional target organization login (defaults to authenticated user).", {
+          pattern: OWNER_PATTERN,
+        }),
+        name: str("Optional custom repository name for the fork.", {
+          pattern: REPO_NAME_PATTERN,
+        }),
+        defaultBranchOnly: bool(
+          "Fork only the default branch instead of copying all branches and tags.",
+          false,
+        ),
+      },
+      ["repo"],
+    ),
+    scope: (a, pcfg) => {
+      const owners = pcfg.scope.owners ?? [];
+      if (owners.length && !a.org) {
+        return `org is required when providers.github.scope.owners is configured (${owners.join(", ")})`;
+      }
+      return a.org ? checkOwner(a.org, pcfg) : undefined;
+    },
+    summarize: (a) =>
+      `fork ${a.repo} → ${a.org ?? "(me)"}/${a.name ?? a.repo.split("/")[1] ?? ""}${a.defaultBranchOnly ? " (default branch only)" : ""}`,
+    run: async (a, { cli }) => {
+      assertValidRepoSlugName(splitRepo(a.repo)[1], "repo");
+      const payload: Record<string, unknown> = {};
+      if (a.org) payload.organization = a.org;
+      if (a.name !== undefined) payload.name = assertValidRepoSlugName(a.name, "name");
+      if (a.defaultBranchOnly) payload.default_branch_only = true;
+      const forked = await cli<{
+        full_name?: string;
+        html_url?: string;
+        default_branch?: string;
+      }>(["api", "-X", "POST", `repos/${a.repo}/forks`, "--input", "-"], {
+        input: JSON.stringify(payload),
+        parse: "json",
+      });
+      return {
+        fullName: forked.full_name ?? "",
+        url: forked.html_url ?? "",
+        defaultBranch: forked.default_branch ?? "",
+      };
     },
   }),
   tool({
@@ -3515,16 +4258,7 @@ const tools = [
     scope: ownerScope,
     summarize: (a) => `${a.repo}: rename repository → ${a.repo.split("/")[0] ?? ""}/${a.newName}`,
     run: async (a, { cli }) => {
-      if (
-        !REPO_NAME_RE.test(a.newName) ||
-        a.newName === "." ||
-        a.newName === ".." ||
-        /\.git$/i.test(a.newName)
-      ) {
-        throw new ToolError(
-          `Invalid newName "${a.newName}": must match ${REPO_NAME_PATTERN} and must not be ".", "..", or end with ".git".`,
-        );
-      }
+      assertValidRepoSlugName(a.newName, "newName");
       const [repoOwner = "", currentName = ""] = a.repo.split("/");
       const expectedConfirm = repoRenameConfirmFor(a.repo, a.newName);
       if (a.confirm !== expectedConfirm) {
@@ -4017,7 +4751,7 @@ const shellRules: ShellRule[] = [
     decision: "deny",
     re: new RegExp(`${gh}(pr|issue|run|workflow|repo|release|search|project|api)(?=\\s|$)`, "i"),
     reason:
-      "Use ops-github MCP tools instead of raw `gh` (`github_pr_list`, `github_pr_view`, `github_pr_checks`, `github_pr_create`, `github_pr_edit`, `github_pr_close`, `github_pr_comment`, `github_pr_merge`, `github_pr_auto_merge`, `github_issue_*`, `github_run_*`, `github_workflow_dispatch`, `github_repo_*`, `github_secret_set_from_bitwarden`, `github_release_*`, `github_search_code`, `github_project_*`, `github_api_get`), or `ops github pr-wait <owner/repo>#<n>` for event-driven CI waiting. Keep `gh auth`, `gh --version`/`--help`, and `gh secret|variable` for setup and variables.",
+      "Use ops-github MCP tools instead of raw `gh` (`github_pr_list`, `github_pr_view`, `github_pr_checks`, `github_pr_create`, `github_pr_edit`, `github_pr_close`, `github_pr_comment`, `github_pr_merge`, `github_pr_auto_merge`, `github_issue_*`, `github_discussion_*`, `github_run_*`, `github_workflow_dispatch`, `github_repo_*`, `github_secret_set_from_bitwarden`, `github_release_*`, `github_search_code`, `github_project_*`, `github_api_get`), or `ops github pr-wait <owner/repo>#<n>` for event-driven CI waiting. Keep `gh auth`, `gh --version`/`--help`, and `gh secret|variable` for setup and variables.",
   },
   {
     id: "gh-secret",
@@ -4042,7 +4776,7 @@ const provider: Provider = {
   },
   baseEnv: { GH_PROMPT_DISABLED: "1", NO_COLOR: "1", GH_NO_UPDATE_NOTIFIER: "1" },
   instructions: {
-    read: "Read-only GitHub access (repos, PRs, issues, Actions). Prefer these tools for investigation.",
+    read: "Read-only GitHub access (repos, PRs, issues, discussions, Actions). Prefer these tools for investigation.",
     write:
       "GitHub write access. Every call requires user approval; privileged tools require typed confirmation.",
   },
