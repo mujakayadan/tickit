@@ -20,6 +20,7 @@ import {
   SERVE_ORIGIN,
   type ServeHealth,
   serveHealth,
+  serveToken,
   suitePlugins,
 } from "./lib/core/suite.ts";
 import type { ClientInfo, Config } from "./lib/core/types.ts";
@@ -211,6 +212,9 @@ export interface UpdateReportInput {
   resolutionNote?: string | undefined;
 }
 
+export const REPORT_SUBMITTED_TOPIC = "control.report.submitted";
+export const REPORT_UPDATED_TOPIC = "control.report.updated";
+
 export interface DiagnosticsOptions {
   cfg?: Config;
   env?: NodeJS.ProcessEnv;
@@ -221,10 +225,51 @@ export interface DiagnosticsOptions {
   now?: Date;
   clientInfo?: ClientInfo | undefined;
   probeHealth?: () => Promise<ServeHealth | undefined>;
+  publishEvent?:
+    | ((topic: string, payload: Record<string, unknown>) => Promise<boolean> | boolean)
+    | undefined;
 }
 
 export function reportsPath(): string {
   return join(opsHome(), "feedback", "reports.json");
+}
+
+/**
+ * Best-effort push of a feedback queue event onto the local litemcp EventBus
+ * so `ops reports watch` / `ops wait reports` consumers wake immediately with zero polling.
+ */
+export async function publishControlReportEvent(
+  topic: string,
+  payload: Record<string, unknown>,
+  opts: {
+    fetchImpl?: typeof fetch | undefined;
+    hubOrigin?: string | undefined;
+    token?: string | undefined;
+    env?: NodeJS.ProcessEnv | undefined;
+  } = {},
+): Promise<boolean> {
+  const env = opts.env ?? process.env;
+  if (env.VITEST && !opts.fetchImpl && !opts.hubOrigin) {
+    return false;
+  }
+  const token = opts.token ?? serveToken();
+  if (!token) return false;
+  const origin = opts.hubOrigin ?? SERVE_ORIGIN;
+  const fetchFn = opts.fetchImpl ?? fetch;
+  try {
+    const res = await fetchFn(`${origin}/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ topic, source: "ops-control", payload }),
+      signal: AbortSignal.timeout(1_500),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeHarnessName(raw: string | undefined): string | null {
@@ -949,6 +994,11 @@ export async function submitReport(
     { ...opts, now },
   );
 
+  const publishFn =
+    opts.publishEvent ??
+    ((topic: string, payload: Record<string, unknown>) =>
+      publishControlReportEvent(topic, payload, { env: opts.env }));
+
   const store = loadReportStore();
   const existing = store.reports.find(
     (r) => r.fingerprint === fingerprint && ACTIVE_STATUSES.has(r.status),
@@ -959,6 +1009,18 @@ export async function submitReport(
     existing.diagnostics = diagnostics;
     if (error) existing.error = error;
     saveReportStore(store);
+    await Promise.resolve(
+      publishFn(REPORT_SUBMITTED_TOPIC, {
+        id: existing.id,
+        duplicate: true,
+        status: existing.status,
+        occurrences: existing.occurrences,
+        type: existing.type,
+        severity: existing.severity,
+        ...(existing.component ? { component: existing.component } : {}),
+        title: existing.title,
+      }),
+    ).catch(() => false);
     return boundSubmitReportResult({
       id: existing.id,
       duplicate: true,
@@ -1004,6 +1066,18 @@ export async function submitReport(
 
   store.reports = pruneOldTerminal([...store.reports, report]);
   saveReportStore(store);
+  await Promise.resolve(
+    publishFn(REPORT_SUBMITTED_TOPIC, {
+      id,
+      duplicate: false,
+      status: report.status,
+      occurrences: 1,
+      type: report.type,
+      severity: report.severity,
+      ...(report.component ? { component: report.component } : {}),
+      title: report.title,
+    }),
+  ).catch(() => false);
   return boundSubmitReportResult({
     id,
     duplicate: false,
@@ -1227,7 +1301,14 @@ export function listReports(
 
 export function updateReport(
   input: UpdateReportInput,
-  opts: { now?: Date; home?: string; env?: NodeJS.ProcessEnv } = {},
+  opts: {
+    now?: Date;
+    home?: string;
+    env?: NodeJS.ProcessEnv;
+    publishEvent?:
+      | ((topic: string, payload: Record<string, unknown>) => Promise<boolean> | boolean)
+      | undefined;
+  } = {},
 ): { report: FeedbackReport; notice: string } {
   const store = loadReportStore();
   const report = store.reports.find((r) => r.id === input.id);
@@ -1255,5 +1336,16 @@ export function updateReport(
   }
 
   saveReportStore(store);
+  const publishFn =
+    opts.publishEvent ??
+    ((topic: string, payload: Record<string, unknown>) =>
+      publishControlReportEvent(topic, payload, { env }));
+  void Promise.resolve(
+    publishFn(REPORT_UPDATED_TOPIC, {
+      id: report.id,
+      status: report.status,
+      ...(report.disposition ? { disposition: report.disposition } : {}),
+    }),
+  ).catch(() => false);
   return { report, notice: UNTRUSTED_NOTICE };
 }
