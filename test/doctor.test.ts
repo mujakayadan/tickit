@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
@@ -10,7 +10,15 @@ import {
   YOUTUBE_DEFAULT_SCOPE,
   youtubeCredentialsPath,
 } from "../plugins/ops-google/youtube-auth.ts";
-import { gitConfigEnvRow, googleYouTubeRow, readHubRow, signInFix } from "../scripts/doctor.ts";
+import {
+  gitConfigEnvRow,
+  gitWorktreeHookRow,
+  googleYouTubeRow,
+  prekHookRow,
+  readHubRow,
+  resolveGitRepoDirs,
+  signInFix,
+} from "../scripts/doctor.ts";
 
 const tempDirs: string[] = [];
 const prevOpsConfig = process.env.OPS_CONFIG;
@@ -247,5 +255,113 @@ describe("doctor gitConfigEnvRow", () => {
     assert.ok(invalidCount);
     assert.equal(invalidCount.area, "git");
     assert.equal(invalidCount.status, "WARN");
+
+    // Case-insensitive env lookup on Windows and malformed key names without section.key dot.
+    const winCaseEmpty = gitConfigEnvRow(
+      {
+        Git_Config_Count: "1",
+        Git_Config_Key_0: "credential.helper",
+        Git_Config_Value_0: "",
+      },
+      "win32",
+    );
+    assert.ok(winCaseEmpty);
+    assert.equal(winCaseEmpty.status, "WARN");
+
+    const badKey = gitConfigEnvRow(
+      {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "invalid_key_without_dot",
+        GIT_CONFIG_VALUE_0: "1",
+      },
+      "win32",
+    );
+    assert.ok(badKey);
+    assert.match(badKey.detail, /invalid config key/);
+  });
+});
+
+describe("doctor linked worktree pre-commit diagnostics (RPT-0126)", () => {
+  it("resolves linked-worktree commondir hooks and flags GIT_CONFIG_COUNT / git check-attr exit-128 failures", () => {
+    const base = mkdtempSync(join(tmpdir(), "ops-doctor-wt-"));
+    tempDirs.push(base);
+
+    const primaryRepo = join(base, "primary");
+    const commonGit = join(primaryRepo, ".git");
+    const wtGitDir = join(commonGit, "worktrees", "feat-branch");
+    const linkedWt = join(base, "linked-wt");
+    mkdirSync(join(commonGit, "hooks"), { recursive: true });
+    mkdirSync(wtGitDir, { recursive: true });
+    mkdirSync(linkedWt, { recursive: true });
+
+    const missingPrek = join(base, "missing-prek.exe");
+    writeFileSync(
+      join(commonGit, "hooks", "pre-commit"),
+      `#!/bin/sh\nPREK="${missingPrek}"\n`,
+      "utf8",
+    );
+    writeFileSync(join(wtGitDir, "commondir"), "../..\n", "utf8");
+    writeFileSync(join(linkedWt, ".git"), `gitdir: ${wtGitDir}\n`, "utf8");
+    writeFileSync(join(linkedWt, ".pre-commit-config.yaml"), "repos: []\n", "utf8");
+
+    const dirs = resolveGitRepoDirs(linkedWt);
+    assert.ok(dirs);
+    assert.equal(dirs.isLinkedWorktree, true);
+    assert.equal(dirs.commonDir, commonGit);
+
+    // prekHookRow resolves shared hooks from a linked worktree checkout.
+    const prekWarn = prekHookRow(linkedWt);
+    assert.ok(prekWarn);
+    assert.equal(prekWarn.status, "WARN");
+    assert.match(prekWarn.detail, /references missing/);
+
+    // Clean environment with no GIT_CONFIG_COUNT returns null.
+    assert.equal(
+      gitWorktreeHookRow({
+        cwd: linkedWt,
+        env: {},
+        platform: "win32",
+        probeCheckAttr: () => ({ ok: true, status: 0, stderr: "" }),
+      }),
+      null,
+    );
+
+    // Exported GIT_CONFIG_COUNT in a Windows linked worktree with pre-commit hooks warns even when outer probe passes.
+    const winExported = gitWorktreeHookRow({
+      cwd: linkedWt,
+      env: {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.https://github.com/.extraHeader",
+        GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic placeholder",
+      },
+      platform: "win32",
+      probeCheckAttr: () => ({ ok: true, status: 0, stderr: "" }),
+    });
+    assert.ok(winExported);
+    assert.equal(winExported.area, "git");
+    assert.equal(winExported.status, "WARN");
+    assert.match(winExported.detail, /Windows linked worktree.*GIT_CONFIG_COUNT=1/);
+    assert.match(winExported.fix ?? "", /Remove-Item Env:GIT_CONFIG_COUNT/);
+    assert.ok(!(winExported.fix ?? "").includes("git commit --no-verify"));
+
+    // Simulated exit 128 under hook GIT_DIR surfaces the exact failure status and scoped commit subshell fix.
+    const exit128 = gitWorktreeHookRow({
+      cwd: linkedWt,
+      env: {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "core.autocrlf",
+        GIT_CONFIG_VALUE_0: "false",
+      },
+      platform: "win32",
+      probeCheckAttr: () => ({
+        ok: false,
+        status: 128,
+        stderr: "fatal: unable to parse command-line config",
+      }),
+    });
+    assert.ok(exit128);
+    assert.equal(exit128.status, "WARN");
+    assert.match(exit128.detail, /exit 128.*unable to parse command-line config/);
+    assert.match(exit128.fix ?? "", /Remove-Item Env:GIT_CONFIG_COUNT/);
   });
 });

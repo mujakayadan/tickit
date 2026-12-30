@@ -34,6 +34,7 @@ const MEMORY_ONLY = new Set(["memory-harvest.ts", "memory-digest.ts"]);
 const CONTROL_ONLY = new Set(["suite.ts"]);
 const PROFILE_PLUGINS = new Set(["ops-core", "ops-control"]);
 const ENRICH_PLUGINS = new Set(["ops-fs"]);
+const BLIND_SECRET_PLUGINS = new Set(["ops-github", "ops-digitalocean", "ops-vercel"]);
 const check = process.argv.includes("--check");
 const sources = readdirSync(CORE_DIR).filter((f) => f.endsWith(".ts"));
 const header = (file: string) =>
@@ -51,7 +52,8 @@ for (const plugin of listPlugins()) {
       (plugin === "ops-memory" || !MEMORY_ONLY.has(f)) &&
       (plugin === "ops-control" || !CONTROL_ONLY.has(f)) &&
       (PROFILE_PLUGINS.has(plugin) || f !== "profile.ts") &&
-      (ENRICH_PLUGINS.has(plugin) || f !== "enrich.ts"),
+      (ENRICH_PLUGINS.has(plugin) || f !== "enrich.ts") &&
+      (BLIND_SECRET_PLUGINS.has(plugin) || f !== "blind-secrets.ts"),
   );
   if (!check) mkdirSync(dest, { recursive: true });
 

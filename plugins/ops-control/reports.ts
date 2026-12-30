@@ -521,6 +521,10 @@ const HUB_CONTEXT_RE =
   /127\.0\.0\.1:47821|\bread[- ]hub\b|\/mcp\/|ops-[a-z0-9-]+[-_]read|\bmodels_(?:route|account)\b/i;
 const PRIVILEGED_INTENT_RE =
   /\b(?:delete|destroy|remove|terminate|reboot|power[- ]?off|rollback|promote|visibility|public|private|privileged)\b/i;
+const HOST_POLICY_CLEANUP_RE =
+  /\b(?:codex|host(?:\s+process)?\s+policy|rejected\s+by\s+policy|execpolicy)\b[\s\S]*\b(?:remove-item|rm\s+-r|recursive\s+cleanup|temporary\s+(?:local\s+)?test)\b|\b(?:remove-item|recursive\s+cleanup)\b[\s\S]*\b(?:host(?:\s+process)?\s+policy|rejected\s+by\s+policy|execpolicy)\b/i;
+const GIT_WORKTREE_CHECK_ATTR_RE =
+  /\b(?:check-attr|check-added-large-files)\b[\s\S]*\b(?:128|GIT_CONFIG_COUNT|worktree)\b|\bGIT_CONFIG_COUNT\b[\s\S]*\b(?:pre-commit|prek|worktree|128)\b/i;
 
 function readProviderPrivilegedTools(pluginsDir: string, pluginName: string): string[] {
   const file = join(pluginsDir, pluginName, "provider.ts");
@@ -618,6 +622,20 @@ function computeDriftHints(params: {
   if (STALE_PREFIX_RE.test(corpus)) {
     hints.push(
       "Stale doubled MCP server name (`ops-<id>_ops-<id>-*`) detected. Recompile your harness bundle (`ops install --to <harness>` or `litemcp compile`) and restart the harness session.",
+    );
+  }
+  const hasOpsCoreShellDeny = diagnostics.recentAudit.some(
+    (entry) =>
+      entry.source === "hook" && entry.event === "beforeShell" && entry.decision === "deny",
+  );
+  if (!hasOpsCoreShellDeny && HOST_POLICY_CLEANUP_RE.test(corpus)) {
+    hints.push(
+      "No ops-core beforeShell denial matched in ~/.ops/audit (ops-core blocks carry `ops-core [<rule-id>]`). Codex's Windows host policy rejects compound commands combining process teardown with `Remove-Item -Recurse`; stop the process first, then run `ops temp clean <temp-subdir>`.",
+    );
+  }
+  if (GIT_WORKTREE_CHECK_ATTR_RE.test(corpus)) {
+    hints.push(
+      "Exported `GIT_CONFIG_COUNT` pairs on Windows can fail `git check-attr` (exit 128) inside linked-worktree `pre-commit` hooks. Run `ops doctor` and commit in a subshell clearing `Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_*, Env:GIT_CONFIG_VALUE_*` (never `--no-verify`).",
     );
   }
   return hints.slice(0, MAX_DRIFT_HINTS).map((hint) => truncate(hint, MAX_DRIFT_HINT_CHARS));

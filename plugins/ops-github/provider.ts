@@ -1,9 +1,18 @@
-import { execFile, spawn } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { TextDecoder } from "node:util";
-import { type ResolvedBinary, resolveBinary, tryParseJson } from "./lib/core/cli.ts";
-import { opsHome } from "./lib/core/config.ts";
+import {
+  type BwSecretItem,
+  extractBitwardenSecretField,
+  fetchBitwardenItemInMemory,
+  maskSecretsInText,
+  type ParsedBitwardenField,
+  parseBitwardenFieldSelector,
+  resolveBitwardenSessionToken,
+  validateBitwardenItemId,
+} from "./lib/core/blind-secrets.ts";
+import { resolveBinary, tryParseJson } from "./lib/core/cli.ts";
 import { checkPath } from "./lib/core/paths.ts";
 import { redact } from "./lib/core/redact.ts";
 import {
@@ -502,335 +511,7 @@ export function validateApiGetPath(rawPath: string): {
   return { cleanPath, decodedPath: current };
 }
 
-export type ParsedBitwardenField =
-  | { kind: "password" | "username" | "notes"; label: string }
-  | { kind: "custom"; fieldName: string; label: string };
-
-/** Parses a `bitwardenField` selector (`password`, `username`, `notes`, or `custom:<fieldName>`). */
-export function parseBitwardenFieldSelector(selector: string): ParsedBitwardenField {
-  if (selector === "password" || selector === "username" || selector === "notes") {
-    return { kind: selector, label: selector };
-  }
-  if (selector.startsWith("custom:")) {
-    const fieldName = selector.slice("custom:".length).trim();
-    if (!fieldName || hasSingleLineControlChars(fieldName)) {
-      throw new ToolError(
-        'Invalid bitwardenField: "custom:<fieldName>" requires a non-empty custom field name.',
-      );
-    }
-    return { kind: "custom", fieldName, label: `custom:${fieldName}` };
-  }
-  throw new ToolError(
-    'Invalid bitwardenField: must be "password", "username", "notes", or "custom:<fieldName>".',
-  );
-}
-
-export interface BwSecretItem {
-  id?: string | null;
-  notes?: string | null;
-  login?: {
-    username?: string | null;
-    password?: string | null;
-  } | null;
-  fields?: ReadonlyArray<{
-    name?: string | null;
-    value?: string | null;
-  }> | null;
-}
-
-const BITWARDEN_LOCKED_MESSAGE =
-  "Bitwarden vault is locked (no active session in ~/.ops/bitwarden.session or BW_SESSION). Run `ops bitwarden unlock` in your terminal (writes ~/.ops/bitwarden.session at mode 0600 and takes effect immediately with no restart), then retry.";
-
-function resolveOpsHomeForEnv(env: NodeJS.ProcessEnv): string {
-  if (env.OPS_HOME?.trim()) return env.OPS_HOME.trim();
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim();
-  if (home) return join(home, ".ops");
-  return opsHome();
-}
-
-function resolveBitwardenSessionToken(env: NodeJS.ProcessEnv = process.env): string {
-  const sessionPath = join(resolveOpsHomeForEnv(env), "bitwarden.session");
-  if (existsSync(sessionPath)) {
-    try {
-      const raw = readFileSync(sessionPath, "utf8").trim();
-      if (raw) return raw;
-    } catch {
-      // Fall back to BW_SESSION in env when session file is unreadable.
-    }
-  }
-  const fromEnv = env.BW_SESSION?.trim();
-  if (fromEnv) return fromEnv;
-  throw new ToolError(BITWARDEN_LOCKED_MESSAGE);
-}
-
-function unwrapShimTarget(shimPath: string): string | null {
-  try {
-    const text = readFileSync(shimPath, "utf8");
-    const anchored = text.match(/(?:%~dp0|%dp0%|\$basedir)[\\/]([^"'\s;%$]+?\.[cm]?[jt]s)\b/);
-    const loose = text.match(/node_modules[\\/][^"'\s$;]+?\.[cm]?[jt]s/);
-    const absolute = text.match(/["']((?:[A-Za-z]:[\\/]|\/)[^"'\r\n]+?\.[cm]?[jt]s)["']/);
-    for (const rel of [anchored?.[1], loose?.[0], absolute?.[1]]) {
-      if (!rel) continue;
-      const target = resolve(dirname(shimPath), rel);
-      if (existsSync(target)) return target;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function pathPresent(candidate: string): boolean {
-  try {
-    return !lstatSync(candidate).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function findBwInDirs(dirs: readonly string[], env: NodeJS.ProcessEnv): ResolvedBinary | undefined {
-  const isWin = process.platform === "win32";
-  const fileNames = isWin
-    ? [
-        ...(env.PATHEXT || process.env.PATHEXT || ".EXE;.CMD;.BAT")
-          .toLowerCase()
-          .split(";")
-          .filter(Boolean)
-          .map((ext) => `bw${ext}`),
-        "bw.ps1",
-      ]
-    : ["bw"];
-  for (const dir of dirs) {
-    if (!dir) continue;
-    for (const name of fileNames) {
-      const full = join(dir, name);
-      if (!pathPresent(full)) continue;
-      const lower = full.toLowerCase();
-      if (lower.endsWith(".cmd") || lower.endsWith(".bat") || lower.endsWith(".ps1")) {
-        const target = unwrapShimTarget(full);
-        if (target) return { command: process.execPath, prefixArgs: [target] };
-        continue;
-      }
-      return { command: full, prefixArgs: [] };
-    }
-  }
-  return undefined;
-}
-
-function windowsBitwardenDirs(env: NodeJS.ProcessEnv): string[] {
-  if (process.platform !== "win32") return [];
-  const dirs: string[] = [];
-  const localAppData = env.LOCALAPPDATA || process.env.LOCALAPPDATA;
-  if (localAppData) {
-    dirs.push(join(localAppData, "Microsoft", "WinGet", "Links"));
-    const packagesDir = join(localAppData, "Microsoft", "WinGet", "Packages");
-    if (existsSync(packagesDir)) {
-      try {
-        for (const entry of readdirSync(packagesDir)) {
-          if (entry.toLowerCase().startsWith("bitwarden.cli_")) {
-            dirs.push(join(packagesDir, entry));
-          }
-        }
-      } catch {
-        // Ignore unreadable WinGet package dir.
-      }
-    }
-    dirs.push(join(localAppData, "Programs", "Bitwarden CLI"));
-  }
-  const appData = env.APPDATA || process.env.APPDATA;
-  if (appData) dirs.push(join(appData, "npm"));
-  for (const pf of [
-    env.ProgramFiles || process.env.ProgramFiles,
-    env["ProgramFiles(x86)"] || process.env["ProgramFiles(x86)"],
-  ]) {
-    if (pf) dirs.push(join(pf, "Bitwarden CLI"));
-  }
-  return dirs;
-}
-
-function resolveBwBinary(env: NodeJS.ProcessEnv = process.env): ResolvedBinary {
-  const pathVal = env.PATH ?? env.Path ?? "";
-  const envDirs = [
-    join(resolveOpsHomeForEnv(env), "tools", "node_modules", ".bin"),
-    ...pathVal.split(delimiter).filter(Boolean),
-  ];
-  const fromEnv = findBwInDirs(envDirs, env);
-  if (fromEnv) return fromEnv;
-
-  if (env === process.env) {
-    try {
-      const resolved = resolveBinary("bw");
-      if (pathPresent(resolved.command)) return resolved;
-    } catch {
-      // Fall through to Windows AppData/WinGet directories.
-    }
-  }
-
-  const fromWin = findBwInDirs(windowsBitwardenDirs(env), env);
-  if (fromWin) return fromWin;
-
-  throw new ToolError(
-    'Required CLI "bw" (Bitwarden CLI) was not found. Run `ops setup ops-bitwarden` (or install `@bitwarden/cli` / `Bitwarden.CLI`) and unlock via `ops bitwarden unlock`.',
-  );
-}
-
-function fetchBitwardenItemInMemory(
-  itemId: string,
-  session: string,
-  env: NodeJS.ProcessEnv = process.env,
-  timeoutMs = 60_000,
-): Promise<BwSecretItem> {
-  const { command, prefixArgs } = resolveBwBinary(env);
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn(command, [...prefixArgs, "--nointeraction", "get", "item", itemId], {
-      env: { ...env, NO_COLOR: "1", BW_SESSION: session },
-      shell: false,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let prompted = false;
-    let promptWindow = "";
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill();
-      } catch {
-        // Process already exited.
-      }
-    }, timeoutMs);
-
-    const onData = (chunk: Buffer, stream: "stdout" | "stderr") => {
-      const text = chunk.toString("utf8");
-      if (stream === "stdout") stdout += text;
-      else stderr += text;
-      if (!prompted && promptWindow.length < 4096) {
-        promptWindow = (promptWindow + text).slice(-2048);
-        if (/Master password:|Email address:/i.test(promptWindow)) {
-          prompted = true;
-          try {
-            child.kill();
-          } catch {
-            // Process already exited.
-          }
-        }
-      }
-    };
-
-    child.stdout.on("data", (d: Buffer) => onData(d, "stdout"));
-    child.stderr.on("data", (d: Buffer) => onData(d, "stderr"));
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(
-        new ToolError(
-          `Failed to execute Bitwarden CLI: ${redact(err instanceof Error ? err.message : String(err))}`,
-        ),
-      );
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (prompted) {
-        reject(new ToolError(BITWARDEN_LOCKED_MESSAGE));
-        return;
-      }
-      if (timedOut) {
-        reject(new ToolError(`Bitwarden CLI timed out after ${String(timeoutMs)}ms.`));
-        return;
-      }
-      if (code !== 0) {
-        const probe = `${stderr}\n${stdout}`;
-        if (/vault is locked|session key is invalid/i.test(probe)) {
-          reject(new ToolError(BITWARDEN_LOCKED_MESSAGE));
-          return;
-        }
-        if (/not logged in|unauthenticated/i.test(probe)) {
-          reject(
-            new ToolError(
-              "Bitwarden CLI is not logged in. Run `bw login` and `ops bitwarden unlock` in your terminal, then retry.",
-            ),
-          );
-          return;
-        }
-        if (/more than one result/i.test(probe)) {
-          reject(
-            new ToolError(
-              "Multiple Bitwarden items matched that identifier. Pass the exact item UUID from bitwarden_search_items.",
-            ),
-          );
-          return;
-        }
-        if (/not found/i.test(probe)) {
-          reject(new ToolError(`Bitwarden item "${itemId}" was not found.`));
-          return;
-        }
-        reject(
-          new ToolError(
-            `Bitwarden CLI failed to read item "${itemId}" (exit code ${String(code)}). Run \`ops bitwarden unlock\` in your terminal and verify the item UUID.`,
-          ),
-        );
-        return;
-      }
-      try {
-        const parsed = JSON.parse(stdout) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          reject(new ToolError("Bitwarden CLI did not return a valid item object."));
-          return;
-        }
-        resolvePromise(parsed as BwSecretItem);
-      } catch {
-        reject(new ToolError("Bitwarden CLI did not return valid JSON for the requested item."));
-      }
-    });
-    child.stdin.end();
-  });
-}
-
-function extractBitwardenSecretField(
-  item: BwSecretItem,
-  itemId: string,
-  field: ParsedBitwardenField,
-): string {
-  let raw: string | null | undefined;
-  switch (field.kind) {
-    case "password":
-      raw = item.login?.password;
-      break;
-    case "username":
-      raw = item.login?.username;
-      break;
-    case "notes":
-      raw = item.notes;
-      break;
-    case "custom": {
-      const match = (item.fields ?? []).find((f) => f?.name === field.fieldName);
-      if (!match) {
-        throw new ToolError(
-          `Custom field "${field.fieldName}" was not found on Bitwarden item "${itemId}".`,
-        );
-      }
-      raw = match.value;
-      break;
-    }
-    default: {
-      const unreachable: never = field;
-      throw new Error(`Unhandled Bitwarden field selector: ${String(unreachable)}`);
-    }
-  }
-  if (typeof raw !== "string" || raw.length === 0) {
-    throw new ToolError(
-      `Bitwarden item "${itemId}" has an empty or missing "${field.label}" value.`,
-    );
-  }
-  if (raw.indexOf("\u0000") !== -1) {
-    throw new ToolError(
-      `Bitwarden item "${itemId}" field "${field.label}" contains a NUL byte and cannot be set as a GitHub secret.`,
-    );
-  }
-  return raw;
-}
+export { type BwSecretItem, type ParsedBitwardenField, parseBitwardenFieldSelector };
 
 export interface SecretProvisionOptions {
   env?: NodeJS.ProcessEnv | undefined;
@@ -870,10 +551,7 @@ export async function provisionSecretFromBitwarden(
       `Invalid secretName "${input.secretName}": GitHub reserves the GITHUB_ prefix for built-in secrets.`,
     );
   }
-  const itemId = notFlag(input.bitwardenItemId.trim(), "bitwardenItemId");
-  if (!itemId || hasControlChars(itemId)) {
-    throw new ToolError("Invalid bitwardenItemId.");
-  }
+  const itemId = validateBitwardenItemId(input.bitwardenItemId);
   const parsedField = parseBitwardenFieldSelector(input.bitwardenField);
   const expectedConfirm = repoSecretConfirmFor(input.repo, input.secretName);
   if (input.confirm !== expectedConfirm) {
@@ -895,12 +573,7 @@ export async function provisionSecretFromBitwarden(
       parse: "text",
     });
   } catch (err) {
-    let safeMessage = errorMessage(err).split(secretValue).join("[REDACTED]");
-    const trimmed = secretValue.trim();
-    if (trimmed.length > 0 && trimmed !== secretValue) {
-      safeMessage = safeMessage.split(trimmed).join("[REDACTED]");
-    }
-    throw new ToolError(redact(safeMessage));
+    throw new ToolError(maskSecretsInText(errorMessage(err), [secretValue]));
   }
 
   return {
@@ -980,6 +653,7 @@ interface RestOpenPullRequest {
   html_url?: string | undefined;
   url?: string | undefined;
   body?: string | null | undefined;
+  draft?: boolean | undefined;
 }
 
 async function queryOpenPrByHeadBase(
@@ -987,7 +661,7 @@ async function queryOpenPrByHeadBase(
   repoSlug: string,
   head: string,
   base: string,
-): Promise<{ number: number; url: string; body: string } | undefined> {
+): Promise<{ number: number; url: string; body: string; draft: boolean } | undefined> {
   const repoOwner = repoSlug.split("/")[0] ?? "";
   const headFilter = head.includes(":")
     ? head
@@ -1005,6 +679,7 @@ async function queryOpenPrByHeadBase(
     number: first.number,
     url,
     body: first.body ?? "",
+    draft: Boolean(first.draft),
   };
 }
 
@@ -3086,6 +2761,7 @@ const tools = [
             url: existing.url,
             repo: a.repo,
             number: existing.number,
+            draft: existing.draft,
             alreadyExists: true,
             ...(updated ? { updated: true } : {}),
             watchCommand: `ops github pr-wait ${a.repo}#${String(existing.number)}`,
@@ -3097,19 +2773,22 @@ const tools = [
             url: parsedFromErr.url,
             repo: a.repo,
             number: parsedFromErr.number,
+            draft: Boolean(a.draft),
             alreadyExists: true,
             watchCommand: `ops github pr-wait ${a.repo}#${String(parsedFromErr.number)}`,
           };
         }
         throw err;
       }
+      const draft = Boolean(a.draft);
       const numMatch = /\/pull\/([0-9]+)$/.exec(url);
-      if (!numMatch?.[1]) return { url, repo: a.repo };
+      if (!numMatch?.[1]) return { url, repo: a.repo, draft };
       const prNumber = Number(numMatch[1]);
       return {
         url,
         repo: a.repo,
         number: prNumber,
+        draft,
         watchCommand: `ops github pr-wait ${a.repo}#${prNumber}`,
       };
     },

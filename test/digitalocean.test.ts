@@ -7,11 +7,13 @@ import { deepMerge, loadConfig } from "../packages/core/config.ts";
 import { callTool, toolsForTier } from "../packages/core/mcp-server.ts";
 import type { Config } from "../packages/core/types.ts";
 import {
+  appSecretConfirmFor,
   doPaginate,
   fetchAppLogsText,
   listAllDroplets,
   parseDoctlToken,
   resolveToken,
+  updateAppComponentSecrets,
 } from "../plugins/ops-digitalocean/client.ts";
 import { ToolError } from "../plugins/ops-digitalocean/lib/core/schema-helpers.ts";
 import digitalocean from "../plugins/ops-digitalocean/provider.ts";
@@ -403,6 +405,272 @@ describe("ops-digitalocean GPU and Droplet tools", () => {
         if (origOpsHome === undefined) delete process.env.OPS_HOME;
         else process.env.OPS_HOME = origOpsHome;
       }
+    });
+  });
+});
+
+describe("digitalocean_app_secret_set blind App Platform secret injection (RPT-0130)", () => {
+  it("merges Bitwarden and .env secrets into component RUN_TIME SECRET envs, preserves existing EV[1:...] entries, and never leaks secret values", async () => {
+    await withTempDir(async (dir) => {
+      const appId = "00000000-1111-2222-3333-444444444444";
+      const envFilePath = join(dir, ".env.production");
+      const rawGatewaySecret = "vck_super_secret_gateway_key_9988776655";
+      const rawDbSecret = "postgres://app:ultra_secret_db_pw_112233@db.example.com:5432/prod";
+      writeFileSync(
+        envFilePath,
+        `# production secrets\nAI_GATEWAY_API_KEY="${rawGatewaySecret}"\nPUBLIC_NAME=acme\n`,
+        { encoding: "utf8", mode: 0o600 },
+      );
+      writeFileSync(join(dir, "bitwarden.session"), "bw-live-session-tok\n", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+
+      const env = {
+        OPS_HOME: join(dir, "ops-home"),
+        BW_SESSION: "bw-live-session-tok",
+        DIGITALOCEAN_ACCESS_TOKEN: "dop_v1_fake_do_token",
+      };
+
+      assert.equal(appSecretConfirmFor(appId, "api"), `secret:${appId}:api`);
+
+      // Confirmation mismatch & ambiguous target fail before any network call.
+      await assert.rejects(
+        () =>
+          updateAppComponentSecrets(
+            {
+              appId,
+              component: "api",
+              scope: "RUN_TIME",
+              envFile: { path: envFilePath, keys: ["AI_GATEWAY_API_KEY"] },
+              confirm: "wrong",
+            },
+            undefined,
+            { env, allowedRoots: [dir] },
+          ),
+        /Confirmation mismatch/,
+      );
+
+      await assert.rejects(
+        () =>
+          updateAppComponentSecrets(
+            {
+              appId,
+              component: "api",
+              appLevel: true,
+              scope: "RUN_TIME",
+              envFile: { path: envFilePath, keys: ["AI_GATEWAY_API_KEY"] },
+              confirm: `secret:${appId}:app`,
+            },
+            undefined,
+            { env, allowedRoots: [dir] },
+          ),
+        /not both/,
+      );
+
+      // Rejects .env path outside allowedRoots.
+      await assert.rejects(
+        () =>
+          updateAppComponentSecrets(
+            {
+              appId,
+              component: "api",
+              scope: "RUN_TIME",
+              envFile: { path: envFilePath, keys: ["AI_GATEWAY_API_KEY"] },
+              confirm: `secret:${appId}:api`,
+            },
+            undefined,
+            { env, allowedRoots: [join(dir, "other-root")] },
+          ),
+        /outside providers\.digitalocean\.scope\.allowedRoots/,
+      );
+
+      let capturedPutBody: Record<string, unknown> | undefined;
+      await withMockFetch(
+        (url, init) => {
+          const method = init?.method ?? "GET";
+          if (method === "GET" && url === `https://api.digitalocean.com/v2/apps/${appId}`) {
+            return new Response(
+              JSON.stringify({
+                app: {
+                  id: appId,
+                  spec: {
+                    name: "acme-backend",
+                    region: "nyc",
+                    services: [
+                      {
+                        name: "api",
+                        envs: [
+                          {
+                            key: "EXISTING_JWT_SECRET",
+                            scope: "RUN_TIME",
+                            type: "SECRET",
+                            value: "EV[1:keep_me_intact_ciphertext==]",
+                          },
+                          {
+                            key: "DATABASE_URL",
+                            scope: "RUN_AND_BUILD_TIME",
+                            type: "SECRET",
+                            value: "EV[1:old_db_ciphertext==]",
+                          },
+                          {
+                            key: "LOG_LEVEL",
+                            scope: "RUN_TIME",
+                            type: "GENERAL",
+                            value: "info",
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          if (method === "PUT" && url === `https://api.digitalocean.com/v2/apps/${appId}`) {
+            capturedPutBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+            const spec = capturedPutBody.spec as {
+              name: string;
+              services: Array<{ name: string; envs: Array<Record<string, string>> }>;
+            };
+            const encryptedServices = spec.services.map((svc) => ({
+              ...svc,
+              envs: svc.envs.map((e) =>
+                e.type === "SECRET" && !String(e.value).startsWith("EV[")
+                  ? { ...e, value: `EV[1:encrypted_${e.key}==]` }
+                  : e,
+              ),
+            }));
+            return new Response(
+              JSON.stringify({
+                app: {
+                  id: appId,
+                  pending_deployment: { id: "dep-uuid-1234" },
+                  spec: {
+                    ...spec,
+                    services: encryptedServices,
+                  },
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ message: "unexpected" }), { status: 404 });
+        },
+        async () => {
+          const result = await updateAppComponentSecrets(
+            {
+              appId,
+              component: "api",
+              scope: "RUN_TIME",
+              envFile: { path: envFilePath, keys: ["AI_GATEWAY_API_KEY"] },
+              bitwardenMappings: [
+                {
+                  envKey: "DATABASE_URL",
+                  itemId: "11111111-2222-3333-4444-555555555555",
+                  field: "custom:DATABASE_URL",
+                },
+              ],
+              confirm: `secret:${appId}:api`,
+            },
+            undefined,
+            {
+              env,
+              allowedRoots: [dir],
+              fetchItem: async (itemId) => ({
+                id: itemId,
+                fields: [{ name: "DATABASE_URL", value: rawDbSecret }],
+              }),
+            },
+          );
+
+          assert.deepEqual(result, {
+            appId,
+            appName: "acme-backend",
+            target: "services:api",
+            scope: "RUN_TIME",
+            keysUpdated: ["AI_GATEWAY_API_KEY", "DATABASE_URL"],
+            createdKeys: ["AI_GATEWAY_API_KEY"],
+            replacedKeys: ["DATABASE_URL"],
+            encryptedVerified: true,
+            deploymentId: "dep-uuid-1234",
+            watchCommand: `ops do deploy-wait ${appId}`,
+          });
+
+          // Result never contains raw secret values, EV[...] ciphertexts, or secret lengths.
+          const serializedResult = JSON.stringify(result);
+          assert.equal(serializedResult.includes(rawGatewaySecret), false);
+          assert.equal(serializedResult.includes(rawDbSecret), false);
+          assert.equal(serializedResult.includes("EV["), false);
+
+          // Outbound PUT preserved EXISTING_JWT_SECRET's EV[1:...] and LOG_LEVEL while injecting new SECRET values.
+          const sentSpec = capturedPutBody?.spec as {
+            services: Array<{ envs: Array<Record<string, string>> }>;
+          };
+          const sentEnvs = sentSpec.services[0]?.envs ?? [];
+          assert.deepEqual(
+            sentEnvs.find((e) => e.key === "EXISTING_JWT_SECRET"),
+            {
+              key: "EXISTING_JWT_SECRET",
+              scope: "RUN_TIME",
+              type: "SECRET",
+              value: "EV[1:keep_me_intact_ciphertext==]",
+            },
+          );
+          assert.deepEqual(
+            sentEnvs.find((e) => e.key === "AI_GATEWAY_API_KEY"),
+            {
+              key: "AI_GATEWAY_API_KEY",
+              scope: "RUN_TIME",
+              type: "SECRET",
+              value: rawGatewaySecret,
+            },
+          );
+          assert.deepEqual(
+            sentEnvs.find((e) => e.key === "DATABASE_URL"),
+            {
+              key: "DATABASE_URL",
+              scope: "RUN_TIME",
+              type: "SECRET",
+              value: rawDbSecret,
+            },
+          );
+        },
+      );
+
+      // Masks secret material if DigitalOcean API echoes any payload fragment on error.
+      await withMockFetch(
+        () =>
+          new Response(
+            JSON.stringify({
+              id: "bad_request",
+              message: `invalid spec value ${rawGatewaySecret}`,
+            }),
+            { status: 400 },
+          ),
+        async () => {
+          await assert.rejects(
+            () =>
+              updateAppComponentSecrets(
+                {
+                  appId,
+                  component: "api",
+                  scope: "RUN_TIME",
+                  envFile: { path: envFilePath, keys: ["AI_GATEWAY_API_KEY"] },
+                  confirm: `secret:${appId}:api`,
+                },
+                undefined,
+                { env, allowedRoots: [dir] },
+              ),
+            (err: Error) => {
+              assert.equal(err.message.includes(rawGatewaySecret), false);
+              assert.ok(err.message.includes("[REDACTED]"));
+              return true;
+            },
+          );
+        },
+      );
     });
   });
 });
