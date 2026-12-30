@@ -9,6 +9,7 @@ import { callTool, render, toolsForTier } from "../packages/core/mcp-server.ts";
 import type { Cli, ToolContext } from "../packages/core/types.ts";
 import github, {
   boundApiGetResponse,
+  buildDiscussionSearchQuery,
   buildWorkflowDispatchArgs,
   ensurePromotePr,
   filterAndFormatRepos,
@@ -19,6 +20,7 @@ import github, {
   repoArchiveConfirmFor,
   repoRenameConfirmFor,
   repoSecretConfirmFor,
+  resolveDiscussionCategory,
   sliceFailedRunLogs,
   validateApiGetPath,
 } from "../plugins/ops-github/provider.ts";
@@ -1687,5 +1689,475 @@ process.stdout.write(JSON.stringify({
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("GitHub Discussions tools and github_repo_fork", () => {
+  const categories = [
+    { id: "DIC_general", name: "General", slug: "general", isAnswerable: false },
+    { id: "DIC_qa", name: "Q&A", slug: "q-a", isAnswerable: true },
+  ];
+
+  it("resolves discussion categories by slug then case-insensitive name", () => {
+    assert.equal(resolveDiscussionCategory(categories, "q-a").id, "DIC_qa");
+    assert.equal(resolveDiscussionCategory(categories, "q&a").id, "DIC_qa");
+    assert.equal(resolveDiscussionCategory(categories, "GENERAL").id, "DIC_general");
+    assert.throws(
+      () => resolveDiscussionCategory(categories, "unknown"),
+      /not found.*Available categories: general \(General\), q-a \(Q&A\)/,
+    );
+  });
+
+  it("builds scoped discussion search queries and rejects repo: overrides", () => {
+    assert.equal(
+      buildDiscussionSearchQuery({
+        repo: "fastapi/fastapi",
+        search: "is:unanswered",
+        categorySlug: "q-a",
+        orderBy: "UPDATED_AT",
+        direction: "DESC",
+      }),
+      "repo:fastapi/fastapi category:q-a sort:updated-desc is:unanswered",
+    );
+    assert.equal(
+      buildDiscussionSearchQuery({
+        repo: "fastapi/fastapi",
+        search: "sort:created-asc pydantic",
+        orderBy: "UPDATED_AT",
+        direction: "DESC",
+      }),
+      "repo:fastapi/fastapi sort:created-asc pydantic",
+    );
+    assert.throws(
+      () =>
+        buildDiscussionSearchQuery({
+          repo: "fastapi/fastapi",
+          search: "repo:other/repo bug",
+          orderBy: "UPDATED_AT",
+          direction: "DESC",
+        }),
+      /use the `repo` parameter/,
+    );
+    assert.throws(
+      () =>
+        buildDiscussionSearchQuery({
+          repo: "fastapi/fastapi",
+          search: "(org:other) bug",
+          orderBy: "UPDATED_AT",
+          direction: "DESC",
+        }),
+      /use the `repo` parameter/,
+    );
+    assert.throws(
+      () =>
+        buildDiscussionSearchQuery({
+          repo: "fastapi/fastapi",
+          search: "bug OR feature",
+          orderBy: "UPDATED_AT",
+          direction: "DESC",
+        }),
+      /Boolean 'OR' is not allowed/,
+    );
+  });
+
+  it("lists discussions directly and with category/search filters via gh api graphql", async () => {
+    const tool = findTool("github_discussion_list");
+    assert.equal(tool.tier, "read");
+    const calls: Array<{
+      args: string[];
+      payload: { query: string; variables: Record<string, unknown> };
+    }> = [];
+
+    const cli = (async (args: string[], opts?: { input?: string }) => {
+      const payload = JSON.parse(opts?.input ?? "{}") as {
+        query: string;
+        variables: Record<string, unknown>;
+      };
+      calls.push({ args, payload });
+      if (
+        payload.query.includes("discussionCategories") &&
+        !payload.query.includes("discussions(") &&
+        !payload.query.includes("search(")
+      ) {
+        return {
+          data: {
+            repository: {
+              id: "R_1",
+              hasDiscussionsEnabled: true,
+              discussionCategories: { nodes: categories },
+            },
+          },
+        };
+      }
+      if (payload.query.includes("search(")) {
+        return {
+          data: {
+            repository: {
+              hasDiscussionsEnabled: true,
+              discussionCategories: { nodes: categories },
+            },
+            search: {
+              discussionCount: 1,
+              nodes: [
+                {
+                  id: "D_2",
+                  number: 42,
+                  title: "Unanswered question",
+                  url: "https://github.com/acme/app/discussions/42",
+                  createdAt: "2026-12-01T00:00:00Z",
+                  updatedAt: "2026-12-02T00:00:00Z",
+                  isAnswered: false,
+                  author: { login: "alice" },
+                  category: { id: "DIC_qa", name: "Q&A", slug: "q-a" },
+                  comments: { totalCount: 3 },
+                  labels: { nodes: [{ name: "question" }] },
+                },
+              ],
+            },
+          },
+        };
+      }
+      return {
+        data: {
+          repository: {
+            hasDiscussionsEnabled: true,
+            discussionCategories: { nodes: categories },
+            discussions: {
+              totalCount: 1,
+              nodes: [
+                {
+                  id: "D_1",
+                  number: 10,
+                  title: "Roadmap proposal",
+                  url: "https://github.com/acme/app/discussions/10",
+                  createdAt: "2026-12-01T00:00:00Z",
+                  updatedAt: "2026-12-05T00:00:00Z",
+                  isAnswered: true,
+                  author: { login: "bob" },
+                  category: { id: "DIC_general", name: "General", slug: "general" },
+                  comments: { totalCount: 5 },
+                  labels: { nodes: [{ name: "enhancement" }] },
+                },
+              ],
+            },
+          },
+        },
+      };
+    }) as unknown as Cli;
+
+    const direct = (await tool.run(
+      { repo: "acme/app", orderBy: "UPDATED_AT", direction: "DESC", limit: 20 },
+      { cli } as unknown as ToolContext,
+    )) as {
+      discussions: Array<Record<string, unknown>>;
+      discussionCategories: unknown[];
+      totalCount: number;
+    };
+    assert.deepEqual(calls[0]?.args, ["api", "graphql", "--input", "-"]);
+    assert.equal(direct.totalCount, 1);
+    assert.equal(direct.discussionCategories.length, 2);
+    assert.deepEqual(direct.discussions[0], {
+      number: 10,
+      id: "D_1",
+      title: "Roadmap proposal",
+      url: "https://github.com/acme/app/discussions/10",
+      category: { id: "DIC_general", name: "General", slug: "general" },
+      author: "bob",
+      createdAt: "2026-12-01T00:00:00Z",
+      updatedAt: "2026-12-05T00:00:00Z",
+      isAnswered: true,
+      commentsCount: 5,
+      labels: ["enhancement"],
+    });
+
+    calls.length = 0;
+    const searched = (await tool.run(
+      {
+        repo: "acme/app",
+        category: "Q&A",
+        search: "is:unanswered",
+        orderBy: "CREATED_AT",
+        direction: "ASC",
+        limit: 10,
+      },
+      { cli } as unknown as ToolContext,
+    )) as { discussions: Array<{ number: number }>; totalCount: number };
+    assert.equal(calls.length, 2);
+    assert.equal(
+      calls[1]?.payload.variables.searchQuery,
+      "repo:acme/app category:q-a sort:created-asc is:unanswered",
+    );
+    assert.equal(searched.totalCount, 1);
+    assert.equal(searched.discussions[0]?.number, 42);
+  });
+
+  it("views a single discussion with comments, replies, and pagination cursor", async () => {
+    const tool = findTool("github_discussion_view");
+    assert.equal(tool.tier, "read");
+    const cli = (async (_args: string[], opts?: { input?: string }) => {
+      const payload = JSON.parse(opts?.input ?? "{}") as { variables: Record<string, unknown> };
+      assert.equal(payload.variables.number, 42);
+      assert.equal(payload.variables.commentsLimit, 20);
+      assert.equal(payload.variables.repliesLimit, 10);
+      return {
+        data: {
+          repository: {
+            discussion: {
+              id: "D_42",
+              number: 42,
+              title: "Support feature X",
+              body: "Proposal body",
+              url: "https://github.com/acme/app/discussions/42",
+              createdAt: "2026-12-01T00:00:00Z",
+              updatedAt: "2026-12-02T00:00:00Z",
+              isAnswered: false,
+              authorAssociation: "CONTRIBUTOR",
+              author: { login: "alice" },
+              category: { id: "DIC_qa", name: "Q&A", slug: "q-a" },
+              labels: { nodes: [{ name: "feature" }] },
+              comments: {
+                totalCount: 1,
+                pageInfo: { hasNextPage: true, endCursor: "CURSOR_1" },
+                nodes: [
+                  {
+                    id: "DC_1",
+                    author: { login: "maintainer" },
+                    authorAssociation: "MEMBER",
+                    body: "Looks good",
+                    createdAt: "2026-12-01T12:00:00Z",
+                    isMinimized: false,
+                    minimizedReason: null,
+                    replies: {
+                      totalCount: 1,
+                      nodes: [
+                        {
+                          id: "DC_2",
+                          author: { login: "alice" },
+                          authorAssociation: "CONTRIBUTOR",
+                          body: "Thanks!",
+                          createdAt: "2026-12-01T13:00:00Z",
+                          isMinimized: true,
+                          minimizedReason: "RESOLVED",
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      };
+    }) as unknown as Cli;
+
+    const view = (await tool.run(
+      { repo: "acme/app", number: 42, commentsLimit: 20, repliesLimit: 10 },
+      { cli } as unknown as ToolContext,
+    )) as {
+      id: string;
+      authorAssociation: string;
+      commentsPageInfo: { hasNextPage: boolean; endCursor: string | null };
+      comments: Array<{
+        id: string;
+        replies: Array<{ id: string; minimizedReason: string | null }>;
+      }>;
+    };
+    assert.equal(view.id, "D_42");
+    assert.equal(view.authorAssociation, "CONTRIBUTOR");
+    assert.deepEqual(view.commentsPageInfo, { hasNextPage: true, endCursor: "CURSOR_1" });
+    assert.equal(view.comments[0]?.id, "DC_1");
+    assert.equal(view.comments[0]?.replies[0]?.id, "DC_2");
+    assert.equal(view.comments[0]?.replies[0]?.minimizedReason, "RESOLVED");
+  });
+
+  it("creates a discussion and posts comments or threaded replies via GraphQL", async () => {
+    const createTool = findTool("github_discussion_create");
+    const commentTool = findTool("github_discussion_comment");
+    assert.equal(createTool.tier, "write");
+    assert.equal(commentTool.tier, "write");
+
+    let discussionsEnabled = true;
+    const mutations: Array<Record<string, unknown>> = [];
+    const cli = (async (_args: string[], opts?: { input?: string }) => {
+      const payload = JSON.parse(opts?.input ?? "{}") as {
+        query: string;
+        variables: Record<string, unknown>;
+      };
+      if (payload.query.includes("discussionCategories")) {
+        return {
+          data: {
+            repository: {
+              id: "R_123",
+              hasDiscussionsEnabled: discussionsEnabled,
+              discussionCategories: { nodes: categories },
+            },
+          },
+        };
+      }
+      if (payload.query.includes("createDiscussion")) {
+        mutations.push(payload.variables);
+        return {
+          data: {
+            createDiscussion: {
+              discussion: {
+                id: "D_99",
+                number: 99,
+                title: payload.variables.title,
+                url: "https://github.com/acme/app/discussions/99",
+                category: { id: "DIC_qa", name: "Q&A", slug: "q-a" },
+              },
+            },
+          },
+        };
+      }
+      if (payload.query.includes("discussion(number:")) {
+        return { data: { repository: { discussion: { id: "D_99" } } } };
+      }
+      if (payload.query.includes("addDiscussionComment")) {
+        mutations.push(payload.variables);
+        return {
+          data: {
+            addDiscussionComment: {
+              comment: {
+                id: "DC_new",
+                url: "https://github.com/acme/app/discussions/99#discussioncomment-1",
+                createdAt: "2026-12-30T00:00:00Z",
+              },
+            },
+          },
+        };
+      }
+      throw new Error("Unexpected GraphQL query");
+    }) as unknown as Cli;
+
+    const created = await createTool.run(
+      { repo: "acme/app", category: "Q&A", title: "New idea", body: "Details" },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(created, {
+      number: 99,
+      id: "D_99",
+      url: "https://github.com/acme/app/discussions/99",
+      title: "New idea",
+      category: { id: "DIC_qa", name: "Q&A", slug: "q-a" },
+    });
+    assert.equal(mutations[0]?.categoryId, "DIC_qa");
+
+    const reply = await commentTool.run(
+      { repo: "acme/app", number: 99, body: "Threaded reply", replyToId: "DC_1" },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(reply, {
+      id: "DC_new",
+      url: "https://github.com/acme/app/discussions/99#discussioncomment-1",
+      createdAt: "2026-12-30T00:00:00Z",
+    });
+    assert.deepEqual(mutations[1]?.input, {
+      discussionId: "D_99",
+      body: "Threaded reply",
+      replyToId: "DC_1",
+    });
+
+    discussionsEnabled = false;
+    await assert.rejects(
+      async () =>
+        createTool.run({ repo: "acme/app", category: "general", title: "T", body: "B" }, {
+          cli,
+        } as unknown as ToolContext),
+      /Discussions are not enabled/,
+    );
+  });
+
+  it("forks upstream repositories and enforces org owner scope without blocking upstream owners", async () => {
+    const forkTool = findTool("github_repo_fork");
+    assert.equal(forkTool.tier, "write");
+    const calls: Array<{ args: string[]; input?: string | undefined }> = [];
+    const cli = (async (args: string[], opts?: { input?: string }) => {
+      calls.push({ args, input: opts?.input });
+      return {
+        full_name: "my-org/custom-fastapi",
+        html_url: "https://github.com/my-org/custom-fastapi",
+        default_branch: "master",
+      };
+    }) as unknown as Cli;
+
+    const forked = await forkTool.run(
+      {
+        repo: "fastapi/fastapi",
+        org: "my-org",
+        name: "custom-fastapi",
+        defaultBranchOnly: true,
+      },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(forked, {
+      fullName: "my-org/custom-fastapi",
+      url: "https://github.com/my-org/custom-fastapi",
+      defaultBranch: "master",
+    });
+    assert.deepEqual(calls[0]?.args, [
+      "api",
+      "-X",
+      "POST",
+      "repos/fastapi/fastapi/forks",
+      "--input",
+      "-",
+    ]);
+    assert.deepEqual(JSON.parse(calls[0]?.input ?? "{}"), {
+      organization: "my-org",
+      name: "custom-fastapi",
+      default_branch_only: true,
+    });
+
+    await assert.rejects(
+      async () =>
+        forkTool.run({ repo: "fastapi/fastapi", name: "bad.git", defaultBranchOnly: false }, {
+          cli,
+        } as unknown as ToolContext),
+      /must not be "\.", "\.\.", or end with "\.git"/,
+    );
+
+    await assert.rejects(
+      async () =>
+        forkTool.run({ repo: "fastapi/..", defaultBranchOnly: false }, {
+          cli,
+        } as unknown as ToolContext),
+      /Invalid repo "\.\."/,
+    );
+
+    // Scope check requires target org when scope.owners is configured, permits external upstream repo when org is allowed, and blocks disallowed target orgs.
+    const cfg = deepMerge(loadConfig(), {
+      providers: { github: { scope: { owners: ["allowed-org"] } } },
+    });
+    assert.match(
+      String(
+        (await forkTool.scope?.(
+          { repo: "fastapi/fastapi", defaultBranchOnly: false },
+          cfg.providers.github as never,
+          { cfg } as unknown as ToolContext,
+        )) ?? "",
+      ),
+      /org is required when providers\.github\.scope\.owners is configured/,
+    );
+    assert.equal(
+      forkTool.scope?.(
+        { repo: "fastapi/fastapi", org: "allowed-org", defaultBranchOnly: false },
+        cfg.providers.github as never,
+        { cfg } as unknown as ToolContext,
+      ),
+      undefined,
+    );
+    const writeTools = toolsForTier(github, "write", cfg);
+    await assert.rejects(
+      () =>
+        callTool(
+          github,
+          writeTools,
+          "github_repo_fork",
+          { repo: "fastapi/fastapi", org: "other-org" },
+          cfg,
+        ),
+      /Scope policy: owner "other-org" is not in/,
+    );
   });
 });
