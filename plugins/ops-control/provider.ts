@@ -456,8 +456,14 @@ const tools = [
     title: "List feedback reports",
     tier: "read",
     description:
-      "List local suite feedback reports from ~/.ops/feedback/reports.json, sorted active-first and newest-first, with an untrusted-data notice.",
+      "List or fetch local suite feedback reports from ~/.ops/feedback/reports.json by id/ids or status/type/component filters, sorted active-first and newest-first with offset pagination, valid JSON page bounding, and an untrusted-data notice.",
     input: obj({
+      id: str("Single report ID to fetch, e.g. RPT-0001.", { pattern: "^RPT-[0-9]{4,8}$" }),
+      ids: list(
+        str("Report ID, e.g. RPT-0001.", { pattern: "^RPT-[0-9]{4,8}$" }),
+        "Specific report IDs to fetch.",
+        { maxItems: 50 },
+      ),
       status: oneOf(
         [...REPORT_STATUSES, "active", "all"] as const,
         "Filter by report status, 'active' (open/triaged/in_progress), or 'all'.",
@@ -471,6 +477,10 @@ const tools = [
         "Include full embedded diagnostics & recentAudit blobs (default false to keep list output compact).",
         false,
       ),
+      offset: int("Zero-based offset into matching reports for pagination.", {
+        minimum: 0,
+        default: 0,
+      }),
       limit: int("Maximum reports to return.", { minimum: 1, maximum: MAX_REPORTS, default: 50 }),
     }),
     run: (a) => listReports(a),

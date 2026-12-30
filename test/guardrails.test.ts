@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { describe, it } from "vitest";
 import { evaluateShell } from "../packages/core/policy.ts";
 import type { Decision, ShellRule } from "../packages/core/types.ts";
+import { createCoreGuardHandlers } from "../plugins/ops-core/hooks/core-guard.ts";
 import {
   currentBranch,
   EXEC_TOOL,
@@ -584,6 +585,146 @@ describe("PowerShell file-write, temp cleanup, and loopback smoke-test guardrail
       "taskkill /IM services.exe /F",
     ]) {
       assert.equal(decide(cmd, sandboxedRules), "deny", cmd);
+    }
+  });
+
+  it("recognizes .NET/cmdlet OS temp roots, tracks Get-Item/Resolve-Path derived vars, and denies root/wildcard/traversal deletes (RPT-0115)", () => {
+    const wsRoot = mkdtempSync(join(tmpdir(), "ops-rpt0115-ws-"));
+    const decideWithWs = (command: string) =>
+      evaluateShell(normalizeCommand(command), SHELL_RULES, {
+        harness: "codex",
+        event: "beforeShell",
+        cwd: wsRoot,
+        workspaceRoots: [wsRoot],
+        command,
+      }).permission;
+
+    try {
+      // Verified OS temp subdirectory cleanups across [IO.Path]::GetTempPath(), [System.IO.Path]::GetTempPath(),
+      // (Get-Item $env:TEMP).FullName, (Resolve-Path $env:TEMP).Path, New-Item, Get-Item LinkType guards,
+      // Resolve-Path, inline Join-Path, and [System.IO.Directory]::Delete.
+      for (const cmd of [
+        '$dir = Join-Path ([IO.Path]::GetTempPath()) "staging-lf-check"; $item = Get-Item -LiteralPath $dir -Force; if (-not $item.LinkType) { Remove-Item -LiteralPath $item.FullName -Recurse -Force }',
+        '$dir = Join-Path ([System.IO.Path]::GetTempPath()) ("staging-" + [guid]::NewGuid().ToString("N")); $item = Get-Item -LiteralPath $dir -Force; if ($null -eq $item.LinkType -and $item.FullName.StartsWith([System.IO.Path]::GetTempPath())) { Remove-Item -LiteralPath $item.FullName -Recurse -Force }',
+        '$dir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "staging-ci") -Force; if (-not $dir.LinkType) { Remove-Item -LiteralPath $dir.FullName -Recurse -Force }',
+        '$tempRoot = (Get-Item $env:TEMP).FullName; $dir = Join-Path $tempRoot "staging-lf"; $item = Get-Item -LiteralPath $dir -Force; if (-not $item.LinkType -and $item.FullName.StartsWith($tempRoot)) { Remove-Item -Path $item.FullName -Recurse -Force }',
+        '$tempRoot = (Resolve-Path $env:TEMP).Path; $dir = Join-Path $tempRoot "staging-lf"; $resolved = (Resolve-Path -LiteralPath $dir).Path; if ($resolved.StartsWith($tempRoot)) { Remove-Item -LiteralPath $resolved -Recurse -Force }',
+        '$dir = "$([IO.Path]::GetTempPath())staging-$([guid]::NewGuid())"; $item = Get-Item -LiteralPath $dir -Force; if (-not $item.LinkType) { Remove-Item -LiteralPath $item.FullName -Recurse -Force }',
+        'Remove-Item -LiteralPath (Join-Path $env:TEMP "staging-lf") -Recurse -Force',
+        'Remove-Item -LiteralPath (Join-Path ([System.IO.Path]::GetTempPath()) "staging-lf") -Recurse -Force',
+        'Remove-Item -Path (Join-Path (Get-Item $env:TEMP).FullName "staging-lf") -Recurse -Force',
+        'Remove-Item -Path (Join-Path (Resolve-Path $env:TEMP).Path "staging-lf") -Recurse -Force',
+        '$dir = Join-Path ([IO.Path]::GetTempPath()) "staging-lf"; $item = Get-Item -LiteralPath $dir -Force; if (-not $item.LinkType) { [System.IO.Directory]::Delete($item.FullName, $true) }',
+        "pwsh -NoProfile -Command \"$dir = Join-Path ([IO.Path]::GetTempPath()) 'staging-lf'; $item = Get-Item -LiteralPath $dir -Force; if (-not $item.LinkType) { Remove-Item -LiteralPath $item.FullName -Recurse -Force }\"",
+      ]) {
+        assert.equal(decideWithWs(cmd), "allow", cmd);
+      }
+
+      // Deleting the temp root itself, wildcards at the temp root, workspace roots, or `..` traversals must still be denied!
+      for (const cmd of [
+        "Remove-Item -LiteralPath ([IO.Path]::GetTempPath()) -Recurse -Force",
+        "Remove-Item -LiteralPath ([System.IO.Path]::GetTempPath()) -Recurse -Force",
+        "Remove-Item -LiteralPath (Get-Item $env:TEMP).FullName -Recurse -Force",
+        "Remove-Item -LiteralPath (Resolve-Path $env:TEMP).Path -Recurse -Force",
+        'Remove-Item -Path "$([IO.Path]::GetTempPath())*" -Recurse -Force',
+        'Remove-Item -Path "$([System.IO.Path]::GetTempPath())\\*" -Recurse -Force',
+        "$root = [IO.Path]::GetTempPath(); Remove-Item -LiteralPath $root -Recurse -Force",
+        "$root = [System.IO.Path]::GetTempPath(); $item = Get-Item -LiteralPath $root -Force; Remove-Item -LiteralPath $item.FullName -Recurse -Force",
+        "$root = (Get-Item $env:TEMP).FullName; Remove-Item -LiteralPath $root -Recurse -Force",
+        '$root = (Resolve-Path $env:TEMP).Path; Remove-Item -Path "$root\\*" -Recurse -Force',
+        '$dir = Join-Path ([IO.Path]::GetTempPath()) "*"; Remove-Item -Path $dir -Recurse -Force',
+        '$dir = Join-Path ([IO.Path]::GetTempPath()) ".."; Remove-Item -LiteralPath $dir -Recurse -Force',
+        '$dir = Join-Path ([IO.Path]::GetTempPath()) "..\\Roaming"; $item = Get-Item -LiteralPath $dir -Force; Remove-Item -LiteralPath $item.FullName -Recurse -Force',
+        '$dir = Join-Path ([IO.Path]::GetTempPath()) "staging"; Remove-Item -LiteralPath "$dir\\.." -Recurse -Force',
+        'Remove-Item -LiteralPath (Join-Path $env:TEMP "..") -Recurse -Force',
+        "[System.IO.Directory]::Delete([IO.Path]::GetTempPath(), $true)",
+        "[System.IO.Directory]::Delete([System.IO.Path]::GetTempPath(), $true)",
+        "[IO.Directory]::Delete($env:TEMP, $true)",
+        "$root = (Resolve-Path $env:TEMP).Path; [System.IO.Directory]::Delete($root, $true)",
+        `$wsItem = Get-Item -LiteralPath "${wsRoot}" -Force; Remove-Item -LiteralPath $wsItem.FullName -Recurse -Force`,
+        'pwsh -NoProfile -Command "$root = [IO.Path]::GetTempPath(); Remove-Item -LiteralPath $root -Recurse -Force"',
+      ]) {
+        assert.equal(decideWithWs(cmd), "deny", cmd);
+      }
+    } finally {
+      rmSync(wsRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Codex PreToolUse / beforeShell audit logging (RPT-0115)", () => {
+  it("logs Codex PreToolUse shell and secret denials to OPS_AUDIT_DIR with decision: deny", async () => {
+    const tmpAudit = mkdtempSync(join(tmpdir(), "ops-codex-audit-"));
+    const prevAuditDir = process.env.OPS_AUDIT_DIR;
+    const prevConfig = process.env.OPS_CONFIG;
+    process.env.OPS_AUDIT_DIR = tmpAudit;
+    delete process.env.OPS_CONFIG;
+
+    try {
+      const handlers = createCoreGuardHandlers();
+
+      // 1. Canonical beforeShell bridged from Codex PreToolUse -> logs decision: "deny", harness: "codex".
+      const bridgedRes = await handlers.beforeShell?.({
+        harness: "codex",
+        event: "beforeShell",
+        command: "Remove-Item -LiteralPath ([IO.Path]::GetTempPath()) -Recurse -Force",
+      });
+      assert.equal(bridgedRes?.decision, "deny");
+
+      // 2. Secret block in Codex beforeShell -> logs decision: "deny" with core-secret-guard (redacted).
+      const secretCmd = `export GH_TOKEN=ghp_${"s".repeat(36)}`;
+      const secretRes = await handlers.beforeShell?.({
+        harness: "codex",
+        event: "beforeShell",
+        command: secretCmd,
+      });
+      assert.equal(secretRes?.decision, "deny");
+
+      // 3. Raw Codex PreToolUse stdin payload piped directly to core-guard.ts subprocess (both preToolUse and beforeShell).
+      const coreGuardPath = join(process.cwd(), "plugins", "ops-core", "hooks", "core-guard.ts");
+      const rawCodexPayload = {
+        hook_event_name: "PreToolUse",
+        turn_id: "turn_01",
+        permission_mode: "default",
+        tool_name: "Bash",
+        tool_input: { command: "git reset --hard HEAD~1" },
+      };
+      const proc = spawnSync(process.execPath, [coreGuardPath, "preToolUse"], {
+        input: JSON.stringify(rawCodexPayload),
+        env: { ...process.env, OPS_AUDIT_DIR: tmpAudit },
+        encoding: "utf8",
+      });
+      assert.equal(proc.status, 0, proc.stderr);
+      const procOut = JSON.parse(proc.stdout) as { decision?: string };
+      assert.equal(procOut.decision, "deny");
+
+      const files = readdirSync(tmpAudit).filter((f) => f.endsWith(".jsonl"));
+      assert.equal(files.length, 1);
+      const entries = readFileSync(join(tmpAudit, files[0] ?? ""), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+      assert.equal(entries.length, 3);
+      assert.equal(entries[0]?.harness, "codex");
+      assert.equal(entries[0]?.event, "beforeShell");
+      assert.equal(entries[0]?.decision, "deny");
+
+      assert.equal(entries[1]?.harness, "codex");
+      assert.equal(entries[1]?.decision, "deny");
+      assert.deepEqual(entries[1]?.rules, ["core-secret-guard"]);
+      assert.equal(JSON.stringify(entries[1]).includes("ghp_"), false);
+
+      assert.equal(entries[2]?.harness, "codex");
+      assert.equal(entries[2]?.event, "beforeShell");
+      assert.equal(entries[2]?.decision, "deny");
+      assert.deepEqual(entries[2]?.rules, ["git-reset-hard"]);
+    } finally {
+      if (prevAuditDir === undefined) delete process.env.OPS_AUDIT_DIR;
+      else process.env.OPS_AUDIT_DIR = prevAuditDir;
+      if (prevConfig === undefined) delete process.env.OPS_CONFIG;
+      else process.env.OPS_CONFIG = prevConfig;
+      rmSync(tmpAudit, { recursive: true, force: true });
     }
   });
 });
