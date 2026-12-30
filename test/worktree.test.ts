@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { describe, it } from "vitest";
+import { cleanDisposableTempDir } from "../scripts/temp-clean.ts";
 import {
   assertWorkBranch,
   cleanWorktreeLeftovers,
@@ -106,6 +107,83 @@ describe("ops worktree paths", () => {
       });
     } finally {
       rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("ops temp clean disposable temporary directory helper (RPT-0128)", () => {
+  it("cleans verified disposable temp subdirectories while refusing temp roots, traversal, symlinks, CWD, ~/.ops, and active git worktrees", () => {
+    const sandboxRoot = mkdtempSync(join(tmpdir(), "tickit-temp-clean-"));
+    try {
+      const fakeTempRoot = join(sandboxRoot, "temp-root");
+      const outsideDir = join(sandboxRoot, "outside-workspace");
+      const fakeOpsHome = join(fakeTempRoot, ".ops");
+      const fakeCwd = join(fakeTempRoot, "active-cwd");
+      const disposablePgDir = join(fakeTempRoot, "pg-test-instance-42");
+      mkdirSync(join(disposablePgDir, "pgdata", "base"), { recursive: true });
+      writeFileSync(join(disposablePgDir, "pgdata", "PG_VERSION"), "17\n");
+      mkdirSync(outsideDir, { recursive: true });
+      mkdirSync(fakeOpsHome, { recursive: true });
+      mkdirSync(fakeCwd, { recursive: true });
+
+      const opts = {
+        tempRoots: [fakeTempRoot],
+        cwd: fakeCwd,
+        opsHomeDir: fakeOpsHome,
+      };
+
+      // Refuses temp root itself, outside paths, relative paths, '..', CWD, and ~/.ops.
+      assert.throws(() => cleanDisposableTempDir(fakeTempRoot, opts), /strictly inside/);
+      assert.throws(() => cleanDisposableTempDir(outsideDir, opts), /strictly inside/);
+      assert.throws(() => cleanDisposableTempDir("relative/subdir", opts), /absolute path/);
+      assert.throws(() => cleanDisposableTempDir(`${disposablePgDir}/../outside`, opts), /\.\./);
+      assert.throws(() => cleanDisposableTempDir(fakeCwd, opts), /current working directory/);
+      assert.throws(() => cleanDisposableTempDir(fakeOpsHome, opts), /ops state directory/);
+
+      // Refuses symlinks/junctions inside temp root.
+      const linkPath = join(fakeTempRoot, "junction-escape");
+      try {
+        symlinkSync(outsideDir, linkPath, process.platform === "win32" ? "junction" : "dir");
+        assert.throws(() => cleanDisposableTempDir(linkPath, opts), /symbolic link or junction/);
+      } finally {
+        rmSync(linkPath, { recursive: true, force: true });
+      }
+
+      // Dry-run preserves directory; real run removes it cleanly; second call is idempotent.
+      const dry = cleanDisposableTempDir(disposablePgDir, { ...opts, dryRun: true });
+      assert.equal(dry.removed, false);
+      assert.equal(dry.dryRun, true);
+      assert.equal(existsSync(disposablePgDir), true);
+
+      const cleaned = cleanDisposableTempDir(disposablePgDir, opts);
+      assert.equal(cleaned.removed, true);
+      assert.equal(existsSync(disposablePgDir), false);
+
+      const again = cleanDisposableTempDir(disposablePgDir, opts);
+      assert.equal(again.removed, false);
+      assert.equal(again.reason, "already removed");
+
+      // Handles alias/short-path root vs canonicalized root on ENOENT idempotent re-run.
+      const canonicalTempRoot = join(sandboxRoot, "temp-root");
+      const aliasRoot = join(sandboxRoot, "temp-root-alias");
+      try {
+        symlinkSync(
+          canonicalTempRoot,
+          aliasRoot,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        const viaAlias = cleanDisposableTempDir(join(aliasRoot, "already-gone-subdir"), {
+          tempRoots: [canonicalTempRoot],
+          cwd: fakeCwd,
+          opsHomeDir: fakeOpsHome,
+        });
+        assert.equal(viaAlias.removed, false);
+        assert.equal(viaAlias.reason, "already removed");
+      } finally {
+        rmSync(aliasRoot, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(sandboxRoot, { recursive: true, force: true });
     }
   });
 });

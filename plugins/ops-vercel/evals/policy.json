@@ -109,5 +109,49 @@
     "expect": {
       "decision": "allow"
     }
+  },
+  {
+    "name": "ai gateway preflight allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-read",
+      "mcpTool": "vercel_ai_gateway_preflight",
+      "toolInput": "{\"model\":\"openai/gpt-4o-mini\",\"requireZdr\":true}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "ai gateway blind key create asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-write",
+      "mcpTool": "vercel_ai_gateway_key_create",
+      "toolInput": "{\"name\":\"service-key\",\"expiration\":\"90d\",\"confirm\":\"ai-gateway-key:service-key\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "shell ai-gateway api-keys create denied",
+    "event": "beforeShell",
+    "input": {
+      "command": "vercel ai-gateway api-keys create --name raw-key --expiration 30d"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "shell ai-gateway budgets set asks",
+    "event": "beforeShell",
+    "input": {
+      "command": "vercel ai-gateway budgets set team --amount 100 --refresh-period monthly"
+    },
+    "expect": {
+      "decision": "ask"
+    }
   }
 ]

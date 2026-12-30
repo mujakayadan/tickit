@@ -1221,4 +1221,34 @@ describe("ops-control feedback reports", () => {
     );
     await assert.rejects(() => callValidated({ offset: -1 }), /must be >= 0/);
   });
+
+  it("emits driftHints distinguishing Codex Windows host policy cleanup blocks and worktree GIT_CONFIG_COUNT failures (RPT-0126, RPT-0128)", async () => {
+    const codexCleanup = (await call("control_report", {
+      type: "feature_request",
+      title: "Codex Windows policy block on temporary test cleanup",
+      summary:
+        "A Codex host process policy rejected a combined command with Remove-Item recursive cleanup of a stopped temporary local test folder.",
+      harness: "codex",
+    })) as { driftHints: string[] };
+    assert.ok(
+      codexCleanup.driftHints.some(
+        (h) => h.includes("ops-core [<rule-id>]") && h.includes("ops temp clean"),
+      ),
+      `expected Codex host policy driftHint, got: ${JSON.stringify(codexCleanup.driftHints)}`,
+    );
+
+    const gitCheckAttr = (await call("control_report", {
+      type: "bug",
+      title: "git check-attr 128 in check-added-large-files worktree",
+      summary:
+        "git check-attr fails with exit 128 inside check-added-large-files in a linked worktree when GIT_CONFIG_COUNT is exported.",
+      harness: "codex",
+    })) as { driftHints: string[] };
+    assert.ok(
+      gitCheckAttr.driftHints.some(
+        (h) => h.includes("GIT_CONFIG_COUNT") && h.includes("ops doctor"),
+      ),
+      `expected GIT_CONFIG_COUNT driftHint, got: ${JSON.stringify(gitCheckAttr.driftHints)}`,
+    );
+  });
 });

@@ -1086,10 +1086,60 @@ describe("release PR lookup vs create race recovery", () => {
       url: "https://github.com/acme/app/pull/151",
       repo: "acme/app",
       number: 151,
+      draft: false,
       alreadyExists: true,
       updated: true,
       watchCommand: "ops github pr-wait acme/app#151",
     });
+
+    // Newly created PRs expose effective `draft` boolean (default true via callTool, or false when ready).
+    const writeTools = toolsForTier(github, "write", loadConfig());
+    const prCreateCalls: string[][] = [];
+    const directCli = (async (args: string[]) => {
+      prCreateCalls.push(args);
+      return "https://github.com/acme/app/pull/205\n";
+    }) as unknown as Cli;
+    const createdDraft = await createTool.run(
+      {
+        repo: "acme/app",
+        title: "feat: add draft visibility",
+        body: "Summary",
+        base: "dev",
+        head: "octocat/feat/draft-flag",
+        draft: true,
+      },
+      { cli: directCli } as unknown as ToolContext,
+    );
+    assert.deepEqual(createdDraft, {
+      url: "https://github.com/acme/app/pull/205",
+      repo: "acme/app",
+      number: 205,
+      draft: true,
+      watchCommand: "ops github pr-wait acme/app#205",
+    });
+    assert.ok(prCreateCalls[0]?.includes("--draft"));
+
+    prCreateCalls.length = 0;
+    const createdReady = await createTool.run(
+      {
+        repo: "acme/app",
+        title: "feat: ship ready PR",
+        body: "Summary",
+        base: "dev",
+        head: "octocat/feat/ready-flag",
+        draft: false,
+      },
+      { cli: directCli } as unknown as ToolContext,
+    );
+    assert.deepEqual(createdReady, {
+      url: "https://github.com/acme/app/pull/205",
+      repo: "acme/app",
+      number: 205,
+      draft: false,
+      watchCommand: "ops github pr-wait acme/app#205",
+    });
+    assert.ok(!prCreateCalls[0]?.includes("--draft"));
+    assert.ok(writeTools.some((t) => t.name === "github_pr_create"));
   });
 });
 

@@ -42,6 +42,7 @@ import {
   serveLogPath,
   stopServer,
 } from "./serve-client.ts";
+import { tempCmd } from "./temp-clean.ts";
 import { runWaitCommand, WAIT_USAGE } from "./wait.ts";
 import { worktree } from "./worktree.ts";
 
@@ -59,6 +60,8 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
                           inspect live MoE router telemetry (~/.ops/router-metrics.jsonl) or print /mcp/_router client config
   ops worktree add|list|remove|clean …
                           linked checkouts for concurrent agents (ops worktree --help)
+  ops temp clean <dir> [--dry-run] [--json]
+                          safely remove a verified disposable subdirectory under OS temp (or $OPS_WORKTREE_ROOT)
   ops fs status|refresh [options]
                           maintain the local SQLite + FTS5 filesystem index (ops fs --help)
   ops bitwarden unlock|lock|status [--json]
@@ -148,6 +151,7 @@ type Command =
   | "bench"
   | "router"
   | "worktree"
+  | "temp"
   | "bitwarden"
   | "inhouse"
   | "msgraph"
@@ -166,6 +170,7 @@ const COMMANDS: readonly string[] = [
   "bench",
   "router",
   "worktree",
+  "temp",
   "bitwarden",
   "inhouse",
   "msgraph",
@@ -1048,6 +1053,8 @@ async function main(command: Command, args: string[]): Promise<number> {
       return runRouterCommand(args);
     case "worktree":
       return worktree(args);
+    case "temp":
+      return tempCmd(args);
     case "bitwarden":
       return bitwardenCmd(args);
     case "inhouse":
