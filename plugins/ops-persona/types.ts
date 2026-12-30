@@ -131,6 +131,14 @@ export interface PersonaAvatarBinding {
   samplePaths?: string[] | undefined;
 }
 
+export interface PersonaStyleSummary {
+  updatedAt: string;
+  registers: StyleRegister[];
+  languages: string[];
+  acceptedSampleCount: number;
+  exemplarCount: number;
+}
+
 export interface PersonaProfile {
   introPath?: string | undefined;
   outroPath?: string | undefined;
@@ -141,6 +149,105 @@ export interface PersonaProfile {
   consentRecordedAt: string;
   voice?: PersonaVoiceBinding | undefined;
   avatar?: PersonaAvatarBinding | undefined;
+  style?: PersonaStyleSummary | undefined;
+}
+
+export const STYLE_REGISTERS = [
+  "general",
+  "chat",
+  "email",
+  "technical-review",
+  "academic-essay",
+  "spoken-narration",
+] as const;
+
+export type StyleRegister = (typeof STYLE_REGISTERS)[number];
+
+export interface StyleMetrics {
+  sampleCount: number;
+  wordCount: number;
+  sentenceCount: number;
+  sentenceWords: {
+    mean: number;
+    stdDev: number;
+    q25: number;
+    q50: number;
+    q75: number;
+    burstiness: number;
+    shortSentenceRate: number;
+  };
+  avgWordLength: number;
+  lexicalDiversity: number;
+  paragraphSentenceMean: number;
+  punctuationPer1kWords: {
+    emDash: number;
+    hyphenDash: number;
+    semicolon: number;
+    colon: number;
+    exclamation: number;
+    question: number;
+    parentheses: number;
+    ellipsis: number;
+  };
+  casing: {
+    lowercaseSentenceStartRate: number;
+    allCapsWordRate: number;
+  };
+  contractionRatePer100Words: number;
+  directness: {
+    hedgeRatePer100Words: number;
+    directOpenerRate: number;
+    firstPersonSingularPer100Words: number;
+  };
+}
+
+export interface StyleExemplar {
+  id: string;
+  register: StyleRegister;
+  language: string;
+  intent?: string | undefined;
+  text: string;
+  humanScore: number;
+}
+
+export interface RegisterStyleOverlay {
+  register: StyleRegister;
+  metrics?: StyleMetrics | undefined;
+  directives?: string[] | undefined;
+  greetings?: string[] | undefined;
+  signOffs?: string[] | undefined;
+}
+
+export interface PersonaStyleProfile {
+  profile: string;
+  createdAt: string;
+  updatedAt: string;
+  consentRecordedAt: string;
+  summaryDirection?: string | undefined;
+  directives: string[];
+  preferredPhrases: string[];
+  bannedPhrases: string[];
+  languages: string[];
+  backboneMetrics?: StyleMetrics | undefined;
+  registers: Partial<Record<StyleRegister, RegisterStyleOverlay>>;
+  exemplars: StyleExemplar[];
+  enrollmentStats: {
+    totalSubmitted: number;
+    acceptedCount: number;
+    quarantinedCount: number;
+    rejectedAiCount: number;
+    lastEnrolledAt?: string | undefined;
+  };
+}
+
+export type SampleAuthenticityVerdict = "accepted" | "quarantined" | "rejected_ai";
+
+export interface SampleAuthenticityReport {
+  humanScore: number;
+  aiProbability: number;
+  verdict: SampleAuthenticityVerdict;
+  signals: string[];
+  wordCount: number;
 }
 
 export interface JobRecord {
