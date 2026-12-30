@@ -16,7 +16,7 @@ description: Diagnose failing GitHub Actions / PR checks using the ops-github re
 | Code | assertion/compile/type errors tied to changed files | fix locally, push |
 | Flaky | timeouts, passes on re-run history, network resets | propose `github_run_rerun` (failedOnly) |
 | Infra | runner lost, registry 5xx, rate limits | re-run later; note upstream status |
-| Config | missing secret/permission, bad workflow YAML | point to the exact file/setting |
+| Config | missing secret/permission, bad workflow YAML | point to the exact file/setting (provision Bitwarden-backed secrets via `github_secret_set_from_bitwarden`) |
 
 4. **Correlate with the diff.** Call `github_pr_view` with `includeDiff: true` only when the class is Code.
 5. **Report**: failing job, root error excerpt (≤20 lines), class, proposed fix. Only re-run (`github_run_rerun`, write tier) after the user agrees.

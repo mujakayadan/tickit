@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { describe, it } from "vitest";
 import { deepMerge, loadConfig } from "../packages/core/config.ts";
 import { callTool, render, toolsForTier } from "../packages/core/mcp-server.ts";
@@ -14,8 +14,13 @@ import github, {
   filterAndFormatRepos,
   hasPromotionBranches,
   mergeMethodFor,
+  parseBitwardenFieldSelector,
+  provisionSecretFromBitwarden,
   repoArchiveConfirmFor,
+  repoRenameConfirmFor,
+  repoSecretConfirmFor,
   sliceFailedRunLogs,
+  validateApiGetPath,
 } from "../plugins/ops-github/provider.ts";
 
 function findTool(name: string) {
@@ -1134,6 +1139,551 @@ describe("github_repo_create push diagnostics", () => {
         /Created repository acme\/demo, but pushing initial main failed.*does not appear to be a git repository/s,
       );
       assert.deepEqual(calls[0], ["repo", "create", "acme/demo", "--private"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("github_api_get percent-encoded refs, query hint, and traversal hardening", () => {
+  it("allows percent-encoded branch slashes while rejecting embedded query strings and traversal", async () => {
+    const tool = findTool("github_api_get");
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      return { name: "octocat/feat/chess-benchmark", protected: false };
+    }) as unknown as Cli;
+
+    assert.deepEqual(
+      validateApiGetPath("/repos/acme/app/branches/octocat%2Ffeat%2Fchess-benchmark"),
+      {
+        cleanPath: "repos/acme/app/branches/octocat%2Ffeat%2Fchess-benchmark",
+        decodedPath: "repos/acme/app/branches/octocat/feat/chess-benchmark",
+      },
+    );
+
+    const out = await tool.run(
+      {
+        path: "repos/acme/app/branches/octocat%2Ffeat%2Fchess-benchmark",
+        paginate: false,
+      },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(out, { name: "octocat/feat/chess-benchmark", protected: false });
+    assert.deepEqual(calls[0], [
+      "api",
+      "-X",
+      "GET",
+      "repos/acme/app/branches/octocat%2Ffeat%2Fchess-benchmark",
+    ]);
+
+    // Full MCP callTool schema validation directs '?' in path (even with ':' and '+' in query) to `query`.
+    const cfg = loadConfig();
+    const readTools = toolsForTier(github, "read", cfg);
+    await assert.rejects(
+      () =>
+        callTool(
+          github,
+          readTools,
+          "github_api_get",
+          { path: "repos/acme/app/git/trees/main?recursive=1" },
+          cfg,
+        ),
+      /Do not include a query string \('\?'\) in path; pass query parameters in the separate `query` object/,
+    );
+    await assert.rejects(
+      () =>
+        callTool(
+          github,
+          readTools,
+          "github_api_get",
+          { path: "search/issues?q=repo:acme/app+is:open" },
+          cfg,
+        ),
+      /separate `query` object/,
+    );
+    await assert.rejects(
+      () =>
+        callTool(
+          github,
+          readTools,
+          "github_api_get",
+          { path: "repos/acme/app/commits%3Fper_page=5" },
+          cfg,
+        ),
+      /separate `query` object/,
+    );
+
+    // Rejects literal, percent-encoded, and double-encoded traversal, backslashes, control bytes, and invalid escapes.
+    for (const [badPath, pattern] of [
+      ["repos/../user", /must not contain '\.\.'/],
+      ["repos/%2e%2e/user", /must not contain '\.\.'/],
+      ["repos/%2E./user", /must not contain '\.\.'/],
+      ["repos/%252e%252e/user", /must not contain '\.\.'/],
+      ["repos/acme%2f..%2fevil/app", /must not contain '\.\.'/],
+      ["repos/./acme/app", /'\.' traversal/],
+      ["repos/%2e/acme/app", /'\.' traversal/],
+      ["repos\\acme\\app", /backslashes/],
+      ["repos/acme%5capp", /backslashes/],
+      ["repos/acme%255capp", /backslashes/],
+      ["repos/acme/app%00", /control characters/],
+      ["repos/acme/app%1f", /control characters/],
+      ["repos/acme/app%7f", /control characters/],
+      ["repos/acme/app%2500", /control characters/],
+      ["repos/acme/app%ZZ", /Invalid percent-encoding/],
+      ["repos/acme/app/%c0%ae", /Invalid UTF-8 percent-encoding/],
+      ["repos/acme/app/branches/octocat%252Ffeat", /double-encoded/],
+      ["//evil.example/repos/acme/app", /relative GitHub REST endpoint/],
+      ["repos/acme/app/actions/%73ecrets/NPM_TOKEN", /blocked by policy/],
+      ["repos/acme/app/actions%2Fsecrets%2FNPM_TOKEN", /blocked by policy/],
+    ] as const) {
+      assert.throws(() => validateApiGetPath(badPath), pattern, `expected rejection on ${badPath}`);
+    }
+  });
+
+  it("enforces owner scope even when repos/owner segments are percent-encoded", async () => {
+    const scopedCfg = deepMerge(loadConfig(), {
+      providers: { github: { scope: { owners: ["acme"] } } },
+    });
+    const readTools = toolsForTier(github, "read", scopedCfg);
+    for (const encodedEvil of ["repos/other/app", "repos%2Fother%2Fapp", "%72epos/%6fther/app"]) {
+      await assert.rejects(
+        () => callTool(github, readTools, "github_api_get", { path: encodedEvil }, scopedCfg),
+        /Scope policy: owner "other" is not in/,
+      );
+    }
+  });
+});
+
+describe("github_repo_rename", () => {
+  it("renames repositories via REST PATCH including case-only renames and verifies exact returned casing", async () => {
+    assert.equal(
+      repoRenameConfirmFor("acme/LLM_Eval", "llm-eval"),
+      "rename:acme/LLM_Eval->llm-eval",
+    );
+
+    const tool = findTool("github_repo_rename");
+    const calls: string[][] = [];
+    let mockResponse: Record<string, unknown> = {
+      id: 424242,
+      name: "llm_eval",
+      full_name: "Acme/llm_eval",
+      html_url: "https://github.com/Acme/llm_eval",
+    };
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      return mockResponse;
+    }) as unknown as Cli;
+
+    // Confirmation mismatch fails before calling gh.
+    await assert.rejects(
+      async () =>
+        tool.run(
+          { repo: "acme/LLM_Eval", newName: "llm_eval", confirm: "rename:acme/LLM_Eval->wrong" },
+          { cli } as unknown as ToolContext,
+        ),
+      /Confirmation mismatch.*rename:acme\/LLM_Eval->llm_eval/,
+    );
+    assert.equal(calls.length, 0);
+
+    // Identical-case unchanged name is rejected before calling gh.
+    await assert.rejects(
+      async () =>
+        tool.run(
+          {
+            repo: "acme/LLM_Eval",
+            newName: "LLM_Eval",
+            confirm: "rename:acme/LLM_Eval->LLM_Eval",
+          },
+          { cli } as unknown as ToolContext,
+        ),
+      /already has the exact name/,
+    );
+    assert.equal(calls.length, 0);
+
+    // Rejects '.', '..', and '.git' suffixes.
+    for (const badName of [".", "..", "demo.git"]) {
+      await assert.rejects(
+        async () =>
+          tool.run(
+            {
+              repo: "acme/LLM_Eval",
+              newName: badName,
+              confirm: `rename:acme/LLM_Eval->${badName}`,
+            },
+            { cli } as unknown as ToolContext,
+          ),
+        /Invalid newName/,
+      );
+    }
+    assert.equal(calls.length, 0);
+
+    // Case-only rename succeeds via PATCH repos/${repo} -f name=${newName} and preserves ID.
+    const renamed = await tool.run(
+      {
+        repo: "acme/LLM_Eval",
+        newName: "llm_eval",
+        confirm: "rename:acme/LLM_Eval->llm_eval",
+      },
+      { cli } as unknown as ToolContext,
+    );
+    assert.deepEqual(calls[0], [
+      "api",
+      "-X",
+      "PATCH",
+      "repos/acme/LLM_Eval",
+      "-f",
+      "name=llm_eval",
+    ]);
+    assert.deepEqual(renamed, {
+      previousRepo: "acme/LLM_Eval",
+      id: 424242,
+      name: "llm_eval",
+      full_name: "Acme/llm_eval",
+      html_url: "https://github.com/Acme/llm_eval",
+    });
+
+    // Fails closed if GitHub returns mismatched casing on name or full_name.
+    mockResponse = {
+      id: 424242,
+      name: "LLM_Eval",
+      full_name: "acme/LLM_Eval",
+      html_url: "https://github.com/acme/LLM_Eval",
+    };
+    await assert.rejects(
+      async () =>
+        tool.run(
+          {
+            repo: "acme/LLM_Eval",
+            newName: "llm_eval",
+            confirm: "rename:acme/LLM_Eval->llm_eval",
+          },
+          { cli } as unknown as ToolContext,
+        ),
+      /GitHub rename verification failed/,
+    );
+
+    // Enforces owner scope in callTool.
+    const scopedCfg = deepMerge(loadConfig(), {
+      providers: { github: { scope: { owners: ["acme"] } } },
+    });
+    const writeTools = toolsForTier(github, "write", scopedCfg);
+    await assert.rejects(
+      () =>
+        callTool(
+          github,
+          writeTools,
+          "github_repo_rename",
+          {
+            repo: "other/app",
+            newName: "app-v2",
+            confirm: "rename:other/app->app-v2",
+          },
+          scopedCfg,
+        ),
+      /Scope policy: owner "other" is not in/,
+    );
+  });
+});
+
+describe("github_secret_set_from_bitwarden", () => {
+  it("validates secret names, confirmations, field selectors, and locked vault diagnostics", async () => {
+    assert.equal(repoSecretConfirmFor("acme/app", "NPM_TOKEN"), "secret:acme/app:NPM_TOKEN");
+    assert.deepEqual(parseBitwardenFieldSelector("password"), {
+      kind: "password",
+      label: "password",
+    });
+    assert.deepEqual(parseBitwardenFieldSelector("custom: API_TOKEN "), {
+      kind: "custom",
+      fieldName: "API_TOKEN",
+      label: "custom:API_TOKEN",
+    });
+    assert.throws(() => parseBitwardenFieldSelector("custom:   "), /non-empty custom field/);
+    assert.throws(() => parseBitwardenFieldSelector("totp"), /must be "password"/);
+
+    const ghCalls: Array<{ args: string[]; input?: string | undefined }> = [];
+    const cli = (async (args: string[], opts?: { input?: string }) => {
+      ghCalls.push({ args, input: opts?.input });
+      return "";
+    }) as unknown as Cli;
+
+    await assert.rejects(
+      () =>
+        provisionSecretFromBitwarden(
+          {
+            repo: "acme/app",
+            secretName: "GITHUB_SECRET",
+            bitwardenItemId: "11111111-2222-3333-4444-555555555555",
+            bitwardenField: "password",
+            app: "actions",
+            confirm: "secret:acme/app:GITHUB_SECRET",
+          },
+          cli,
+        ),
+      /reserves the GITHUB_ prefix/,
+    );
+
+    await assert.rejects(
+      () =>
+        provisionSecretFromBitwarden(
+          {
+            repo: "acme/app",
+            secretName: "NPM_TOKEN",
+            bitwardenItemId: "11111111-2222-3333-4444-555555555555",
+            bitwardenField: "password",
+            app: "actions",
+            confirm: "wrong",
+          },
+          cli,
+        ),
+      /Confirmation mismatch.*secret:acme\/app:NPM_TOKEN/,
+    );
+
+    const emptyOpsHome = mkdtempSync(join(tmpdir(), "ops-gh-bw-locked-"));
+    try {
+      await assert.rejects(
+        () =>
+          provisionSecretFromBitwarden(
+            {
+              repo: "acme/app",
+              secretName: "NPM_TOKEN",
+              bitwardenItemId: "11111111-2222-3333-4444-555555555555",
+              bitwardenField: "password",
+              app: "actions",
+              confirm: "secret:acme/app:NPM_TOKEN",
+            },
+            cli,
+            { env: { OPS_HOME: emptyOpsHome } },
+          ),
+        /Bitwarden vault is locked.*Run `ops bitwarden unlock` in your terminal/,
+      );
+      assert.equal(ghCalls.length, 0);
+    } finally {
+      rmSync(emptyOpsHome, { recursive: true, force: true });
+    }
+  });
+
+  it("spawns bw with BW_SESSION in env (never argv), pipes secrets over stdin to gh secret set, and never leaks secret bytes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ops-gh-bw-live-"));
+    const opsDir = join(dir, "ops-home");
+    const binDir = join(dir, "bin");
+    const logPath = join(dir, "bw-invocation.json");
+    mkdirSync(opsDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    const superSecretPassword = "bw-ultra-secret-pw-998877665544332211";
+    const superSecretCustom = "bw-custom-deploy-token-aabbccddeeff0011";
+    const sessionToken = "bw-live-session-token-xyz";
+    writeFileSync(join(opsDir, "bitwarden.session"), `${sessionToken}\n`, { mode: 0o600 });
+
+    const bwScript = `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+const mode = process.env.FAKE_BW_MODE || "ok";
+writeFileSync(${JSON.stringify(logPath)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  hasSessionEnv: process.env.BW_SESSION === ${JSON.stringify(sessionToken)},
+}));
+if (mode === "locked") {
+  process.stderr.write("Vault is locked.\\n");
+  process.exit(1);
+}
+if (mode === "bad-json") {
+  process.stdout.write("not-json:" + ${JSON.stringify(superSecretPassword)});
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({
+  id: "11111111-2222-3333-4444-555555555555",
+  notes: "multi-line\\nsecret-note",
+  login: {
+    username: "deploy-bot",
+    password: ${JSON.stringify(superSecretPassword)},
+  },
+  fields: [
+    { name: "NPM_TOKEN", value: ${JSON.stringify(superSecretCustom)} },
+    { name: "EMPTY_FIELD", value: "" },
+  ],
+}));
+`;
+    const bwMjsPath = join(binDir, "bw.mjs");
+    writeFileSync(bwMjsPath, bwScript, { encoding: "utf8", mode: 0o755 });
+    const bwPosixPath = join(binDir, "bw");
+    writeFileSync(bwPosixPath, bwScript, { encoding: "utf8", mode: 0o755 });
+    try {
+      chmodSync(bwPosixPath, 0o755);
+    } catch {
+      // Windows ignores POSIX mode bits.
+    }
+    writeFileSync(join(binDir, "bw.cmd"), '@node "%~dp0\\bw.mjs" %*\r\n', "utf8");
+
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      OPS_HOME: opsDir,
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+    };
+    delete baseEnv.BW_SESSION;
+
+    try {
+      const ghCalls: Array<{ args: string[]; input?: string | undefined }> = [];
+      let failGhWithEcho = false;
+      const cli = (async (args: string[], opts?: { input?: string }) => {
+        ghCalls.push({ args, input: opts?.input });
+        if (failGhWithEcho) {
+          throw new Error(`gh failed while processing ${opts?.input ?? ""}`);
+        }
+        return "✓ Set Actions secret NPM_TOKEN for acme/app\n";
+      }) as unknown as Cli;
+
+      // 1. Password field -> Actions secret
+      const resPw = await provisionSecretFromBitwarden(
+        {
+          repo: "acme/app",
+          secretName: "DEPLOY_PASSWORD",
+          bitwardenItemId: "11111111-2222-3333-4444-555555555555",
+          bitwardenField: "password",
+          app: "actions",
+          confirm: "secret:acme/app:DEPLOY_PASSWORD",
+        },
+        cli,
+        { env: baseEnv },
+      );
+      assert.deepEqual(resPw, {
+        repo: "acme/app",
+        secretName: "DEPLOY_PASSWORD",
+        app: "actions",
+        sourceItemId: "11111111-2222-3333-4444-555555555555",
+        sourceField: "password",
+        updated: true,
+      });
+      assert.equal(JSON.stringify(resPw).includes(superSecretPassword), false);
+      assert.equal(JSON.stringify(resPw).includes(String(superSecretPassword.length)), false);
+      assert.deepEqual(ghCalls[0], {
+        args: ["secret", "set", "DEPLOY_PASSWORD", "--repo", "acme/app", "--app", "actions"],
+        input: superSecretPassword,
+      });
+
+      const logged = JSON.parse(readFileSync(logPath, "utf8")) as {
+        argv: string[];
+        hasSessionEnv: boolean;
+      };
+      assert.equal(logged.hasSessionEnv, true);
+      assert.deepEqual(logged.argv, [
+        "--nointeraction",
+        "get",
+        "item",
+        "11111111-2222-3333-4444-555555555555",
+      ]);
+      assert.equal(
+        logged.argv.some((a) => a.includes("session") || a.includes(sessionToken)),
+        false,
+      );
+
+      // 2. Custom field -> Dependabot secret
+      ghCalls.length = 0;
+      const resCustom = await provisionSecretFromBitwarden(
+        {
+          repo: "acme/app",
+          secretName: "NPM_TOKEN",
+          bitwardenItemId: "11111111-2222-3333-4444-555555555555",
+          bitwardenField: "custom:NPM_TOKEN",
+          app: "dependabot",
+          confirm: "secret:acme/app:NPM_TOKEN",
+        },
+        cli,
+        { env: baseEnv },
+      );
+      assert.deepEqual(resCustom, {
+        repo: "acme/app",
+        secretName: "NPM_TOKEN",
+        app: "dependabot",
+        sourceItemId: "11111111-2222-3333-4444-555555555555",
+        sourceField: "custom:NPM_TOKEN",
+        updated: true,
+      });
+      assert.deepEqual(ghCalls[0], {
+        args: ["secret", "set", "NPM_TOKEN", "--repo", "acme/app", "--app", "dependabot"],
+        input: superSecretCustom,
+      });
+
+      // 3. Empty or missing custom field never leaks other item secrets
+      await assert.rejects(
+        () =>
+          provisionSecretFromBitwarden(
+            {
+              repo: "acme/app",
+              secretName: "EMPTY_SECRET",
+              bitwardenItemId: "11111111-2222-3333-4444-555555555555",
+              bitwardenField: "custom:EMPTY_FIELD",
+              app: "actions",
+              confirm: "secret:acme/app:EMPTY_SECRET",
+            },
+            cli,
+            { env: baseEnv },
+          ),
+        /empty or missing "custom:EMPTY_FIELD"/,
+      );
+
+      // 4. Malformed JSON from bw never leaks stdout secret bytes
+      await assert.rejects(async () => {
+        try {
+          await provisionSecretFromBitwarden(
+            {
+              repo: "acme/app",
+              secretName: "DEPLOY_PASSWORD",
+              bitwardenItemId: "11111111-2222-3333-4444-555555555555",
+              bitwardenField: "password",
+              app: "actions",
+              confirm: "secret:acme/app:DEPLOY_PASSWORD",
+            },
+            cli,
+            { env: { ...baseEnv, FAKE_BW_MODE: "bad-json" } },
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.equal(msg.includes(superSecretPassword), false);
+          throw err;
+        }
+      }, /did not return valid JSON/);
+
+      // 5. Locked vault reported by bw CLI maps to ops bitwarden unlock guidance
+      await assert.rejects(
+        () =>
+          provisionSecretFromBitwarden(
+            {
+              repo: "acme/app",
+              secretName: "DEPLOY_PASSWORD",
+              bitwardenItemId: "11111111-2222-3333-4444-555555555555",
+              bitwardenField: "password",
+              app: "actions",
+              confirm: "secret:acme/app:DEPLOY_PASSWORD",
+            },
+            cli,
+            { env: { ...baseEnv, FAKE_BW_MODE: "locked" } },
+          ),
+        /Bitwarden vault is locked.*Run `ops bitwarden unlock` in your terminal/,
+      );
+
+      // 6. Scrubs secret value even if gh CLI error unexpectedly echoes stdin
+      failGhWithEcho = true;
+      await assert.rejects(async () => {
+        try {
+          await provisionSecretFromBitwarden(
+            {
+              repo: "acme/app",
+              secretName: "DEPLOY_PASSWORD",
+              bitwardenItemId: "11111111-2222-3333-4444-555555555555",
+              bitwardenField: "password",
+              app: "actions",
+              confirm: "secret:acme/app:DEPLOY_PASSWORD",
+            },
+            cli,
+            { env: baseEnv },
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          assert.equal(msg.includes(superSecretPassword), false);
+          throw err;
+        }
+      }, /\[REDACTED\]/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
