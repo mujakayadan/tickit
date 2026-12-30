@@ -13,16 +13,18 @@ import { homedir, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { loadConfig } from "../packages/core/config.ts";
-import { makeContext } from "../packages/core/mcp-server.ts";
+import { callTool, makeContext, render, toolsForTier } from "../packages/core/mcp-server.ts";
 import { ALWAYS_ON, suitePlugins } from "../packages/core/suite.ts";
 import { ToolError } from "../plugins/ops-control/lib/core/schema-helpers.ts";
 import control from "../plugins/ops-control/provider.ts";
 import {
   boundSubmitReportResult,
   type FeedbackReport,
+  type ListReportsResult,
   loadReportStore,
   MAX_ACTIVE_REPORTS,
   MAX_AUDIT_TAIL,
+  MAX_LIST_REPORTS_CHARS,
   MAX_REPORT_RESPONSE_CHARS,
   MAX_REPORTS,
   reportsPath,
@@ -1048,5 +1050,175 @@ describe("ops-control feedback reports", () => {
       },
     );
     assert.equal(fromAudit.diagnostics.harness.active, "codex");
+  });
+
+  it("supports id, ids, and offset pagination and enforces the 55,000-char valid JSON budget (RPT-0124)", async () => {
+    const readTools = toolsForTier(control, "read");
+    const callValidated = async (args: Record<string, unknown>) =>
+      (await callTool(
+        control,
+        readTools,
+        "control_reports",
+        args,
+        loadConfig({ reload: true }),
+      )) as ListReportsResult;
+
+    const makeHeavyAudit = (reportIndex: number, entries: number, payloadChars: number) =>
+      Array.from({ length: entries }, (_, j) => ({
+        seq: j + 1,
+        source: "mcp",
+        server: "ops-github-read",
+        tool: "github_pr_checks",
+        ok: true,
+        detail: `rpt-${reportIndex}-entry-${j}-${"a".repeat(payloadChars)}`,
+      }));
+
+    // 12 open reports, each ~7,500 pretty-JSON chars with diagnostics (~90,000 chars total > 55,000).
+    const heavyReports = Array.from({ length: 12 }, (_, idx) => {
+      const n = idx + 1;
+      const id = `RPT-${String(110 + n).padStart(4, "0")}`;
+      return makeReport(id, {
+        status: "open",
+        component: n % 2 === 0 ? "ops-control" : "ops-core",
+        updatedAt: `2026-12-30T12:${String(n).padStart(2, "0")}:00.000Z`,
+        diagnostics: {
+          capturedAt: `2026-12-30T12:${String(n).padStart(2, "0")}:00.000Z`,
+          suite: { root: "~/tickit", branch: "dev", head: "abcdef1" },
+          harness: { active: "codex", compiled: [{ target: "codex", dir: "~/.codex/tickit" }] },
+          readServer: {
+            url: "http://127.0.0.1:47821",
+            running: true,
+            pid: 1234,
+            port: 47821,
+            servers: ["control", "github", "msgraph"],
+          },
+          pluginEnabled: true,
+          nodeVersion: "24.0.0",
+          recentAudit: makeHeavyAudit(n, 10, 550),
+          driftHints: [],
+        },
+      });
+    });
+    saveReportStore({ version: 1, nextSeq: 130, reports: heavyReports });
+
+    // 1. Single `id` lookup with full diagnostics without scanning others.
+    const single = await callValidated({ id: "RPT-0115", includeDiagnostics: true });
+    assert.equal(single.total, 1);
+    assert.equal(single.offset, 0);
+    assert.equal(single.count, 1);
+    assert.equal(single.hasMore, false);
+    assert.equal(single.nextOffset, null);
+    assert.equal(single.reports[0]?.id, "RPT-0115");
+    assert.ok("diagnostics" in (single.reports[0] ?? {}));
+    assert.equal((single.reports[0] as FeedbackReport).diagnostics.recentAudit.length, 10);
+
+    // Unknown `id` returns empty valid page cleanly.
+    const missing = await callValidated({ id: "RPT-9999", includeDiagnostics: true });
+    assert.equal(missing.total, 0);
+    assert.equal(missing.count, 0);
+    assert.equal(missing.hasMore, false);
+    assert.equal(missing.nextOffset, null);
+    assert.deepEqual(missing.reports, []);
+
+    // 2. `ids` array lookup preserves active-first / newest-first ordering.
+    const multi = await callValidated({
+      ids: ["RPT-0112", "RPT-0120", "RPT-9999"],
+      includeDiagnostics: false,
+    });
+    assert.equal(multi.total, 2);
+    assert.equal(multi.count, 2);
+    assert.equal(multi.hasMore, false);
+    assert.equal(multi.nextOffset, null);
+    assert.deepEqual(
+      multi.reports.map((r) => r.id),
+      ["RPT-0120", "RPT-0112"],
+    );
+
+    // 3. `includeDiagnostics: true` across all 12 heavy reports stops cleanly before 55,000 chars
+    // and paginates via `nextOffset` without dropping or duplicating any report.
+    const collectedIds: string[] = [];
+    let cursor: number | null = 0;
+    let pages = 0;
+    while (cursor !== null) {
+      pages += 1;
+      const page = await callValidated({
+        status: "open",
+        includeDiagnostics: true,
+        offset: cursor,
+        limit: 15,
+      });
+      const pretty = JSON.stringify(page, null, 2);
+      assert.ok(
+        pretty.length < MAX_LIST_REPORTS_CHARS,
+        `page ${pages} pretty JSON length ${pretty.length} must be < ${MAX_LIST_REPORTS_CHARS}`,
+      );
+      // Verify MCP server render() at 60,000 chars produces 100% parseable JSON (never mid-JSON truncated).
+      const rendered = render(page, 60_000);
+      const parsedRendered = JSON.parse(rendered) as ListReportsResult;
+      assert.equal(parsedRendered.count, page.reports.length);
+      assert.ok(page.count >= 1);
+      collectedIds.push(...page.reports.map((r) => r.id));
+      cursor = page.hasMore ? page.nextOffset : null;
+    }
+    assert.ok(pages >= 2, `expected multi-page split under 55k budget, got ${pages} page(s)`);
+    assert.equal(collectedIds.length, 12);
+    assert.equal(new Set(collectedIds).size, 12);
+
+    // 4. Explicit `offset` + `limit` pagination without budget pressure.
+    const slicePage = await callValidated({ offset: 4, limit: 3 });
+    assert.equal(slicePage.total, 12);
+    assert.equal(slicePage.offset, 4);
+    assert.equal(slicePage.count, 3);
+    assert.equal(slicePage.hasMore, true);
+    assert.equal(slicePage.nextOffset, 7);
+
+    // 5. Single huge report (> 55,000 chars alone) trims `diagnostics.recentAudit` cleanly
+    // with `recentAuditTruncated: true` and still returns valid JSON < 55,000 chars.
+    const monster = makeReport("RPT-0200", {
+      status: "open",
+      updatedAt: "2026-12-30T15:00:00.000Z",
+      diagnostics: {
+        capturedAt: "2026-12-30T15:00:00.000Z",
+        suite: { root: "~/tickit", branch: "dev", head: "abcdef1" },
+        harness: { active: "codex", compiled: [] },
+        readServer: { url: "http://127.0.0.1:47821", running: true },
+        pluginEnabled: true,
+        nodeVersion: "24.0.0",
+        recentAudit: makeHeavyAudit(200, 30, 2500),
+        driftHints: [],
+      },
+    });
+    saveReportStore({ version: 1, nextSeq: 201, reports: [monster, ...heavyReports.slice(0, 2)] });
+
+    const monsterPage = await callValidated({
+      status: "open",
+      includeDiagnostics: true,
+      limit: 10,
+    });
+    const monsterPretty = JSON.stringify(monsterPage, null, 2);
+    assert.ok(
+      monsterPretty.length < MAX_LIST_REPORTS_CHARS,
+      `monster page length ${monsterPretty.length} must be < ${MAX_LIST_REPORTS_CHARS}`,
+    );
+    const reparsedMonster = JSON.parse(render(monsterPage, 60_000)) as ListReportsResult;
+    assert.equal(reparsedMonster.count, 1);
+    assert.equal(reparsedMonster.hasMore, true);
+    assert.equal(reparsedMonster.nextOffset, 1);
+    const firstMonster = reparsedMonster.reports[0] as FeedbackReport;
+    assert.equal(firstMonster.id, "RPT-0200");
+    assert.equal(firstMonster.diagnostics.recentAuditTruncated, true);
+    assert.ok(firstMonster.diagnostics.recentAudit.length < 30);
+
+    // Schema validation rejects invalid id, invalid ids item, >50 ids, and negative offset.
+    await assert.rejects(() => callValidated({ id: "BAD" }), /invalid format/);
+    await assert.rejects(() => callValidated({ ids: ["RPT-0001", "BAD"] }), /invalid format/);
+    await assert.rejects(
+      () =>
+        callValidated({
+          ids: Array.from({ length: 51 }, (_, i) => `RPT-${String(i + 1).padStart(4, "0")}`),
+        }),
+      /at most 50 items/,
+    );
+    await assert.rejects(() => callValidated({ offset: -1 }), /must be >= 0/);
   });
 });

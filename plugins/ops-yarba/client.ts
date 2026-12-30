@@ -26,8 +26,47 @@ const MCP_MAX_KEYS = 80;
 const MCP_MAX_DEPTH = 8;
 
 const RESUME_ID_RE = /^(?:[a-fA-F0-9]{24}|[A-Za-z0-9_-]{8,64})$/;
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const STATUS_FILTER_RE = /^[A-Za-z0-9 _-]{1,64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const KNOWN_SCOPE_RE =
+  /\b(?:profiles:(?:read|write)|resumes:(?:read|write)|cover_letters:write|applications:(?:read|write))\b/gi;
+const DEFAULT_POLL_INTERVAL_MS = 2_000;
+
+const IN_PROGRESS_JOB_STATES = new Set([
+  "queued",
+  "pending",
+  "running",
+  "in_progress",
+  "analyzing",
+  "tailoring",
+  "compiling",
+  "fitting",
+  "finalizing",
+]);
+
+const FAILED_JOB_STATES = new Set(["failed", "cancelled", "canceled", "error"]);
+
+const MCP_TOOL_SCOPE_MAP: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["profiles:read", ["get_portfolio"]],
+  ["profiles:write", ["update_portfolio"]],
+  ["resumes:read", ["list_resume_templates", "list_resumes", "get_resume", "get_resume_pdf"]],
+  ["resumes:write", ["create_resume", "regenerate_resume", "fit_resume_pages"]],
+  ["cover_letters:write", ["create_cover_letter"]],
+  ["applications:read", ["list_applications"]],
+];
+
+const MISSING_TOKEN_REMEDIATION =
+  "Set YARBA_AGENT_TOKEN or save a YARBA Agent Token (include 'profiles:write' scope for yarba_portfolio_update) to ~/.ops/yarba.token or ~/.ops/yarba.env (mode 0600; hot-reloaded without restart). Never paste the token into chat.";
+
+const REJECTED_TOKEN_REMEDIATION =
+  "YARBA rejected the configured Agent Token. Mint a valid YARBA Agent Token (include 'profiles:write' scope for yarba_portfolio_update) in YARBA Settings -> Agent Tokens, then update YARBA_AGENT_TOKEN, ~/.ops/yarba.token, or ~/.ops/yarba.env (mode 0600; hot-reloaded without restart). Never paste the token into chat.";
+
+export function formatMissingScopeRemediation(scopes: readonly string[]): string {
+  const unique = [...new Set(scopes.map((s) => s.trim()).filter(Boolean))];
+  const label = unique.length > 0 ? unique.map((s) => `'${s}'`).join(", ") : "required";
+  return `Mint or update your YARBA Agent Token with ${label} scope in YARBA Settings -> Agent Tokens, then update YARBA_AGENT_TOKEN, ~/.ops/yarba.token, or ~/.ops/yarba.env (mode 0600; hot-reloaded on the next call without restart). Never paste the token into chat.`;
+}
 
 const PORTFOLIO_DROPPED_KEYS = new Set([
   "instructions",
@@ -45,6 +84,7 @@ export const RESUME_TEMPLATES = ["classic", "editorial", "minimal", "modern", "a
 export type ResumeTemplateId = (typeof RESUME_TEMPLATES)[number];
 export type TargetPages = 1 | 2;
 export type YarbaTokenSource = "env" | "file" | "env_file" | null;
+export type PortfolioWriteReadiness = boolean | "unknown";
 
 export interface YarbaDiscovery {
   reachable: boolean;
@@ -59,6 +99,10 @@ export interface YarbaStatus {
   source: YarbaTokenSource;
   host: string;
   endpoint: string;
+  portfolioWriteReady: PortfolioWriteReadiness;
+  scopes?: string[];
+  missingScopes?: string[];
+  remediation?: string;
   discovery?: YarbaDiscovery;
 }
 
@@ -245,6 +289,32 @@ export interface FitResumePagesParams {
   resumeId: string;
   targetPages: TargetPages;
   includePdfBase64?: boolean | undefined;
+}
+
+export interface RegenerateResumeParams {
+  resumeId: string;
+  generatePdf?: boolean | undefined;
+  verifyPdf?: boolean | undefined;
+  fitPages?: TargetPages | undefined;
+  idempotencyKey?: string | undefined;
+}
+
+export interface RegenerateResumeOptions extends CallYarbaOptions {
+  pollIntervalMs?: number | undefined;
+  sleep?: ((ms: number) => Promise<void>) | undefined;
+}
+
+export interface RegenerateResumeResult {
+  resumeId: string;
+  jobId: string | null;
+  status: string;
+  transport: "mcp" | "rest";
+  pdfReady: boolean;
+  pdfVerified: boolean;
+  pdfBytes: number | null;
+  pdfUrl: string | null;
+  filename: string | null;
+  pageFit?: unknown;
 }
 
 export interface CreateCoverLetterParams {
@@ -544,7 +614,72 @@ export function parsePortfolio(body: unknown): PortfolioContent {
   };
 }
 
-async function probeDiscovery(endpoint: string, fetchImpl: typeof fetch): Promise<YarbaDiscovery> {
+function parseToolListItems(rawTools: unknown): string[] {
+  if (!Array.isArray(rawTools)) return [];
+  const tools: string[] = [];
+  for (const item of rawTools.slice(0, 50)) {
+    if (typeof item === "string") {
+      const name = cleanString(item, 80);
+      if (name) tools.push(name);
+    } else if (isRecord(item) && typeof item.name === "string") {
+      const name = cleanString(item.name, 80);
+      if (name) tools.push(name);
+    }
+  }
+  return tools;
+}
+
+function parseExplicitScopes(raw: unknown): string[] | null {
+  const values: string[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw.slice(0, 50)) {
+      if (typeof item === "string") {
+        const cleaned = cleanString(item, 80);
+        if (cleaned) values.push(cleaned);
+      }
+    }
+    return [...new Set(values)];
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    for (const part of raw.split(/[\s,]+/)) {
+      const cleaned = cleanString(part, 80);
+      if (cleaned) values.push(cleaned);
+    }
+    return [...new Set(values)];
+  }
+  return null;
+}
+
+function extractScopesFromHeaders(headers: Headers): string[] | null {
+  for (const name of ["x-yarba-scopes", "x-token-scopes", "x-oauth-scopes"]) {
+    const val = headers.get(name);
+    if (val?.trim()) {
+      return parseExplicitScopes(val);
+    }
+  }
+  return null;
+}
+
+function inferScopesFromAuthorizedTools(tools: readonly string[]): string[] {
+  const authorized = new Set(tools);
+  const scopes: string[] = [];
+  for (const [scope, toolNames] of MCP_TOOL_SCOPE_MAP) {
+    if (toolNames.some((toolName) => authorized.has(toolName))) {
+      scopes.push(scope);
+    }
+  }
+  return scopes;
+}
+
+interface DiscoveryProbeResult {
+  discovery: YarbaDiscovery;
+  explicitScopes: string[] | null;
+}
+
+async function probeDiscovery(
+  endpoint: string,
+  fetchImpl: typeof fetch,
+): Promise<DiscoveryProbeResult> {
   const unreachable: YarbaDiscovery = {
     reachable: false,
     serverName: null,
@@ -560,40 +695,107 @@ async function probeDiscovery(endpoint: string, fetchImpl: typeof fetch): Promis
       signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
     });
   } catch {
-    return unreachable;
+    return { discovery: unreachable, explicitScopes: null };
   }
-  if (!res.ok) return unreachable;
+  if (!res.ok) return { discovery: unreachable, explicitScopes: null };
+  const headerScopes = extractScopesFromHeaders(res.headers);
   let body: unknown;
   try {
     body = await res.json();
   } catch {
-    return unreachable;
+    return { discovery: unreachable, explicitScopes: headerScopes };
   }
-  if (!isRecord(body)) return unreachable;
-  const tools: string[] = [];
-  if (Array.isArray(body.tools)) {
-    for (const item of body.tools.slice(0, 50)) {
-      if (typeof item === "string") {
-        const name = cleanString(item, 80);
-        if (name) tools.push(name);
-      } else if (isRecord(item) && typeof item.name === "string") {
-        const name = cleanString(item.name, 80);
-        if (name) tools.push(name);
-      }
-    }
-  }
+  if (!isRecord(body)) return { discovery: unreachable, explicitScopes: headerScopes };
+  const bodyScopes = parseExplicitScopes(body.scopes);
   return {
-    reachable: true,
-    serverName: optionalString(body.name, 80),
-    version: optionalString(body.version, 40),
-    protocolVersion: optionalString(body.protocolVersion, 40),
-    tools,
+    discovery: {
+      reachable: true,
+      serverName: optionalString(body.name, 80),
+      version: optionalString(body.version, 40),
+      protocolVersion: optionalString(body.protocolVersion, 40),
+      tools: parseToolListItems(body.tools),
+    },
+    explicitScopes: bodyScopes ?? headerScopes,
   };
 }
 
+type TokenCapabilityProbe =
+  | { kind: "explicit_scopes"; scopes: string[] }
+  | { kind: "authorized_tools"; tools: string[]; scopes: string[] }
+  | { kind: "rejected"; status: number }
+  | { kind: "unknown" };
+
+async function probeTokenCapabilities(
+  endpoint: string,
+  token: string,
+  fetchImpl: typeof fetch,
+): Promise<TokenCapabilityProbe> {
+  let res: Response;
+  try {
+    res = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: {},
+      }),
+      signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+    });
+  } catch {
+    return { kind: "unknown" };
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    return { kind: "rejected", status: res.status };
+  }
+  if (!res.ok) return { kind: "unknown" };
+
+  const headerScopes = extractScopesFromHeaders(res.headers);
+  if (headerScopes) {
+    return { kind: "explicit_scopes", scopes: headerScopes };
+  }
+
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    return { kind: "unknown" };
+  }
+  if (!isRecord(body) || body.jsonrpc !== "2.0" || !isRecord(body.result)) {
+    return { kind: "unknown" };
+  }
+
+  const metaScopes = isRecord(body.result._meta)
+    ? parseExplicitScopes(body.result._meta.scopes)
+    : null;
+  const directScopes = parseExplicitScopes(body.result.scopes) ?? metaScopes;
+  if (directScopes) {
+    return { kind: "explicit_scopes", scopes: directScopes };
+  }
+
+  if (Array.isArray(body.result.tools)) {
+    const tools = parseToolListItems(body.result.tools);
+    return {
+      kind: "authorized_tools",
+      tools,
+      scopes: inferScopesFromAuthorizedTools(tools),
+    };
+  }
+
+  return { kind: "unknown" };
+}
+
 /**
- * Check YARBA token readiness (`YARBA_AGENT_TOKEN` or `~/.ops/yarba.token`), resolved MCP endpoint,
- * and optional live `GET /mcp` discovery metadata (never fails if offline). Never returns the token.
+ * Check YARBA token readiness (`YARBA_AGENT_TOKEN`, `~/.ops/yarba.token`, or `~/.ops/yarba.env`),
+ * resolved MCP endpoint, live `GET /mcp` discovery metadata, and authenticated `tools/list`
+ * scope preflight (`portfolioWriteReady`, `scopes`, `missingScopes`, `remediation`).
+ * Never throws when offline and never returns the token.
  */
 export async function yarbaStatus(
   env: NodeJS.ProcessEnv = process.env,
@@ -602,15 +804,96 @@ export async function yarbaStatus(
 ): Promise<YarbaStatus> {
   const { endpoint, host } = resolveYarbaEndpoint(env);
   const { token, source } = resolveToken(env);
+
+  if (token === null) {
+    const status: YarbaStatus = {
+      ready: false,
+      source,
+      host,
+      endpoint,
+      portfolioWriteReady: false,
+      missingScopes: ["profiles:write"],
+      remediation: MISSING_TOKEN_REMEDIATION,
+    };
+    if (options.probe !== false) {
+      const { discovery } = await probeDiscovery(endpoint, fetchImpl);
+      status.discovery = discovery;
+    }
+    return status;
+  }
+
+  if (options.probe === false) {
+    return {
+      ready: true,
+      source,
+      host,
+      endpoint,
+      portfolioWriteReady: "unknown",
+    };
+  }
+
+  const [{ discovery, explicitScopes: discoveryScopes }, capProbe] = await Promise.all([
+    probeDiscovery(endpoint, fetchImpl),
+    probeTokenCapabilities(endpoint, token, fetchImpl),
+  ]);
+
   const status: YarbaStatus = {
-    ready: token !== null,
+    ready: true,
     source,
     host,
     endpoint,
+    portfolioWriteReady: "unknown",
+    discovery,
   };
-  if (options.probe !== false) {
-    status.discovery = await probeDiscovery(endpoint, fetchImpl);
+
+  switch (capProbe.kind) {
+    case "explicit_scopes": {
+      status.scopes = capProbe.scopes;
+      const writable = capProbe.scopes.includes("profiles:write") || capProbe.scopes.includes("*");
+      status.portfolioWriteReady = writable;
+      if (!writable) {
+        status.missingScopes = ["profiles:write"];
+        status.remediation = `Configured YARBA Agent Token is missing the 'profiles:write' scope required by yarba_portfolio_update. ${formatMissingScopeRemediation(["profiles:write"])}`;
+      }
+      break;
+    }
+    case "authorized_tools": {
+      status.scopes = capProbe.scopes;
+      const writable = capProbe.tools.includes("update_portfolio");
+      if (writable) {
+        status.portfolioWriteReady = true;
+      } else if (discovery.tools.includes("update_portfolio") || capProbe.tools.length > 0) {
+        status.portfolioWriteReady = false;
+        status.missingScopes = ["profiles:write"];
+        status.remediation = `Configured YARBA Agent Token is missing the 'profiles:write' scope required by yarba_portfolio_update. ${formatMissingScopeRemediation(["profiles:write"])}`;
+      }
+      break;
+    }
+    case "rejected": {
+      status.portfolioWriteReady = false;
+      status.missingScopes = ["profiles:write"];
+      status.remediation = REJECTED_TOKEN_REMEDIATION;
+      break;
+    }
+    case "unknown": {
+      if (discoveryScopes) {
+        status.scopes = discoveryScopes;
+        const writable =
+          discoveryScopes.includes("profiles:write") || discoveryScopes.includes("*");
+        status.portfolioWriteReady = writable;
+        if (!writable) {
+          status.missingScopes = ["profiles:write"];
+          status.remediation = `Configured YARBA Agent Token is missing the 'profiles:write' scope required by yarba_portfolio_update. ${formatMissingScopeRemediation(["profiles:write"])}`;
+        }
+      }
+      break;
+    }
+    default: {
+      const _exhaustive: never = capProbe;
+      return _exhaustive;
+    }
   }
+
   return status;
 }
 
@@ -661,6 +944,31 @@ function extractToolErrorText(rawText: string, token: string): string {
   return cleanString(scrubToken(trimmed, token), 500);
 }
 
+const DEFAULT_TOOL_REQUIRED_SCOPE: Readonly<Record<string, string>> = {
+  get_portfolio: "profiles:read",
+  update_portfolio: "profiles:write",
+  list_resume_templates: "resumes:read",
+  list_resumes: "resumes:read",
+  get_resume: "resumes:read",
+  get_resume_pdf: "resumes:read",
+  create_resume: "resumes:write",
+  regenerate_resume: "resumes:write",
+  fit_resume_pages: "resumes:write",
+  create_cover_letter: "cover_letters:write",
+  list_applications: "applications:read",
+};
+
+function enrichScopeError(toolName: string, message: string): string {
+  const mentioned = [...new Set((message.match(KNOWN_SCOPE_RE) ?? []).map((s) => s.toLowerCase()))];
+  const looksLikeMissingScope = /missing (?:required )?scope|insufficient scope/i.test(message);
+  if (!looksLikeMissingScope && mentioned.length === 0) {
+    return message;
+  }
+  const fallbackScope = DEFAULT_TOOL_REQUIRED_SCOPE[toolName];
+  const scopes = mentioned.length > 0 ? mentioned : fallbackScope ? [fallbackScope] : [];
+  const trimmed = message.replace(/[.!\s]+$/, "");
+  return `${trimmed}. ${formatMissingScopeRemediation(scopes)}`;
+}
 /**
  * Call a tool on YARBA's Streamable HTTP MCP server (`POST /mcp`, JSON-RPC 2.0).
  * Reads `YARBA_AGENT_TOKEN` or `~/.ops/yarba.token` fresh on every call.
@@ -724,9 +1032,16 @@ export async function callYarbaMcpTool<T = unknown>(
       );
     }
     if (res.status === 403) {
-      throw new ToolError(
-        `${host} denied access to ${name} (HTTP 403)${detail ? `: ${detail}` : ""}. Check your YARBA agent token scopes.`,
-      );
+      const base = `${host} denied access to ${name} (HTTP 403)${detail ? `: ${detail}` : ""}`;
+      if (
+        /missing (?:required )?scope|insufficient scope/i.test(detail) ||
+        KNOWN_SCOPE_RE.test(detail)
+      ) {
+        KNOWN_SCOPE_RE.lastIndex = 0;
+        throw new ToolError(enrichScopeError(name, base));
+      }
+      KNOWN_SCOPE_RE.lastIndex = 0;
+      throw new ToolError(`${base}. Check your YARBA agent token scopes.`);
     }
     throw new ToolError(`${host} returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
   }
@@ -766,7 +1081,8 @@ export async function callYarbaMcpTool<T = unknown>(
   const rawText = textParts.join("\n").trim();
 
   if (result.isError === true) {
-    throw new ToolError(`YARBA ${name} failed: ${extractToolErrorText(rawText, token)}`);
+    const errText = extractToolErrorText(rawText, token);
+    throw new ToolError(enrichScopeError(name, `YARBA ${name} failed: ${errText}`));
   }
 
   if (!rawText) {
@@ -1263,6 +1579,442 @@ export async function fitResumePages(
     },
   );
   return stripOptionalBase64(raw, includePdfBase64);
+}
+
+function resolveApiBaseUrl(endpoint: string): string {
+  const url = new URL(endpoint);
+  url.pathname = url.pathname.replace(/\/mcp\/?$/, "");
+  url.search = "";
+  url.hash = "";
+  return url.toString().replace(/\/+$/, "");
+}
+
+function isUnsupportedMcpToolError(err: unknown, toolName: string): boolean {
+  if (!(err instanceof ToolError)) return false;
+  const msg = err.message;
+  if (/returned HTTP 40[45]\b/.test(msg)) return true;
+  if (/YARBA MCP error \(-32601\)/i.test(msg)) return true;
+  if (
+    /unknown tool|tool .* not found|method not found|unsupported tool|not implemented/i.test(msg) &&
+    msg.toLowerCase().includes(toolName.toLowerCase())
+  ) {
+    return true;
+  }
+  return /unknown tool|tool not found|method not found/i.test(msg);
+}
+
+async function callYarbaRestJson<T = unknown>(
+  method: "GET" | "POST",
+  pathWithQuery: string,
+  options: CallYarbaOptions & {
+    body?: Record<string, unknown> | undefined;
+    headers?: Record<string, string> | undefined;
+    scopeOperation?: string | undefined;
+  } = {},
+): Promise<T> {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? WRITE_TIMEOUT_MS;
+  const { endpoint, host } = resolveYarbaEndpoint(env);
+  const { token } = resolveToken(env);
+  if (!token) {
+    throw new ToolError(
+      "YARBA is not configured. Set YARBA_AGENT_TOKEN or save your YARBA Agent Token to ~/.ops/yarba.token (mode 0600, takes effect immediately without restart). Never paste the token into chat.",
+    );
+  }
+  const url = `${resolveApiBaseUrl(endpoint)}${pathWithQuery}`;
+  const reqHeaders: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
+    ...(options.headers ?? {}),
+  };
+
+  let res: Response;
+  try {
+    res = await fetchImpl(url, {
+      method,
+      headers: reqHeaders,
+      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new ToolError(
+        `${host} timed out calling ${method} ${pathWithQuery} after ${Math.round(timeoutMs / 1000)}s`,
+      );
+    }
+    throw new ToolError(`${host} unreachable`);
+  }
+
+  if (!res.ok) {
+    let rawBody = "";
+    try {
+      rawBody = await res.text();
+    } catch {
+      rawBody = "";
+    }
+    const detail = extractErrorDetail(rawBody, token);
+    if (res.status === 401) {
+      throw new ToolError(
+        `${host} rejected the YARBA agent token (HTTP 401). Set YARBA_AGENT_TOKEN or save a valid token to ~/.ops/yarba.token (mode 0600).`,
+      );
+    }
+    if (res.status === 403) {
+      const op = options.scopeOperation ?? "regenerate_resume";
+      const base = `${host} denied access to ${method} ${pathWithQuery} (HTTP 403)${detail ? `: ${detail}` : ""}`;
+      if (
+        /missing (?:required )?scope|insufficient scope/i.test(detail) ||
+        KNOWN_SCOPE_RE.test(detail)
+      ) {
+        KNOWN_SCOPE_RE.lastIndex = 0;
+        throw new ToolError(enrichScopeError(op, base));
+      }
+      KNOWN_SCOPE_RE.lastIndex = 0;
+      throw new ToolError(enrichScopeError(op, `${base}. Missing required scope.`));
+    }
+    throw new ToolError(`${host} returned HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+  }
+
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ToolError(`${host} returned invalid JSON`);
+  }
+}
+
+async function downloadRestResumePdfBytes(
+  resumeId: string,
+  options: CallYarbaOptions = {},
+): Promise<{ bytes: Buffer; filename: string | null }> {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? READ_TIMEOUT_MS;
+  const { endpoint, host } = resolveYarbaEndpoint(env);
+  const { token } = resolveToken(env);
+  if (!token) {
+    throw new ToolError(
+      "YARBA is not configured. Set YARBA_AGENT_TOKEN or save your YARBA Agent Token to ~/.ops/yarba.token (mode 0600).",
+    );
+  }
+  const url = `${resolveApiBaseUrl(endpoint)}/api/v1/resumes/${encodeURIComponent(resumeId)}/pdf/download`;
+  let res: Response;
+  try {
+    res = await fetchImpl(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/pdf, application/json",
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+      throw new ToolError(
+        `${host} timed out downloading PDF for resume ${resumeId} after ${Math.round(timeoutMs / 1000)}s`,
+      );
+    }
+    throw new ToolError(`${host} unreachable`);
+  }
+  if (!res.ok) {
+    let rawBody = "";
+    try {
+      rawBody = await res.text();
+    } catch {
+      rawBody = "";
+    }
+    const detail = extractErrorDetail(rawBody, token);
+    throw new ToolError(
+      `${host} failed to download resume PDF (HTTP ${res.status})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    const jsonBody: unknown = await res.json();
+    if (isRecord(jsonBody) && typeof jsonBody.pdf_base64 === "string") {
+      return {
+        bytes: decodeValidatedPdf(jsonBody.pdf_base64),
+        filename: optionalString(jsonBody.filename, 255),
+      };
+    }
+  }
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length === 0) {
+    throw new ToolError("YARBA returned an empty PDF download payload");
+  }
+  if (buf.length > PDF_MAX_BYTES) {
+    throw new ToolError(`PDF exceeds ${PDF_MAX_BYTES / (1024 * 1024)} MB limit`);
+  }
+  if (buf.length < 5 || buf.subarray(0, 5).toString("ascii") !== "%PDF-") {
+    throw new ToolError("YARBA returned invalid PDF bytes (missing %PDF- header)");
+  }
+  const disposition = res.headers.get("content-disposition") ?? "";
+  const dispMatch = /filename="?([^";\r\n]+)"?/i.exec(disposition);
+  const filename = dispMatch?.[1] ? cleanString(dispMatch[1], 255) : null;
+  return { bytes: buf, filename };
+}
+
+function extractJobProgress(raw: unknown): {
+  jobId: string | null;
+  state: string;
+  message: string | null;
+  resumeId: string | null;
+  pdfUrl: string | null;
+  filename: string | null;
+  pageFit: unknown;
+} {
+  if (!isRecord(raw)) {
+    return {
+      jobId: null,
+      state: "completed",
+      message: null,
+      resumeId: null,
+      pdfUrl: null,
+      filename: null,
+      pageFit: undefined,
+    };
+  }
+  const jobId = optionalString(raw.job_id, 120) ?? optionalString(raw.jobId, 120);
+  const rawState = optionalString(raw.state, 64) ?? optionalString(raw.status, 64) ?? "completed";
+  const nestedResume = isRecord(raw.resume) ? raw.resume : null;
+  const resumeId =
+    optionalString(raw.resume_id, 80) ??
+    optionalString(raw.resumeId, 80) ??
+    (nestedResume ? optionalString(nestedResume.resume_id ?? nestedResume.id, 80) : null);
+  const pdfUrl =
+    optionalString(raw.pdf_url, 2048) ??
+    optionalString(raw.pdfUrl, 2048) ??
+    (nestedResume ? optionalString(nestedResume.pdf_url, 2048) : null);
+  const filename =
+    optionalString(raw.filename, 255) ??
+    (nestedResume ? optionalString(nestedResume.filename, 255) : null);
+  const message =
+    optionalString(raw.message, 400) ??
+    optionalString(raw.error, 400) ??
+    optionalString(raw.reason, 120);
+  const pageFit = raw.page_fit !== undefined ? sanitizeMcpValue(raw.page_fit) : undefined;
+  return {
+    jobId,
+    state: rawState.toLowerCase(),
+    message,
+    resumeId,
+    pdfUrl,
+    filename,
+    pageFit,
+  };
+}
+
+/**
+ * Regenerate an existing YARBA resume via MCP `regenerate_resume` (falling back cleanly to
+ * `POST /api/v1/resumes/{resumeId}/regenerate`), wait for queued job completion when a `job_id`
+ * is returned, optionally refit pages, and verify `%PDF-` availability when `verifyPdf` is true.
+ */
+export async function regenerateResume(
+  params: RegenerateResumeParams,
+  options: RegenerateResumeOptions = {},
+): Promise<RegenerateResumeResult> {
+  const id = requireResumeId(params.resumeId);
+  const fitPages = params.fitPages !== undefined ? requireTargetPages(params.fitPages) : undefined;
+  let idempotencyKey: string | undefined;
+  if (params.idempotencyKey !== undefined) {
+    const trimmedKey = params.idempotencyKey.trim();
+    if (!IDEMPOTENCY_KEY_RE.test(trimmedKey)) {
+      throw new ToolError(
+        "idempotencyKey must be 1 to 128 alphanumeric, dot, underscore, colon, or hyphen characters",
+      );
+    }
+    idempotencyKey = trimmedKey;
+  }
+
+  const generatePdf = params.generatePdf ?? true;
+  const shouldVerifyPdf = generatePdf ? (params.verifyPdf ?? true) : false;
+  const timeoutMs = options.timeoutMs ?? WRITE_TIMEOUT_MS;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = Date.now() + timeoutMs;
+
+  let transport: "mcp" | "rest" = "mcp";
+  let raw: unknown;
+
+  try {
+    raw = await callYarbaMcpTool<unknown>(
+      "regenerate_resume",
+      {
+        resume_id: id,
+        generate_pdf: generatePdf,
+        include_pdf_base64: false,
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+      },
+      { ...options, timeoutMs },
+    );
+  } catch (err) {
+    if (!isUnsupportedMcpToolError(err, "regenerate_resume")) {
+      throw err;
+    }
+    transport = "rest";
+    raw = await callYarbaRestJson<unknown>(
+      "POST",
+      `/api/v1/resumes/${encodeURIComponent(id)}/regenerate?generate_pdf=${generatePdf ? "true" : "false"}`,
+      {
+        ...options,
+        timeoutMs,
+        scopeOperation: "regenerate_resume",
+        ...(idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : {}),
+      },
+    );
+  }
+
+  let progress = extractJobProgress(raw);
+  const initialJobId = progress.jobId;
+
+  while (initialJobId && IN_PROGRESS_JOB_STATES.has(progress.state)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new ToolError(
+        `YARBA resume regeneration job ${initialJobId} timed out after ${Math.round(timeoutMs / 1000)}s (last state: ${progress.state})`,
+      );
+    }
+    await sleep(Math.min(pollIntervalMs, remaining));
+    const stepTimeout = Math.max(1_000, deadline - Date.now());
+    let polled: unknown;
+    if (transport === "mcp") {
+      try {
+        polled = await callYarbaMcpTool<unknown>(
+          "get_resume_job",
+          { job_id: initialJobId, include_pdf_base64: false },
+          { ...options, timeoutMs: stepTimeout },
+        );
+      } catch (err) {
+        if (!isUnsupportedMcpToolError(err, "get_resume_job")) throw err;
+        polled = await callYarbaRestJson<unknown>(
+          "GET",
+          `/api/v1/jobs/${encodeURIComponent(initialJobId)}`,
+          { ...options, timeoutMs: stepTimeout, scopeOperation: "get_resume" },
+        );
+      }
+    } else {
+      polled = await callYarbaRestJson<unknown>(
+        "GET",
+        `/api/v1/jobs/${encodeURIComponent(initialJobId)}`,
+        { ...options, timeoutMs: stepTimeout, scopeOperation: "get_resume" },
+      );
+    }
+    progress = extractJobProgress(polled);
+  }
+
+  if (FAILED_JOB_STATES.has(progress.state)) {
+    throw new ToolError(
+      `YARBA resume regeneration failed (${progress.state})${progress.message ? `: ${progress.message}` : ""}`,
+    );
+  }
+
+  let pageFit = progress.pageFit;
+  if (fitPages !== undefined) {
+    const stepTimeout = Math.max(1_000, deadline - Date.now());
+    if (transport === "mcp") {
+      try {
+        pageFit = await fitResumePages(
+          { resumeId: id, targetPages: fitPages, includePdfBase64: false },
+          { ...options, timeoutMs: stepTimeout },
+        );
+      } catch (err) {
+        if (!isUnsupportedMcpToolError(err, "fit_resume_pages")) throw err;
+        const restFit = await callYarbaRestJson<unknown>(
+          "POST",
+          `/api/v1/resumes/${encodeURIComponent(id)}/fit-pages`,
+          {
+            ...options,
+            timeoutMs: stepTimeout,
+            body: { target_pages: fitPages },
+            scopeOperation: "fit_resume_pages",
+          },
+        );
+        pageFit = stripOptionalBase64(restFit, false);
+      }
+    } else {
+      const restFit = await callYarbaRestJson<unknown>(
+        "POST",
+        `/api/v1/resumes/${encodeURIComponent(id)}/fit-pages`,
+        {
+          ...options,
+          timeoutMs: stepTimeout,
+          body: { target_pages: fitPages },
+          scopeOperation: "fit_resume_pages",
+        },
+      );
+      pageFit = stripOptionalBase64(restFit, false);
+    }
+  }
+
+  let pdfUrl = progress.pdfUrl;
+  let filename = progress.filename;
+  let pdfBytes: number | null = null;
+  let pdfReady = generatePdf ? Boolean(pdfUrl) : false;
+  let pdfVerified = false;
+
+  if (shouldVerifyPdf) {
+    const stepTimeout = Math.max(1_000, deadline - Date.now());
+    let verifiedViaMcp = false;
+    if (transport === "mcp") {
+      try {
+        const pdfRaw = await callYarbaMcpTool<unknown>(
+          "get_resume_pdf",
+          { resume_id: id, force: false, include_base64: true },
+          { ...options, timeoutMs: stepTimeout },
+        );
+        if (isRecord(pdfRaw)) {
+          pdfUrl = optionalString(pdfRaw.pdf_url, 2048) ?? pdfUrl;
+          filename = optionalString(pdfRaw.filename, 255) ?? filename;
+          if (typeof pdfRaw.pdf_base64 === "string") {
+            const bytes = decodeValidatedPdf(pdfRaw.pdf_base64);
+            pdfBytes = bytes.length;
+            pdfReady = true;
+            pdfVerified = true;
+            verifiedViaMcp = true;
+          }
+        }
+      } catch (err) {
+        if (!isUnsupportedMcpToolError(err, "get_resume_pdf")) throw err;
+      }
+    }
+
+    if (!verifiedViaMcp) {
+      if (!pdfUrl) {
+        const meta = await callYarbaRestJson<unknown>(
+          "GET",
+          `/api/v1/resumes/${encodeURIComponent(id)}/pdf`,
+          { ...options, timeoutMs: stepTimeout, scopeOperation: "get_resume_pdf" },
+        );
+        if (isRecord(meta)) {
+          pdfUrl = optionalString(meta.pdf_url, 2048) ?? pdfUrl;
+        }
+      }
+      const downloaded = await downloadRestResumePdfBytes(id, {
+        ...options,
+        timeoutMs: stepTimeout,
+      });
+      pdfBytes = downloaded.bytes.length;
+      filename = downloaded.filename ?? filename;
+      pdfReady = true;
+      pdfVerified = true;
+    }
+  }
+
+  return {
+    resumeId: progress.resumeId ?? id,
+    jobId: initialJobId,
+    status: progress.state,
+    transport,
+    pdfReady,
+    pdfVerified,
+    pdfBytes,
+    pdfUrl,
+    filename,
+    ...(pageFit !== undefined ? { pageFit } : {}),
+  };
 }
 
 /** Generate a YARBA cover letter for a resume via `create_cover_letter`. */

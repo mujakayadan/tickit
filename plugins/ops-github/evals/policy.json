@@ -180,6 +180,30 @@
     }
   },
   {
+    "name": "repo rename asks for approval",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-write",
+      "mcpTool": "github_repo_rename",
+      "toolInput": "{\"repo\":\"acme/Old_App\",\"newName\":\"old-app\",\"confirm\":\"rename:acme/Old_App->old-app\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "secret provisioning from Bitwarden asks for approval",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-write",
+      "mcpTool": "github_secret_set_from_bitwarden",
+      "toolInput": "{\"repo\":\"acme/app\",\"secretName\":\"NPM_TOKEN\",\"bitwardenItemId\":\"11111111-2222-3333-4444-555555555555\",\"confirm\":\"secret:acme/app:NPM_TOKEN\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
     "name": "privileged visibility change denied by default",
     "event": "beforeMcp",
     "input": {
@@ -358,6 +382,42 @@
     },
     "expect": {
       "decision": "allow"
+    }
+  },
+  {
+    "name": "discussion list read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-read",
+      "mcpTool": "github_discussion_list",
+      "toolInput": "{\"repo\":\"acme/app\"}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "discussion create on read server denied",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-read",
+      "mcpTool": "github_discussion_create",
+      "toolInput": "{}"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "repo fork asks for approval",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-write",
+      "mcpTool": "github_repo_fork",
+      "toolInput": "{\"repo\":\"upstream/app\"}"
+    },
+    "expect": {
+      "decision": "ask"
     }
   },
   {

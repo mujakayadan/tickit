@@ -69,6 +69,7 @@ export const MAX_REPORTS = 200;
 export const MAX_ACTIVE_REPORTS = 100;
 export const MAX_AUDIT_TAIL = 10;
 export const MAX_REPORT_RESPONSE_CHARS = 8_000;
+export const MAX_LIST_REPORTS_CHARS = 55_000;
 export const MAX_DRIFT_HINTS = 10;
 const MAX_DRIFT_HINT_CHARS = 300;
 const MAX_SHORT_FIELD = 200;
@@ -110,6 +111,7 @@ export interface ReportDiagnostics {
   pluginEnabled: boolean | null;
   nodeVersion: string;
   recentAudit: Record<string, unknown>[];
+  recentAuditTruncated?: boolean | undefined;
   driftHints: string[];
 }
 
@@ -176,10 +178,26 @@ export interface SubmitReportResult {
 }
 
 export interface ListReportsFilter {
+  id?: string | undefined;
+  ids?: readonly string[] | undefined;
   status?: ReportStatusFilter | undefined;
   type?: ReportType | undefined;
   component?: string | undefined;
+  offset?: number | undefined;
   limit?: number | undefined;
+}
+
+export type ListedFeedbackReport = FeedbackReport | Omit<FeedbackReport, "diagnostics">;
+
+export interface ListReportsResult {
+  path: string;
+  total: number;
+  offset: number;
+  count: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+  reports: ListedFeedbackReport[];
+  notice: string;
 }
 
 export interface UpdateReportInput {
@@ -979,22 +997,135 @@ export async function submitReport(
   });
 }
 
+function cloneReportForList(
+  report: FeedbackReport,
+  includeDiagnostics: boolean,
+): ListedFeedbackReport {
+  if (!includeDiagnostics) {
+    const { diagnostics: _diagnostics, ...summary } = report;
+    return summary;
+  }
+  return {
+    ...report,
+    diagnostics: {
+      ...report.diagnostics,
+      recentAudit: [...report.diagnostics.recentAudit],
+      driftHints: [...report.diagnostics.driftHints],
+    },
+  };
+}
+
+function compactSingleReportForBudget(
+  report: ListedFeedbackReport,
+  buildEnvelope: (page: ListedFeedbackReport[]) => ListReportsResult,
+  maxChars: number,
+): ListedFeedbackReport {
+  if (prettyJsonLength(buildEnvelope([report])) < maxChars) return report;
+
+  const copy: ListedFeedbackReport =
+    "diagnostics" in report
+      ? {
+          ...report,
+          diagnostics: {
+            ...report.diagnostics,
+            suite: { ...report.diagnostics.suite },
+            harness: {
+              ...report.diagnostics.harness,
+              compiled: report.diagnostics.harness.compiled.map((c) => ({ ...c })),
+            },
+            readServer: {
+              ...report.diagnostics.readServer,
+              ...(report.diagnostics.readServer.servers
+                ? { servers: [...report.diagnostics.readServer.servers] }
+                : {}),
+            },
+            recentAudit: [...report.diagnostics.recentAudit],
+            driftHints: [...report.diagnostics.driftHints],
+          },
+        }
+      : { ...report };
+
+  if ("diagnostics" in copy) {
+    const audit = copy.diagnostics.recentAudit;
+    if (audit.length > 0) {
+      copy.diagnostics.recentAuditTruncated = true;
+      while (audit.length > 1 && prettyJsonLength(buildEnvelope([copy])) >= maxChars) {
+        audit.shift();
+      }
+      if (audit.length === 1 && prettyJsonLength(buildEnvelope([copy])) >= maxChars) {
+        const last = audit[0];
+        if (last) audit[0] = summarizeAuditEntry(last, 160);
+      }
+      if (audit.length > 0 && prettyJsonLength(buildEnvelope([copy])) >= maxChars) {
+        audit.length = 0;
+      }
+    }
+    if (prettyJsonLength(buildEnvelope([copy])) < maxChars) return copy;
+
+    if (copy.diagnostics.readServer.servers) {
+      copy.diagnostics.readServer.servers = boundStringList(
+        copy.diagnostics.readServer.servers,
+        20,
+        80,
+      );
+    }
+    copy.diagnostics.harness.compiled = copy.diagnostics.harness.compiled
+      .slice(0, MAX_RESPONSE_COMPILED)
+      .map((c) => ({ target: truncate(c.target, 60), dir: truncate(c.dir, MAX_SHORT_FIELD) }));
+    copy.diagnostics.driftHints = copy.diagnostics.driftHints
+      .slice(0, MAX_DRIFT_HINTS)
+      .map((h) => truncate(h, MAX_DRIFT_HINT_CHARS));
+    if (prettyJsonLength(buildEnvelope([copy])) < maxChars) return copy;
+  }
+
+  for (const fieldLimit of [2000, 1000, 400, 160]) {
+    for (const key of [
+      "error",
+      "summary",
+      "actual",
+      "expected",
+      "suggestedFix",
+      "command",
+      "resolutionNote",
+      "title",
+    ] as const) {
+      const val = copy[key];
+      if (typeof val === "string" && val.length > fieldLimit) {
+        copy[key] = truncate(val, fieldLimit);
+      }
+    }
+    if (prettyJsonLength(buildEnvelope([copy])) < maxChars) return copy;
+  }
+
+  if ("diagnostics" in copy) {
+    delete copy.diagnostics.readServer.servers;
+    copy.diagnostics.harness.compiled = [];
+    copy.diagnostics.driftHints = [];
+  }
+  return copy;
+}
+
 export function listReports(
-  filter: ListReportsFilter & { includeDiagnostics?: boolean | undefined } = {},
-): {
-  path: string;
-  total: number;
-  count: number;
-  reports: Array<FeedbackReport | Omit<FeedbackReport, "diagnostics">>;
-  notice: string;
-} {
+  filter: ListReportsFilter & {
+    includeDiagnostics?: boolean | undefined;
+    maxChars?: number | undefined;
+  } = {},
+): ListReportsResult {
   const store = loadReportStore();
   const statusFilter = filter.status ?? "all";
   const componentNeedle = filter.component?.trim().toLowerCase();
+  const offset = Math.max(0, Math.trunc(filter.offset ?? 0));
   const limit = Math.min(Math.max(filter.limit ?? 50, 1), MAX_REPORTS);
+  const maxChars = Math.max(2_000, filter.maxChars ?? MAX_LIST_REPORTS_CHARS);
+  const includeDiagnostics = Boolean(filter.includeDiagnostics);
+  const hasIdFilter = filter.id !== undefined || filter.ids !== undefined;
+  const wantedIds = hasIdFilter
+    ? new Set<string>([...(filter.id ? [filter.id] : []), ...(filter.ids ?? [])])
+    : null;
 
   const matching = store.reports
     .filter((r) => {
+      if (wantedIds !== null && !wantedIds.has(r.id)) return false;
       if (statusFilter === "active") {
         if (!ACTIVE_STATUSES.has(r.status)) return false;
       } else if (statusFilter !== "all") {
@@ -1011,17 +1142,69 @@ export function listReports(
       return b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
     });
 
-  const sliced = matching.slice(0, limit);
-  const reports = filter.includeDiagnostics
-    ? sliced
-    : sliced.map(({ diagnostics: _diagnostics, ...summary }) => summary);
-  return {
-    path: scrubHomePaths(reportsPath()),
-    total: matching.length,
-    count: reports.length,
-    reports,
-    notice: UNTRUSTED_NOTICE,
+  const path = scrubHomePaths(reportsPath());
+  const total = matching.length;
+  const buildEnvelope = (reports: ListedFeedbackReport[]): ListReportsResult => {
+    const count = reports.length;
+    const hasMore = offset + count < total;
+    return {
+      path,
+      total,
+      offset,
+      count,
+      hasMore,
+      nextOffset: hasMore ? offset + count : null,
+      reports,
+      notice: UNTRUSTED_NOTICE,
+    };
   };
+
+  const candidates = matching
+    .slice(offset, offset + limit)
+    .map((r) => cloneReportForList(r, includeDiagnostics));
+  if (candidates.length === 0) {
+    return buildEnvelope([]);
+  }
+
+  const page: ListedFeedbackReport[] = [];
+  let estimatedLen = prettyJsonLength(buildEnvelope([]));
+
+  for (const candidate of candidates) {
+    if (page.length === 0) {
+      const first = compactSingleReportForBudget(candidate, buildEnvelope, maxChars);
+      page.push(first);
+      const exactFirst = prettyJsonLength(buildEnvelope(page));
+      estimatedLen = exactFirst;
+      if ("diagnostics" in first && first.diagnostics.recentAuditTruncated) {
+        break;
+      }
+      continue;
+    }
+
+    const itemJson = JSON.stringify(candidate, null, 2);
+    let lineCount = 1;
+    for (let i = 0; i < itemJson.length; i += 1) {
+      if (itemJson.charCodeAt(i) === 10) lineCount += 1;
+    }
+    const nextEstimate = estimatedLen + itemJson.length + lineCount * 4 + 2;
+    if (nextEstimate >= maxChars - 128) {
+      const exactNext = prettyJsonLength(buildEnvelope([...page, candidate]));
+      if (exactNext >= maxChars) {
+        break;
+      }
+      page.push(candidate);
+      estimatedLen = exactNext;
+    } else {
+      page.push(candidate);
+      estimatedLen = nextEstimate;
+    }
+  }
+
+  while (page.length > 1 && prettyJsonLength(buildEnvelope(page)) >= maxChars) {
+    page.pop();
+  }
+
+  return buildEnvelope(page);
 }
 
 export function updateReport(
