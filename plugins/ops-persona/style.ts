@@ -90,6 +90,21 @@ const AI_CLICHE_PHRASES: readonly { label: string; re: RegExp; weight: number }[
     re: /\b(?:moreover,|furthermore,|additionally,)\b[\s\S]{10,400}\b(?:moreover,|furthermore,|additionally,)\b/i,
     weight: 0.18,
   },
+  {
+    label: "to save us both time / want to be upfront",
+    re: /\b(?:to save us both time|i want to be upfront[ \t]*[—,-])/i,
+    weight: 0.28,
+  },
+  {
+    label: "right in my wheelhouse",
+    re: /\bright in (?:my|our) wheelhouse\b/i,
+    weight: 0.26,
+  },
+  {
+    label: "appreciate you reaching out + wishing you",
+    re: /\bappreciate you reaching out,? and wishing you\b/i,
+    weight: 0.22,
+  },
 ];
 
 const HEDGE_WORDS = new Set([
@@ -293,9 +308,17 @@ export function sanitizeExemplarText(
   return clean;
 }
 
+const STANDALONE_SALUTATION_LINE_RE =
+  /^[ \t]*(?:hi|hey|hello|dear|merhaba|selam|good (?:morning|afternoon|evening))(?:[ \t]+[\p{L}][\p{L}'’.-]{0,24}){0,3}[,!:]?[ \t]*$/gimu;
+const STANDALONE_SIGNOFF_LINE_RE =
+  /^[ \t]*(?:best|best regards|thanks|thank you|cheers|regards|kind regards|warm regards|sincerely|iyi çalışmalar|selamlar|teşekkürler)[,!]?[ \t]*(?:\n[ \t]*[\p{L}][\p{L}'’.-]{1,24}(?:[ \t]+[\p{L}][\p{L}'’.-]{1,24}){0,2}[ \t]*)*$/imu;
+
 function splitSentences(prose: string): string[] {
-  const withoutHeadings = prose.replace(/^#{1,6}\s+.*$/gm, " ");
-  const normalized = withoutHeadings
+  const withoutEnvelope = prose
+    .replace(/^#{1,6}[ \t]+.*$/gm, " ")
+    .replace(STANDALONE_SIGNOFF_LINE_RE, " ")
+    .replace(STANDALONE_SALUTATION_LINE_RE, " ");
+  const normalized = withoutEnvelope
     .replace(/\n{2,}/g, "\n")
     .split(/\n/)
     .flatMap((line) => line.split(/(?<=[.!?])\s+/))
@@ -370,11 +393,16 @@ export function extractStyleMetrics(
   let alphaSentenceStarts = 0;
   let directOpeners = 0;
   for (const s of sentences) {
-    const firstAlpha = s.match(/[\p{L}]/u)?.[0];
-    if (firstAlpha) {
-      alphaSentenceStarts++;
-      if (firstAlpha === firstAlpha.toLowerCase() && firstAlpha !== firstAlpha.toUpperCase()) {
-        lowercaseStarts++;
+    // Skip markdown bullet headers (`- **tool_name:**`) so identifier slugs do not count as lowercase prose starts.
+    if (/^(?:[-*•]|\d+\.)[ \t]+(?:\*\*|CODE_REF)/.test(s)) continue;
+    const leadWord = s.match(/^["'‘“([ \t]*([\p{L}][\p{L}\p{N}_-]*)/u)?.[1];
+    if (leadWord && !/[_-]/.test(leadWord) && leadWord !== "CODE_REF") {
+      const firstAlpha = leadWord[0];
+      if (firstAlpha) {
+        alphaSentenceStarts++;
+        if (firstAlpha === firstAlpha.toLowerCase() && firstAlpha !== firstAlpha.toUpperCase()) {
+          lowercaseStarts++;
+        }
       }
     }
     if (DIRECT_OPENERS.test(s)) directOpeners++;
@@ -599,26 +627,36 @@ export function assessSampleAuthenticity(
 
   const boldLeadBullets = countBoldLeadBullets(prose);
   if (boldLeadBullets >= 2) {
-    const weight = options?.register === "email" || options?.register === "chat" ? 0.34 : 0.22;
+    const weight = options?.register === "email" || options?.register === "chat" ? 0.42 : 0.36;
     aiPenalty += weight;
     signals.push(`bold-lead-listicle(${boldLeadBullets})`);
   }
 
   const templateHeadings = (
     prose.match(
-      /^#{2,3}[ \t]+(?:Summary|Scope|Purpose|Goal|Acceptance [Cc]riteria|Implemented Tools|Product decisions|Release gates|Pre-Submission checklist|Relevant issues|Test [Pp]lan)\b/gm,
+      /^#{2,3}[ \t]+(?:Summary|Scope|Purpose|Goal|Acceptance [Cc]riteria|Implemented Tools|Changes|Product decisions|Release gates|Pre-Submission checklist|Relevant issues|Test [Pp]lan|Verification)\b/gm,
     ) ?? []
   ).length;
   const taskCheckboxes = (prose.match(/^[ \t]*-[ \t]+\[[ xX]\][ \t]+/gm) ?? []).length;
-  if (templateHeadings >= 2 || (templateHeadings >= 1 && taskCheckboxes >= 2)) {
+  if (
+    templateHeadings >= 2 ||
+    (templateHeadings >= 1 && (taskCheckboxes >= 2 || boldLeadBullets >= 1))
+  ) {
     aiPenalty += templateHeadings >= 3 ? 0.58 : 0.45;
     signals.push(`structured-spec-or-pr-template(h=${templateHeadings},cb=${taskCheckboxes})`);
   }
 
   const unicodeEmDashes = (prose.match(/—/g) ?? []).length;
+  const unspacedEmDashPivots = (prose.match(/[\p{L}]—[\p{L}]/gu) ?? []).length;
   if (unicodeEmDashes >= 2 && metrics.punctuationPer1kWords.emDash >= 12) {
     aiPenalty += 0.18;
     signals.push(`high-em-dash-density(${metrics.punctuationPer1kWords.emDash}/1k)`);
+  } else if (
+    unspacedEmDashPivots >= 1 &&
+    (options?.register === "email" || options?.register === "chat")
+  ) {
+    aiPenalty += 0.16;
+    signals.push(`unspaced-em-dash-pivot(${unspacedEmDashPivots})`);
   }
 
   if (
@@ -637,26 +675,33 @@ export function assessSampleAuthenticity(
     signals.push(`elevated-hedging(${metrics.directness.hedgeRatePer100Words}/100w)`);
   }
 
-  // Organic human signals: casual sentence starts, natural burstiness, terse direct phrasing.
-  if (metrics.casing.lowercaseSentenceStartRate >= 0.18 && metrics.sentenceCount >= 2) {
-    humanBonus += 0.14;
-    signals.push("organic-lowercase-starts");
-  }
-  if (
-    metrics.sentenceCount >= 3 &&
-    metrics.sentenceWords.shortSentenceRate >= 0.25 &&
-    metrics.sentenceWords.stdDev / Math.max(1, metrics.sentenceWords.mean) >= 0.45
-  ) {
-    humanBonus += 0.1;
-    signals.push("organic-high-burstiness");
+  // Organic human signals apply only when structural LLM/template scaffolding is absent.
+  if (boldLeadBullets < 2 && templateHeadings === 0) {
+    if (metrics.casing.lowercaseSentenceStartRate >= 0.18 && metrics.sentenceCount >= 2) {
+      humanBonus += 0.14;
+      signals.push("organic-lowercase-starts");
+    }
+    if (
+      metrics.sentenceCount >= 3 &&
+      metrics.sentenceWords.shortSentenceRate >= 0.25 &&
+      metrics.sentenceWords.stdDev / Math.max(1, metrics.sentenceWords.mean) >= 0.45 &&
+      aiPenalty === 0
+    ) {
+      humanBonus += 0.1;
+      signals.push("organic-high-burstiness");
+    }
   }
 
   // Second-pass divergence from user's verified organic anchor core when available.
   const anchor = options?.anchorMetrics;
-  if (anchor && anchor.wordCount >= 80 && metrics.wordCount >= 30) {
-    if (anchor.punctuationPer1kWords.emDash < 1.5 && unicodeEmDashes >= 2) {
-      aiPenalty += 0.18;
+  if (anchor && anchor.wordCount >= 30 && metrics.wordCount >= 20) {
+    if (anchor.punctuationPer1kWords.emDash < 1.0 && unicodeEmDashes >= 1) {
+      aiPenalty += 0.22;
       signals.push("anchor-mismatch:unexpected-em-dash");
+    }
+    if (anchor.contractionRatePer100Words < 0.8 && metrics.contractionRatePer100Words >= 2.5) {
+      aiPenalty += 0.22;
+      signals.push("anchor-mismatch:elevated-contractions");
     }
     if (
       anchor.sentenceWords.mean <= 13 &&

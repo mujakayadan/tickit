@@ -119,6 +119,32 @@ describe("ops-persona linguistic style & AI-contamination engine", () => {
     });
     assert.notEqual(repTemplate.verdict, "accepted");
     assert.ok(repTemplate.signals.some((s) => s.startsWith("structured-spec-or-pr-template")));
+
+    const agentChangelogComment = [
+      "Resolved in PR #346 (squash-merged into dev), promoting to main via PR #344.",
+      "",
+      "### Implemented Tools",
+      "- **ops-github_read:** List or search repository discussions.",
+      "- **ops-github_write:** Resolve category to categoryId via GraphQL.",
+    ].join("\n");
+    const repAgentComment = assessSampleAuthenticity(agentChangelogComment, {
+      register: "technical-review",
+    });
+    assert.notEqual(repAgentComment.verdict, "accepted");
+    assert.ok(!repAgentComment.signals.includes("organic-lowercase-starts"));
+
+    const nonContractingAnchor = extractStyleMetrics(
+      "Hi Sam,\n\nI am glad you started the conversation. My calendar is full these days. It is an active week for my team, and I cannot pick up the phone during work hours. What do you think?\n\nBest regards,\n\nAlex",
+    );
+    const subtleModernAiReply =
+      "Hi Sam, Thanks for following up and for offering to walk me through the platform. To save us both time, I want to be upfront—this isn't something I have a need for on my end, so I'll pass on setting up a call. Appreciate you reaching out, and wishing you a great start to the new year. Best regards, Alex";
+    const repSubtleAi = assessSampleAuthenticity(subtleModernAiReply, {
+      register: "email",
+      anchorMetrics: nonContractingAnchor,
+    });
+    assert.equal(repSubtleAi.verdict, "rejected_ai");
+    assert.ok(repSubtleAi.signals.includes("anchor-mismatch:unexpected-em-dash"));
+    assert.ok(repSubtleAi.signals.includes("anchor-mismatch:elevated-contractions"));
   });
 
   it("enrolls organic multi-register samples, rejects AI-contaminated samples, scrubs PII/secrets, and compiles register cards", async () => {
