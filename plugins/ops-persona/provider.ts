@@ -758,7 +758,7 @@ const tools = [
       const profileName = assertProfileName(a.profile ?? "default");
       const existingProfile = getProfile(profileName);
       const existingStyle = getStyleProfile(profileName);
-      if (!existingProfile && !existingStyle && !a.consentConfirmed) {
+      if ((!existingProfile || !existingStyle) && !a.consentConfirmed) {
         throw new ToolError(
           "creating a new persona style profile requires consentConfirmed=true confirming explicit subject consent",
         );

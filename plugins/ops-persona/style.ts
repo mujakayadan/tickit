@@ -82,7 +82,7 @@ const AI_CLICHE_PHRASES: readonly { label: string; re: RegExp; weight: number }[
   },
   {
     label: "in conclusion / to summarize",
-    re: /(?:^|\n)\s*(?:in conclusion,|to summarize,|in summary,|key takeaways:)/i,
+    re: /(?:^|\n)[ \t]*(?:in conclusion,|to summarize,|in summary,|key takeaways:)/i,
     weight: 0.18,
   },
   {
@@ -113,8 +113,24 @@ const DIRECT_OPENERS =
 const TURKISH_HINT_RE =
   /[ğüşöçıİ]|(?:\b(?:ve|bir|için|ama|değil|gibi|olarak|daha|çok|var|yok|ben|biz|bu|şu)\b)/i;
 
-const EMAIL_PII_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
-const PHONE_PII_RE = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}\b/g;
+const EMAIL_PII_RE =
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9_%+-]{1,64}(?:\.[A-Za-z0-9_%+-]{1,64}){0,8}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b/g;
+const PHONE_PII_RE =
+  /(?:\+\d{8,15}|\+\d{1,3}(?:[ \t.-]\(?\d{2,4}\)?){2,4}|\(?\d{3}\)?[ \t.-]\d{3}[ \t.-]\d{4})\b/g;
+const BOLD_LEAD_BULLET_RE =
+  /^[ \t]*(?:[-*•]|\d+\.)[ \t]+\*\*[^*\n]{2,60}?(?::\*\*|\*\*[ \t]*[-—:])/gm;
+
+function countBoldLeadBullets(prose: string): number {
+  return (prose.match(BOLD_LEAD_BULLET_RE) ?? []).length;
+}
+
+function scrubPiiAndWhitespace(text: string): string {
+  return redact(text)
+    .replace(EMAIL_PII_RE, "[EMAIL]")
+    .replace(PHONE_PII_RE, "[PHONE]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 export interface StyleSampleInput {
   text: string;
@@ -165,7 +181,6 @@ export interface StyleIssue {
     | "em-dash-overuse"
     | "sentence-length-drift"
     | "low-burstiness"
-    | "casing-mismatch"
     | "excessive-hedging";
   severity: "warn" | "error";
   message: string;
@@ -208,6 +223,9 @@ export function normalizeLanguage(lang: string | undefined, fallbackText: string
   return detectLanguage(fallbackText);
 }
 
+const BARE_EMAIL_LINE_RE =
+  /^[A-Za-z0-9_%+-]{1,64}(?:\.[A-Za-z0-9_%+-]{1,64}){0,8}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}$/;
+
 /**
  * Strip fenced code blocks, quoted reply chains, and email header blocks so
  * stylometric metrics reflect the author's prose rather than code or quoted peers.
@@ -240,8 +258,8 @@ export function extractProseOnly(raw: string): string {
     }
     if (
       /^https?:\/\/\S+$/i.test(tail) ||
-      /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(tail) ||
-      /^\+?\d[\d\s().-]{7,}$/.test(tail)
+      BARE_EMAIL_LINE_RE.test(tail) ||
+      /^\+?\d[\d \t().-]{7,}$/.test(tail)
     ) {
       kept.pop();
       continue;
@@ -253,17 +271,22 @@ export function extractProseOnly(raw: string): string {
 
 export function sanitizeExemplarText(
   raw: string,
-  options?: { allowSecretRedaction?: boolean | undefined },
+  options?: {
+    allowSecretRedaction?: boolean | undefined;
+    precomputedProse?: string | undefined;
+  },
 ): string {
   const allowRedaction = options?.allowSecretRedaction ?? true;
-  const secretKinds = findSecrets(raw);
-  if (secretKinds.length > 0 && !allowRedaction) {
-    throw new ToolError(`style sample contains credentials (${secretKinds.join(", ")})`);
+  if (!allowRedaction && (findSecrets(raw).length > 0 || redact(raw) !== raw)) {
+    const kinds = findSecrets(raw);
+    throw new ToolError(
+      `style sample contains credentials (${kinds.length > 0 ? kinds.join(", ") : "secret"})`,
+    );
   }
-  let clean = redact(extractProseOnly(raw));
-  clean = clean.replace(EMAIL_PII_RE, "[EMAIL]");
-  clean = clean.replace(PHONE_PII_RE, "[PHONE]");
-  clean = clean.replace(/\s+/g, " ").trim();
+  const prose = options?.precomputedProse ?? extractProseOnly(raw);
+  const bounded =
+    prose.length > MAX_EXEMPLAR_CHARS * 4 ? prose.slice(0, MAX_EXEMPLAR_CHARS * 4) : prose;
+  let clean = scrubPiiAndWhitespace(bounded);
   if (clean.length > MAX_EXEMPLAR_CHARS) {
     clean = `${clean.slice(0, MAX_EXEMPLAR_CHARS - 1).trimEnd()}…`;
   }
@@ -312,8 +335,12 @@ function movingAverageTtr(words: readonly string[], windowSize = 50): number {
   return windows > 0 ? total / windows : new Set(lower).size / lower.length;
 }
 
-export function extractStyleMetrics(rawText: string, sampleCount = 1): StyleMetrics {
-  const prose = extractProseOnly(rawText);
+export function extractStyleMetrics(
+  rawText: string,
+  sampleCount = 1,
+  options?: { alreadyExtractedProse?: boolean | undefined },
+): StyleMetrics {
+  const prose = options?.alreadyExtractedProse ? rawText : extractProseOnly(rawText);
   const paragraphs = prose
     .split(/\n\s*\n/)
     .map((p) => p.trim())
@@ -532,11 +559,14 @@ export function assessSampleAuthenticity(
     trustedHuman?: boolean | undefined;
     anchorMetrics?: StyleMetrics | undefined;
     minHumanScore?: number | undefined;
+    precomputedProse?: string | undefined;
+    precomputedMetrics?: StyleMetrics | undefined;
   },
 ): SampleAuthenticityReport {
   const minHumanScore = options?.minHumanScore ?? DEFAULT_MIN_HUMAN_SCORE;
-  const prose = extractProseOnly(rawText);
-  const metrics = extractStyleMetrics(prose);
+  const prose = options?.precomputedProse ?? extractProseOnly(rawText);
+  const metrics =
+    options?.precomputedMetrics ?? extractStyleMetrics(prose, 1, { alreadyExtractedProse: true });
   const signals: string[] = [];
 
   if (options?.trustedHuman) {
@@ -567,9 +597,7 @@ export function assessSampleAuthenticity(
     }
   }
 
-  const boldLeadBullets = (
-    prose.match(/^\s*(?:[-*•]|\d+\.)\s+\*\*[^*\n]{2,60}?(?::\*\*|\*\*\s*[-—:])/gm) ?? []
-  ).length;
+  const boldLeadBullets = countBoldLeadBullets(prose);
   if (boldLeadBullets >= 2) {
     const weight = options?.register === "email" || options?.register === "chat" ? 0.34 : 0.22;
     aiPenalty += weight;
@@ -578,10 +606,10 @@ export function assessSampleAuthenticity(
 
   const templateHeadings = (
     prose.match(
-      /^#{2,3}\s+(?:Summary|Scope|Purpose|Goal|Acceptance [Cc]riteria|Implemented Tools|Product decisions|Release gates|Pre-Submission checklist|Relevant issues|Test [Pp]lan)\b/gm,
+      /^#{2,3}[ \t]+(?:Summary|Scope|Purpose|Goal|Acceptance [Cc]riteria|Implemented Tools|Product decisions|Release gates|Pre-Submission checklist|Relevant issues|Test [Pp]lan)\b/gm,
     ) ?? []
   ).length;
-  const taskCheckboxes = (prose.match(/^\s*-\s+\[[ xX]\]\s+/gm) ?? []).length;
+  const taskCheckboxes = (prose.match(/^[ \t]*-[ \t]+\[[ xX]\][ \t]+/gm) ?? []).length;
   if (templateHeadings >= 2 || (templateHeadings >= 1 && taskCheckboxes >= 2)) {
     aiPenalty += templateHeadings >= 3 ? 0.58 : 0.45;
     signals.push(`structured-spec-or-pr-template(h=${templateHeadings},cb=${taskCheckboxes})`);
@@ -657,11 +685,15 @@ export function assessSampleAuthenticity(
   };
 }
 
-function extractGreetingAndSignOff(rawText: string): {
+function extractGreetingAndSignOff(
+  rawOrProse: string,
+  alreadyExtractedProse = false,
+): {
   greeting?: string | undefined;
   signOff?: string | undefined;
 } {
-  const lines = extractProseOnly(rawText)
+  const prose = alreadyExtractedProse ? rawOrProse : extractProseOnly(rawOrProse);
+  const lines = prose
     .split("\n")
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
@@ -669,16 +701,14 @@ function extractGreetingAndSignOff(rawText: string): {
 
   const first = lines[0] ?? "";
   let greeting: string | undefined;
-  const inlineGreeting = first.match(
-    /^((?:hi|hey|hello|dear|merhaba|selam|good (?:morning|afternoon|evening))(?:\s+[A-Z][\p{L}-]+)?[,!])/iu,
+  const greetingMatch = first.match(
+    /^((?:hi|hey|hello|dear|merhaba|selam|good (?:morning|afternoon|evening)))(?:[ \t]+[\p{L}][\p{L}'’.-]{0,24}(?:[ \t]+[\p{L}][\p{L}'’.-]{0,24}){0,2})?([,!:])(?=[ \t]|$)/iu,
   );
-  if (inlineGreeting?.[1]) {
-    greeting = inlineGreeting[1].replace(/\s+[A-Z][\p{L}-]+(?=[,!]$)/u, " <Name>");
-  } else if (
-    first.length <= 40 &&
-    /^(?:hi|hey|hello|dear|merhaba|selam|good (?:morning|afternoon|evening))\b/i.test(first)
-  ) {
-    greeting = first.replace(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?(?=[,!:]?$)/, "<Name>");
+  if (greetingMatch?.[1] && greetingMatch[2]) {
+    const salutation = greetingMatch[1];
+    const punct = greetingMatch[2];
+    const hasAddressee = greetingMatch[0].trim().length > salutation.length + punct.length;
+    greeting = hasAddressee ? `${salutation} <Name>${punct}` : `${salutation}${punct}`;
   }
 
   let signOff: string | undefined;
@@ -749,9 +779,9 @@ export function enrollStyleSamples(opts: StyleEnrollOptions): StyleEnrollResult 
           updatedAt: now,
           consentRecordedAt: opts.existing?.consentRecordedAt ?? now,
           summaryDirection: opts.existing?.summaryDirection,
-          directives: mode === "merge" ? [...(opts.existing?.directives ?? [])] : [],
-          preferredPhrases: mode === "merge" ? [...(opts.existing?.preferredPhrases ?? [])] : [],
-          bannedPhrases: mode === "merge" ? [...(opts.existing?.bannedPhrases ?? [])] : [],
+          directives: [...(opts.existing?.directives ?? [])],
+          preferredPhrases: [...(opts.existing?.preferredPhrases ?? [])],
+          bannedPhrases: [...(opts.existing?.bannedPhrases ?? [])],
           languages: [],
           registers: {},
           exemplars: [],
@@ -763,22 +793,27 @@ export function enrollStyleSamples(opts: StyleEnrollOptions): StyleEnrollResult 
           },
         };
 
-  // Pass 1: score each sample independently to build a trusted organic anchor core.
+  // Pass 1: extract prose & metrics once per sample and identify the organic anchor core.
   let anchorMetrics: StyleMetrics | undefined = base.backboneMetrics;
   const pass1 = opts.samples.map((sample) => {
     const register: StyleRegister = sample.register ?? "general";
-    const language = normalizeLanguage(sample.language, sample.text);
-    const report = assessSampleAuthenticity(sample.text, {
+    const prose = extractProseOnly(sample.text);
+    const sampleMetrics = extractStyleMetrics(prose, 1, { alreadyExtractedProse: true });
+    const language = normalizeLanguage(sample.language, prose);
+    const report = assessSampleAuthenticity(prose, {
       register,
       createdAt: sample.createdAt,
       trustedHuman: sample.trustedHuman,
       minHumanScore,
+      precomputedProse: prose,
+      precomputedMetrics: sampleMetrics,
     });
     if (report.humanScore >= 0.82 && report.wordCount >= 12) {
-      const m = extractStyleMetrics(sample.text, 1);
-      anchorMetrics = anchorMetrics ? mergeStyleMetrics(anchorMetrics, m) : m;
+      anchorMetrics = anchorMetrics
+        ? mergeStyleMetrics(anchorMetrics, sampleMetrics)
+        : sampleMetrics;
     }
-    return { sample, register, language, report };
+    return { sample, register, language, prose, sampleMetrics, report };
   });
 
   // Pass 2: re-evaluate non-trusted samples using the user's organic anchor core.
@@ -795,11 +830,13 @@ export function enrollStyleSamples(opts: StyleEnrollOptions): StyleEnrollResult 
     if (!entry) continue;
     const finalReport = entry.sample.trustedHuman
       ? entry.report
-      : assessSampleAuthenticity(entry.sample.text, {
+      : assessSampleAuthenticity(entry.prose, {
           register: entry.register,
           createdAt: entry.sample.createdAt,
           anchorMetrics,
           minHumanScore,
+          precomputedProse: entry.prose,
+          precomputedMetrics: entry.sampleMetrics,
         });
 
     audits.push({
@@ -826,8 +863,11 @@ export function enrollStyleSamples(opts: StyleEnrollOptions): StyleEnrollResult 
     acceptedNow++;
     seenLangs.add(entry.language);
 
-    const sanitized = sanitizeExemplarText(entry.sample.text, { allowSecretRedaction });
-    const sampleMetrics = extractStyleMetrics(entry.sample.text, 1);
+    const sanitized = sanitizeExemplarText(entry.sample.text, {
+      allowSecretRedaction,
+      precomputedProse: entry.prose,
+    });
+    const sampleMetrics = entry.sampleMetrics;
     base.backboneMetrics = base.backboneMetrics
       ? mergeStyleMetrics(base.backboneMetrics, sampleMetrics)
       : sampleMetrics;
@@ -835,7 +875,7 @@ export function enrollStyleSamples(opts: StyleEnrollOptions): StyleEnrollResult 
     const prevReg: RegisterStyleOverlay = base.registers[entry.register] ?? {
       register: entry.register,
     };
-    const { greeting, signOff } = extractGreetingAndSignOff(entry.sample.text);
+    const { greeting, signOff } = extractGreetingAndSignOff(entry.prose, true);
     base.registers[entry.register] = {
       ...prevReg,
       register: entry.register,
@@ -855,11 +895,14 @@ export function enrollStyleSamples(opts: StyleEnrollOptions): StyleEnrollResult 
         .slice(0, 16);
       if (!existingExemplarIds.has(id)) {
         existingExemplarIds.add(id);
+        const sanitizedIntent = entry.sample.intent
+          ? scrubPiiAndWhitespace(entry.sample.intent) || undefined
+          : undefined;
         base.exemplars.push({
           id,
           register: entry.register,
           language: entry.language,
-          intent: entry.sample.intent?.trim() || undefined,
+          intent: sanitizedIntent,
           text: sanitized,
           humanScore: finalReport.humanScore,
         });
@@ -933,9 +976,12 @@ export function applyStylePatch(
     ...(patch.signOffs ?? []),
     ...(patch.exemplars ?? []).map((e) => `${e.intent ?? ""} ${e.text}`),
   ]) {
+    if (field === undefined) continue;
     const secrets = findSecrets(field);
-    if (secrets.length > 0) {
-      throw new ToolError(`persona style must not hold credentials (${secrets.join(", ")})`);
+    if (secrets.length > 0 || redact(field) !== field) {
+      throw new ToolError(
+        `persona style must not hold credentials (${secrets.length > 0 ? secrets.join(", ") : "secret-field"})`,
+      );
     }
   }
 
@@ -971,48 +1017,43 @@ export function applyStylePatch(
       };
 
   if (patch.summaryDirection !== undefined) {
-    next.summaryDirection = patch.summaryDirection.trim() || undefined;
+    next.summaryDirection = scrubPiiAndWhitespace(patch.summaryDirection) || undefined;
   }
   if (patch.directives) {
-    next.directives = dedupeStrings(
-      replace ? patch.directives : [...next.directives, ...patch.directives],
-    );
+    const cleaned = patch.directives.map(scrubPiiAndWhitespace);
+    next.directives = dedupeStrings(replace ? cleaned : [...next.directives, ...cleaned]);
   }
   if (patch.preferredPhrases) {
+    const cleaned = patch.preferredPhrases.map(scrubPiiAndWhitespace);
     next.preferredPhrases = dedupeStrings(
-      replace ? patch.preferredPhrases : [...next.preferredPhrases, ...patch.preferredPhrases],
+      replace ? cleaned : [...next.preferredPhrases, ...cleaned],
     );
   }
   if (patch.bannedPhrases) {
-    next.bannedPhrases = dedupeStrings(
-      replace ? patch.bannedPhrases : [...next.bannedPhrases, ...patch.bannedPhrases],
-    );
+    const cleaned = patch.bannedPhrases.map(scrubPiiAndWhitespace);
+    next.bannedPhrases = dedupeStrings(replace ? cleaned : [...next.bannedPhrases, ...cleaned]);
   }
 
   if (patch.register || patch.registerDirectives || patch.greetings || patch.signOffs) {
     const reg: StyleRegister = patch.register ?? "general";
     const prev = next.registers[reg] ?? { register: reg };
+    const cleanRegDirs = patch.registerDirectives?.map(scrubPiiAndWhitespace);
+    const cleanGreetings = patch.greetings?.map(scrubPiiAndWhitespace);
+    const cleanSignOffs = patch.signOffs?.map(scrubPiiAndWhitespace);
     next.registers[reg] = {
       ...prev,
       register: reg,
-      directives: patch.registerDirectives
-        ? dedupeStrings(
-            replace
-              ? patch.registerDirectives
-              : [...(prev.directives ?? []), ...patch.registerDirectives],
-          )
+      directives: cleanRegDirs
+        ? dedupeStrings(replace ? cleanRegDirs : [...(prev.directives ?? []), ...cleanRegDirs])
         : prev.directives,
-      greetings: patch.greetings
+      greetings: cleanGreetings
         ? dedupeStrings(
-            replace ? patch.greetings : [...(prev.greetings ?? []), ...patch.greetings],
+            replace ? cleanGreetings : [...(prev.greetings ?? []), ...cleanGreetings],
             10,
           )
         : prev.greetings,
-      signOffs: patch.signOffs
-        ? dedupeStrings(
-            replace ? patch.signOffs : [...(prev.signOffs ?? []), ...patch.signOffs],
-            10,
-          )
+      signOffs: cleanSignOffs
+        ? dedupeStrings(replace ? cleanSignOffs : [...(prev.signOffs ?? []), ...cleanSignOffs], 10)
         : prev.signOffs,
     };
   }
@@ -1039,7 +1080,7 @@ export function applyStylePatch(
           id,
           register,
           language,
-          intent: ex.intent?.trim() || undefined,
+          intent: ex.intent ? scrubPiiAndWhitespace(ex.intent) || undefined : undefined,
           text: clean,
           humanScore: 1,
         });
@@ -1183,13 +1224,15 @@ export function checkDraftStyle(args: {
   const register: StyleRegister = args.register ?? "general";
   const language = normalizeLanguage(args.language, args.text);
   const prose = extractProseOnly(args.text);
-  const metrics = extractStyleMetrics(prose);
+  const metrics = extractStyleMetrics(prose, 1, { alreadyExtractedProse: true });
   const targetMetrics =
     args.styleProfile?.registers[register]?.metrics ?? args.styleProfile?.backboneMetrics;
 
-  const authenticity = assessSampleAuthenticity(args.text, {
+  const authenticity = assessSampleAuthenticity(prose, {
     register,
     anchorMetrics: targetMetrics,
+    precomputedProse: prose,
+    precomputedMetrics: metrics,
   });
 
   const issues: StyleIssue[] = [];
@@ -1226,9 +1269,7 @@ export function checkDraftStyle(args: {
   }
 
   // 3. Structural listicle artifacts in conversational/email registers.
-  const boldLeadBullets = (
-    prose.match(/^\s*(?:[-*•]|\d+\.)\s+\*\*[^*\n]{2,60}?(?::\*\*|\*\*\s*[-—:])/gm) ?? []
-  ).length;
+  const boldLeadBullets = countBoldLeadBullets(prose);
   if (boldLeadBullets >= 2 && (register === "email" || register === "chat")) {
     issues.push({
       code: "ai-listicle-structure",

@@ -242,4 +242,55 @@ describe("ops-persona linguistic style & AI-contamination engine", () => {
     assert.equal(screen.authenticity.verdict, "rejected_ai");
     assert.ok(screen.authenticity.humanScore < 0.4);
   });
+
+  it("scrubs international/Turkish PII, anonymizes Unicode greetings, enforces modality consent, and blocks secret-field/JWT leaks", async () => {
+    const writeTools = toolsForTier(personaProvider, "write");
+
+    await callTool(personaProvider, writeTools, "persona_profile_set", {
+      name: "voice-only",
+      consentConfirmed: true,
+      direction: "Presenter profile",
+    });
+
+    await assert.rejects(
+      () =>
+        callTool(personaProvider, writeTools, "persona_style_set", {
+          profile: "voice-only",
+          consentConfirmed: false,
+          directives: ["Keep sentences concise."],
+        }),
+      /consentConfirmed=true/,
+    );
+
+    await assert.rejects(
+      () =>
+        callTool(personaProvider, writeTools, "persona_style_set", {
+          profile: "voice-only",
+          consentConfirmed: true,
+          directives: ['Use api_key="supersecretvalue123" in examples'],
+        }),
+      /credentials/,
+    );
+
+    await callTool(personaProvider, writeTools, "persona_style_enroll", {
+      profile: "bilingual",
+      consentConfirmed: true,
+      samples: [
+        {
+          text: "Merhaba Çağrı,\n\nToplantı notlarını paylaştım. Sorun olursa +90 532 555 44 33 veya cagri.test@example.com.tr üzerinden yazabilirsin.\n\nSelamlar,\nAli",
+          register: "email",
+          intent: "Reply to cagri.test@example.com.tr\nwith meeting notes",
+        },
+      ],
+    });
+
+    const trStyle = getStyleProfile("bilingual");
+    assert.ok(trStyle);
+    assert.deepEqual(trStyle.registers.email?.greetings, ["Merhaba <Name>,"]);
+    assert.equal(trStyle.exemplars.length, 1);
+    assert.ok(!trStyle.exemplars[0]?.text.includes("532 555"));
+    assert.ok(!trStyle.exemplars[0]?.text.includes("cagri.test@example.com.tr"));
+    assert.ok(!trStyle.exemplars[0]?.intent?.includes("cagri.test@example.com.tr"));
+    assert.ok(!trStyle.exemplars[0]?.intent?.includes("\n"));
+  });
 });
