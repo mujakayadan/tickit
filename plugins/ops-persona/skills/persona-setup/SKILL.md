@@ -1,6 +1,6 @@
 ---
 name: persona-setup
-description: Configure ops-persona providers (ElevenLabs, HeyGen, Tavus, or self-hosted local-http), install FFmpeg, and enroll voice and visual avatar profiles in the local biometric vault. Use when setting up ops-persona, checking readiness, or connecting a local inference server.
+description: Configure ops-persona providers (ElevenLabs, HeyGen, Tavus, or self-hosted local-http), install FFmpeg, and enroll voice, visual avatar, and authentic multi-register writing style profiles in the local vault. Use when setting up ops-persona, enrolling writing style from user corpora, checking readiness, or connecting a local inference server.
 ---
 # Persona setup
 
@@ -62,7 +62,16 @@ Every enrollment or new profile requires `consentConfirmed: true` to record expl
 - **Single-recording enroll**: call `persona_enroll_voice` with the `.mp4`/`.mov` path (FFmpeg extracts a 192 kbps mono `.mp3` automatically) and `persona_enroll_avatar` with the same video (auto-compressed if > 45 MB) or portrait photo.
 - **Bind pre-trained IDs**: call `persona_profile_set` with `name`, `consentConfirmed: true`, `voiceProvider`, `voiceId`, `avatarProvider`, `avatarId`, `avatarMode: "talking_head"`, `avatarType: "video"`, `framing: "pip"`, and `background: "chroma"`.
 
-## 5. Optional: self-hosted `local-http` backend
+## 5. Linguistic writing style enrollment (with AI-contamination filtering)
+
+`ops-persona` also models how the user writes across registers (`general`, `chat`, `email`, `technical-review`, `academic-essay`, `spoken-narration`) in `~/.ops/persona/styles/<profile>.json` (`mode 0600`) so messages, emails, PRs, cover letters, and narration scripts drafted on the user's behalf sound like the user rather than generic RLHF prose.
+
+- **Screen for AI-assisted texts first:** Real sent-mail and GitHub histories often contain AI-drafted or AI-polished items alongside organic writing. `persona_style_enroll` automatically scores every sample's authenticity (`humanScore` in `[0, 1]`), uses high-confidence organic samples (and pre-2022-11-30 timestamps or `trustedHuman: true` items) as an anchor core, and excludes suspected AI-contaminated texts below `minHumanScore` (default `0.65`). Use `persona_style_check` with `authenticityOnly: true` to pre-screen candidate samples before enrollment.
+- **Enroll multi-register samples:** Call `persona_style_enroll` (`consentConfirmed: true`) with `samples` grouped by `register` and optional `language` (`en`, `tr`, etc.) or `intent`. Quoted replies, fenced code blocks, secrets, emails, and phone numbers are stripped automatically.
+- **Refine explicit rules and banned clichés:** Call `persona_style_set` to record `directives`, `preferredPhrases`, `bannedPhrases`, register `greetings`/`signOffs`, and verified contrastive `exemplars`.
+- **Condition and lint outbound drafts:** Call `persona_style_get` for the target register before writing in the user's name, and run `persona_style_check` on the draft before sending or publishing.
+
+## 6. Optional: self-hosted `local-http` backend
 
 To avoid cloud billing or run 3D Gaussian Splatting (`mode: "3d"`), point `OPS_PERSONA_LOCAL_URL` to a local HTTP server (for example `http://127.0.0.1:8765`, backed by F5-TTS/Chatterbox for voice and LivePortrait/MuseTalk/GAGAvatar for video) implementing:
 
@@ -72,7 +81,7 @@ To avoid cloud billing or run 3D Gaussian Splatting (`mode: "3d"`), point `OPS_P
 - `POST /avatar/render` (multipart `avatarId`, `framing`, `background`, `audio`) → `{ "jobId": "..." }`
 - `GET /avatar/jobs/:id` → `{ "status": "queued|running|done|failed", "videoBase64": "...", "durationMs": 4200, "error": { "code": "...", "message": "...", "detail": "..." } }`
 
-## 6. Optional local background removal
+## 7. Optional local background removal
 
 For ordinary PiP footage, install the isolated CPU matting environment from the suite root with Python 3.12 and uv. Use the profile vault root instead of `~/.ops/persona` when `OPS_PERSONA_DIR` is set.
 

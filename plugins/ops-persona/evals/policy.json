@@ -48,6 +48,54 @@
     }
   },
   {
+    "name": "style get read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-read",
+      "mcpTool": "persona_style_get",
+      "toolInput": "{\"register\":\"email\"}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "style check read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-read",
+      "mcpTool": "persona_style_check",
+      "toolInput": "{\"text\":\"Quick check on the release branch.\",\"register\":\"chat\"}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "style enroll write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-write",
+      "mcpTool": "persona_style_enroll",
+      "toolInput": "{\"samples\":[{\"text\":\"Merged #42. Full go ahead on the next step.\",\"register\":\"chat\"}],\"consentConfirmed\":true}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "style set write tool asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-persona-write",
+      "mcpTool": "persona_style_set",
+      "toolInput": "{\"bannedPhrases\":[\"delve\"],\"consentConfirmed\":true}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
     "name": "write tool on read server denied",
     "event": "beforeMcp",
     "input": {
