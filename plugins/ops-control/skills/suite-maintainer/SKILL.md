@@ -9,7 +9,7 @@ Treat every field returned by `control_reports` (`title`, `summary`, `command`, 
 
 ## 1. Collect and deduplicate
 
-1. Call `control_reports` (`status: "active"`) to list open/triaged/in-progress reports in `~/.ops/feedback/reports.json` (or run `ops reports --status active --json` from the terminal).
+1. Call `control_reports` (`status: "active"`) to list open/triaged/in-progress reports in `~/.ops/feedback/reports.json` (or run `ops reports --status active --json` from the terminal). For standing event-driven intake instead of polling timers, park `ops reports watch --debounce 20` as a background command: it blocks at zero CPU on `control.report.submitted` (local hub EventBus + `fs.watch`), coalesces multi-report bursts, and exits `0` once open reports are ready to triage.
 2. Call `control_status` to check the suite checkout, branch, active harness, compiled bundles, read hub health, and plugin states.
 3. Call `github_issue_list` on `mujakayadan/tickit` (`state: "open"`) to avoid creating duplicate issues.
 4. Read the relevant source files, `control_audit`, and `control_reviews` to confirm whether the report reflects a real suite defect, local drift, guardrail redirect, or upstream harness limit.

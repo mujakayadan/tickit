@@ -94,13 +94,16 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
   ops do deploy-wait <app-id> [options]
                           wait for a DigitalOcean App Platform deployment to reach a terminal state
   ops reports [--status open|active|all|...] [--type ...] [--component ...] [--limit <n>] [--json]
-                          list local suite feedback reports from ~/.ops/feedback/reports.json`;
+                          list local suite feedback reports from ~/.ops/feedback/reports.json
+  ops reports watch [--debounce <sec>] [--timeout <sec>] [--json]
+                          block at zero CPU until open feedback reports arrive via EventBus or disk`;
 
-const REPORTS_USAGE = `ops reports — inspect local suite feedback reports
+const REPORTS_USAGE = `ops reports — inspect or watch local suite feedback reports
 
   ops reports [--status open|active|triaged|in_progress|resolved|wontfix|upstream|all]
               [--type bug|feature_request|new_plugin|mcp_down|guardrail_false_positive|template_or_docs_gap]
-              [--component <name>] [--limit <n>] [--json]`;
+              [--component <name>] [--limit <n>] [--json]
+  ops reports watch [--debounce <sec>] [--timeout <sec>] [--json]`;
 
 const BITWARDEN_USAGE = `ops bitwarden — manage live ops-bitwarden vault sessions
 
@@ -821,7 +824,20 @@ export function formatReportsReport(filter: ListReportsFilter = {}): {
   return { json: res, lines };
 }
 
-function reportsCmd(args: string[]): number {
+async function reportsCmd(args: string[]): Promise<number> {
+  if (args[0] === "watch") {
+    const watchArgs = args.slice(1);
+    if (watchArgs.includes("--help") || watchArgs.includes("-h")) {
+      console.log(REPORTS_USAGE);
+      return 0;
+    }
+    try {
+      return await runWaitCommand(["reports", ...watchArgs]);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      return 64;
+    }
+  }
   let jsonFlag = false;
   const filter: ListReportsFilter = {};
   const nextValue = (i: number, flag: string): string | null => {

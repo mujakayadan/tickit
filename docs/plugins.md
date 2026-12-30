@@ -90,9 +90,9 @@ Install any combination of `ops-security`, `ops-performance`, `ops-standards`, a
 | `control_privileged_set` | write | Enable or disable `privileged` tools for a provider or `"all"` (with typed `confirm: "privileged:<provider>:<enable\|disable>"` and optional `protectedTags`) |
 | `control_profile_get` | read | User expertise level, role, and standing preferences |
 | `control_profile_set` | write | Save expertise level, role, and preferences to `~/.ops/profile.json` |
-| `control_report` | read | Submit a redacted, home-path-scrubbed feedback report (`~/.ops/feedback/reports.json`, SHA-256 fingerprint dedup) with live diagnostics and self-service `driftHints` |
+| `control_report` | read | Submit a redacted, home-path-scrubbed feedback report (`~/.ops/feedback/reports.json`, SHA-256 fingerprint dedup), publish `control.report.submitted` to the local hub EventBus, and return live diagnostics + self-service `driftHints` |
 | `control_reports` | read | List or fetch local feedback reports by `id`/`ids` or filtered by `status`, `type`, `component`, `includeDiagnostics`, `offset`, and `limit` with bounded (`< 55,000`-char) valid JSON pagination (`hasMore`, `nextOffset`) and an untrusted-data notice |
-| `control_report_update` | write | Update report `status`, `disposition`, linked GitHub issue/PR URLs, `fixCommit`, and `resolutionNote` |
+| `control_report_update` | write | Update report `status`, `disposition`, linked GitHub issue/PR URLs, `fixCommit`, and `resolutionNote` (publishing `control.report.updated` on the local EventBus) |
 
 `ops-control` edits `review`, `suite`, and `providers.<id>.allowPrivileged` / `scope.protectedTags` (via typed-confirm `control_privileged_set`) in `~/.ops/config.json`, plus `~/.ops/profile.json` and `~/.ops/feedback/reports.json`. Guardrail overrides, credentials, non-tag scopes, and third-party MCP policies stay user-managed. Project agents call `control_report` once when hitting suite bugs, gaps, MCP outages, or guardrail issues (passing optional `harness`, `workspace`, and `model` metadata); the `suite-maintainer` agent (`suite-maintainer` skill) verifies claims against code, audit logs, and tests, files clean `mujakayadan/tickit` GitHub issues, lands PRs to `dev`, and updates report triage state.
 
