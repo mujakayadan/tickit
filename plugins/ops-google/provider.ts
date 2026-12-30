@@ -1,4 +1,10 @@
 import {
+  type GogRunContext,
+  normalizeGogRemediation,
+  resolveGogBinary,
+  runGog,
+} from "./gog-cli.ts";
+import {
   bool,
   int,
   list,
@@ -13,6 +19,9 @@ import {
 import type { Cli, JsonObject, Provider, ProviderConfig, ShellRule } from "./lib/core/types.ts";
 import { extractVerificationFromMessage } from "./lib/core/verification-mail.ts";
 import { youtubeTools } from "./youtube.ts";
+import { getYouTubeAuthStatus } from "./youtube-auth.ts";
+
+export { normalizeGogRemediation, resolveGogBinary };
 
 // ---------- helpers ----------
 
@@ -55,36 +64,96 @@ function recipientScope(addresses: string[], pcfg: ProviderConfig): string | und
 const zoneOf = (explicit: string | undefined, provider: ProviderConfig) =>
   explicit || provider.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
 
-/** Run gog with JSON; prepend `--readonly` for read tools. */
-const gog = (cli: Cli, args: string[], readonly = false) =>
-  cli<JsonObject | JsonObject[]>([...(readonly ? ["--readonly"] : []), ...args], {
-    parse: "json",
-  });
+type GogCaller = Cli | GogRunContext;
+
+function asGogContext(caller: GogCaller): GogRunContext {
+  return typeof caller === "function" ? { cli: caller } : caller;
+}
+
+/** Run gog with JSON; prepend `--readonly` for read tools and fall back to standard install locations. */
+const gog = (caller: GogCaller, args: string[], readonly = false) =>
+  runGog(asGogContext(caller), args, readonly);
 
 type GogAccount = { email?: string; valid?: boolean; services?: string[] };
+
+function isGogInvalidGrantError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /invalid_grant|token expired|revoked|exited with code 4\b/i.test(msg);
+}
+
+function safeYouTubeConnected(env: NodeJS.ProcessEnv = process.env): boolean {
+  try {
+    return getYouTubeAuthStatus(env).connected;
+  } catch {
+    return false;
+  }
+}
+
+export function formatGogUnauthorizedError(
+  reasonOrErr: unknown,
+  options: {
+    youtubeConnected?: boolean | undefined;
+    emailHint?: string | undefined;
+    env?: NodeJS.ProcessEnv | undefined;
+  } = {},
+): ToolError {
+  const raw = reasonOrErr instanceof Error ? reasonOrErr.message : String(reasonOrErr);
+  let detail = normalizeGogRemediation(raw).trim();
+  const outer = /^gog is not authorized \(([\s\S]*?)\)(?:\.\s*Ask the user[\s\S]*)?$/i.exec(detail);
+  if (outer?.[1]) {
+    detail = outer[1].trim();
+  }
+  const ytConnected =
+    options.youtubeConnected !== undefined
+      ? options.youtubeConnected
+      : safeYouTubeConnected(options.env);
+  const target = options.emailHint && isEmail(options.emailHint) ? options.emailHint : "<email>";
+  const ytStatus = ytConnected
+    ? "Standalone YouTube OAuth is connected (youtubeConnected: true via ~/.ops/google/youtube/credentials.json; google_youtube_channel and YouTube tools work independently of gog)."
+    : "Standalone YouTube OAuth is not connected (youtubeConnected: false at ~/.ops/google/youtube/credentials.json; run 'ops google youtube-login' for YouTube OAuth, or pass handle/channelId to google_youtube_channel for public lookup).";
+  return new ToolError(
+    `gog is not authorized (${detail || "no valid Google accounts"}). Ask the user to run 'ops google login ${target}' in their terminal (follow google-setup; add --force-consent when refreshing an expired token). ${ytStatus}`,
+  );
+}
 
 /** Pick a stored gog account: explicit preferred email when present, else first by email. */
 export function pickGoogleAccount(
   accounts: GogAccount[],
   preferred?: string | null,
 ): string | undefined {
+  const [first] = orderedGoogleAccounts(accounts, preferred);
+  return first;
+}
+
+function orderedGoogleAccounts(
+  accounts: GogAccount[],
+  preferred?: string | null,
+  excludeEmails?: ReadonlySet<string>,
+): string[] {
   const usable = accounts.filter(
     (a): a is GogAccount & { email: string } =>
-      a.valid !== false && typeof a.email === "string" && a.email.includes("@"),
+      a.valid !== false &&
+      typeof a.email === "string" &&
+      a.email.includes("@") &&
+      !excludeEmails?.has(a.email.toLowerCase()),
   );
-  if (!usable.length) return undefined;
+  if (!usable.length) return [];
+  const sorted = [...new Set(usable.map((a) => a.email))].sort((a, b) => a.localeCompare(b));
   if (preferred) {
     const want = preferred.toLowerCase();
-    const hit = usable.find((a) => a.email.toLowerCase() === want);
-    if (hit) return hit.email;
+    const hitIdx = sorted.findIndex((addr) => addr.toLowerCase() === want);
+    if (hitIdx > 0) {
+      const [hit] = sorted.splice(hitIdx, 1);
+      if (hit) sorted.unshift(hit);
+    }
   }
-  return [...usable].map((a) => a.email).sort((a, b) => a.localeCompare(b))[0];
+  return sorted;
 }
 
 let cachedAccount: string | undefined;
 
-async function listedAccounts(cli: Cli, check = false): Promise<GogAccount[]> {
-  const out = await gog(cli, ["auth", "list", ...(check ? ["--check"] : [])], true);
+async function listedAccounts(caller: GogCaller, check = false): Promise<GogAccount[]> {
+  const out = await gog(caller, ["auth", "list", ...(check ? ["--check"] : [])], true);
   if (out && typeof out === "object" && !Array.isArray(out) && Array.isArray(out.accounts)) {
     return out.accounts as GogAccount[];
   }
@@ -98,7 +167,7 @@ function preferredAccount(provider: ProviderConfig): string | null {
 }
 
 async function resolveAccount(
-  cli: Cli,
+  caller: GogCaller,
   provider: ProviderConfig,
   account?: string,
   check = false,
@@ -112,11 +181,9 @@ async function resolveAccount(
   ) {
     return cachedAccount;
   }
-  const picked = pickGoogleAccount(await listedAccounts(cli, check), preferred);
+  const picked = pickGoogleAccount(await listedAccounts(caller, check), preferred);
   if (!picked) {
-    throw new ToolError(
-      "gog is not authorized (no valid Google accounts). Ask the user to follow the google-setup skill (store OAuth client, then gog auth add).",
-    );
+    throw formatGogUnauthorizedError("no valid Google accounts");
   }
   cachedAccount = picked;
   return picked;
@@ -125,23 +192,41 @@ async function resolveAccount(
 /** Run gog as an explicit or auto-resolved account (gog requires --account when several are stored). */
 const withAccount = async (
   account: string | undefined,
-  ctx: { cli: Cli; provider: ProviderConfig },
+  ctx: GogRunContext & { provider: ProviderConfig },
   args: string[],
   readonly = false,
 ) => {
-  const chosen = await resolveAccount(ctx.cli, ctx.provider, account);
+  const chosen = await resolveAccount(ctx, ctx.provider, account);
   try {
-    return await gog(ctx.cli, ["--account", chosen, ...args], readonly);
+    return await gog(ctx, ["--account", chosen, ...args], readonly);
   } catch (err) {
-    // When auto-picking without an explicit account, retry once against verified accounts
-    // so an expired secondary token does not mask a valid primary account.
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!account && /invalid_grant|token expired|revoked/i.test(msg)) {
+    if (!account && isGogInvalidGrantError(err)) {
       cachedAccount = undefined;
-      const fallback = await resolveAccount(ctx.cli, ctx.provider, undefined, true);
-      if (fallback.toLowerCase() !== chosen.toLowerCase()) {
-        return await gog(ctx.cli, ["--account", fallback, ...args], readonly);
+      const tried = new Set<string>([chosen.toLowerCase()]);
+      const preferred = preferredAccount(ctx.provider);
+      let accounts: GogAccount[] = [];
+      try {
+        accounts = await listedAccounts(ctx, true);
+      } catch {
+        try {
+          accounts = await listedAccounts(ctx, false);
+        } catch {
+          accounts = [];
+        }
       }
+      let lastErr: unknown = err;
+      for (const candidate of orderedGoogleAccounts(accounts, preferred, tried)) {
+        try {
+          const out = await gog(ctx, ["--account", candidate, ...args], readonly);
+          cachedAccount = candidate;
+          return out;
+        } catch (retryErr) {
+          if (!isGogInvalidGrantError(retryErr)) throw retryErr;
+          tried.add(candidate.toLowerCase());
+          lastErr = retryErr;
+        }
+      }
+      throw formatGogUnauthorizedError(lastErr, { emailHint: chosen });
     }
     throw err;
   }
@@ -222,45 +307,104 @@ const tools = [
     title: "Current Google identity",
     tier: "read",
     description:
-      "The active Google account profile (auto-picks a valid stored account when several exist, falling back past expired secondary accounts). Call first; fails with setup steps when no valid gog account is authorized.",
-    run: async (_a, { cli, provider }) => {
+      "The active Google account profile (auto-picks a valid stored account when several exist, falling back past expired accounts, and reports standalone YouTube OAuth readiness via youtubeConnected). Call first; fails with 'ops google login <email>' setup steps when no valid gog account is authorized.",
+    input: obj({ account: accountOpt }),
+    run: async (a, ctx) => {
+      const explicitAccount = typeof a?.account === "string" ? a.account : undefined;
+      const youtubeConnected = safeYouTubeConnected();
       try {
-        const preferred = preferredAccount(provider);
-        let accounts = await listedAccounts(cli);
+        if (explicitAccount) {
+          const me = await gog(ctx, ["--account", explicitAccount, "me"], true);
+          let accounts: GogAccount[] = [];
+          try {
+            accounts = await listedAccounts(ctx);
+          } catch {
+            accounts = [];
+          }
+          const profile = typeof me === "object" && me !== null ? me : { raw: me };
+          return {
+            account: explicitAccount,
+            accounts: accounts.map((acc) => ({
+              email: acc.email,
+              valid: acc.valid,
+              services: acc.services,
+            })),
+            youtubeConnected,
+            ...profile,
+          };
+        }
+
+        const preferred = preferredAccount(ctx.provider);
+        let accounts = await listedAccounts(ctx);
         let account = pickGoogleAccount(accounts, preferred);
         if (!account) {
-          throw new ToolError(
-            "gog is not authorized (no stored Google accounts). Ask the user to follow the google-setup skill (store OAuth client, then gog auth add).",
-          );
+          throw formatGogUnauthorizedError("no stored Google accounts", { youtubeConnected });
         }
+
+        const failedEmails = new Set<string>();
         let me: unknown;
         try {
-          me = await gog(cli, ["--account", account, "me"], true);
+          me = await gog(ctx, ["--account", account, "me"], true);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (!/invalid_grant|token expired|revoked/i.test(msg)) throw err;
-          accounts = await listedAccounts(cli, true);
-          const fallback = pickGoogleAccount(accounts, preferred);
-          if (!fallback || fallback.toLowerCase() === account.toLowerCase()) throw err;
-          account = fallback;
-          me = await gog(cli, ["--account", account, "me"], true);
+          if (!isGogInvalidGrantError(err)) throw err;
+          cachedAccount = undefined;
+          const firstFailed = account;
+          failedEmails.add(account.toLowerCase());
+          try {
+            accounts = await listedAccounts(ctx, true);
+          } catch {
+            // Keep initial `gog auth list` accounts if `--check` exits non-zero on expired tokens.
+          }
+
+          let lastErr: unknown = err;
+          let recovered = false;
+          for (const candidate of orderedGoogleAccounts(accounts, preferred, failedEmails)) {
+            try {
+              me = await gog(ctx, ["--account", candidate, "me"], true);
+              account = candidate;
+              recovered = true;
+              break;
+            } catch (retryErr) {
+              if (!isGogInvalidGrantError(retryErr)) throw retryErr;
+              failedEmails.add(candidate.toLowerCase());
+              lastErr = retryErr;
+            }
+          }
+          if (!recovered) {
+            throw formatGogUnauthorizedError(lastErr, {
+              youtubeConnected,
+              emailHint: firstFailed,
+            });
+          }
         }
+
         cachedAccount = account;
         const profile = typeof me === "object" && me !== null ? me : { raw: me };
         return {
           account,
-          accounts: accounts.map((a) => ({
-            email: a.email,
-            valid: a.valid,
-            services: a.services,
+          accounts: accounts.map((acc) => ({
+            email: acc.email,
+            valid:
+              typeof acc.email === "string" && failedEmails.has(acc.email.toLowerCase())
+                ? false
+                : acc.valid,
+            services: acc.services,
           })),
+          youtubeConnected,
           ...profile,
         };
       } catch (err) {
-        if (err instanceof ToolError) throw err;
-        throw new ToolError(
-          `gog is not authorized (${(err as Error).message}). Ask the user to follow the google-setup skill (store OAuth client, then gog auth add).`,
-        );
+        if (
+          err instanceof ToolError &&
+          err.message.startsWith("gog is not authorized (") &&
+          err.message.includes("youtubeConnected:")
+        ) {
+          throw err;
+        }
+        throw formatGogUnauthorizedError(err, {
+          youtubeConnected,
+          ...(explicitAccount ? { emailHint: explicitAccount } : {}),
+        });
       }
     },
   }),
@@ -270,7 +414,7 @@ const tools = [
     tier: "read",
     description:
       "Google accounts stored in gog (email, services, validity). Tools auto-pick one when account is omitted; pass account to target another.",
-    run: (_a, { cli }) => gog(cli, ["auth", "list", "--check"], true),
+    run: (_a, ctx) => gog(ctx, ["auth", "list", "--check"], true),
   }),
 
   // mail
@@ -437,10 +581,8 @@ const tools = [
     summarize: (a) =>
       `send email "${a.subject}" to ${listed(a.to)}${a.cc?.length ? `, cc ${listed(a.cc)}` : ""}`,
     scope: (a, pcfg) => recipientScope([...a.to, ...(a.cc ?? []), ...(a.bcc ?? [])], pcfg),
-    run: async (a, { cli, provider }) => {
+    run: async (a, ctx) => {
       const args = [
-        "--account",
-        await resolveAccount(cli, provider, a.account),
         "gmail",
         "send",
         "--to",
@@ -452,7 +594,7 @@ const tools = [
       ];
       if (a.cc?.length) args.push("--cc", a.cc.join(","));
       if (a.bcc?.length) args.push("--bcc", a.bcc.join(","));
-      return gog(cli, args);
+      return withAccount(a.account, ctx, args);
     },
   }),
   tool({
@@ -472,20 +614,12 @@ const tools = [
     ),
     summarize: (a) => `create draft "${a.subject ?? "(no subject)"}" to ${listed(a.to)}`,
     scope: (a, pcfg) => recipientScope([...(a.to ?? []), ...(a.cc ?? [])], pcfg),
-    run: async (a, { cli, provider }) => {
-      const args = [
-        "--account",
-        await resolveAccount(cli, provider, a.account),
-        "gmail",
-        "drafts",
-        "create",
-        "--body",
-        a.body,
-      ];
+    run: async (a, ctx) => {
+      const args = ["gmail", "drafts", "create", "--body", a.body];
       if (a.to?.length) args.push("--to", a.to.join(","));
       if (a.cc?.length) args.push("--cc", a.cc.join(","));
       if (a.subject) args.push("--subject", a.subject);
-      return gog(cli, args);
+      return withAccount(a.account, ctx, args);
     },
   }),
   tool({
@@ -855,10 +989,10 @@ const tools = [
       account: accountOpt,
     }),
     summarize: (a) => `create Meet space (access ${a.access ?? "trusted"})`,
-    run: async (a, { cli, provider }) => {
-      const args = ["--account", await resolveAccount(cli, provider, a.account), "meet", "create"];
+    run: async (a, ctx) => {
+      const args = ["meet", "create"];
       if (a.access) args.push("--access", a.access);
-      return gog(cli, args);
+      return withAccount(a.account, ctx, args);
     },
   }),
   tool({
@@ -955,17 +1089,10 @@ const tools = [
       max: top(20, 100),
       account: accountOpt,
     }),
-    run: async (a, { cli, provider }) => {
-      const args = [
-        "--account",
-        await resolveAccount(cli, provider, a.account),
-        "drive",
-        "ls",
-        "--max",
-        String(a.max),
-      ];
+    run: async (a, ctx) => {
+      const args = ["drive", "ls", "--max", String(a.max)];
       if (a.parent) args.push("--parent", a.parent);
-      return gog(cli, args, true);
+      return withAccount(a.account, ctx, args, true);
     },
   }),
   tool({
@@ -1007,17 +1134,10 @@ const tools = [
       depth: int("Depth.", { minimum: 1, maximum: 5, default: 2 }),
       account: accountOpt,
     }),
-    run: async (a, { cli, provider }) => {
-      const args = [
-        "--account",
-        await resolveAccount(cli, provider, a.account),
-        "drive",
-        "tree",
-        "--depth",
-        String(a.depth ?? 2),
-      ];
+    run: async (a, ctx) => {
+      const args = ["drive", "tree", "--depth", String(a.depth ?? 2)];
       if (a.parent) args.push("--parent", a.parent);
-      return gog(cli, args, true);
+      return withAccount(a.account, ctx, args, true);
     },
   }),
   tool({

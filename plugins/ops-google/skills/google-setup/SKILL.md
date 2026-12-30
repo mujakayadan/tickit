@@ -36,7 +36,7 @@ The user runs this in their own terminal (it opens a browser):
 ops google login you@gmail.com
 ```
 
-Pass `--with-youtube` to continue straight into YouTube OAuth in the same command (`ops google login you@gmail.com --with-youtube`), or pass `--force-consent` when refreshing consent. Under the hood, this runs `gog auth add you@gmail.com --services gmail,calendar,drive,contacts,people,meet`.
+Pass `--with-youtube` to continue straight into YouTube OAuth in the same command (`ops google login you@gmail.com --with-youtube`), or pass `--force-consent` when refreshing consent. This authorizes Gmail, Calendar, Drive, Contacts, People, and Meet in `gog`.
 
 Then run `ops google status` or call `google_whoami` to confirm. Add another mailbox the same way (`ops google login other@gmail.com`). Tools auto-pick an account when several are stored; pass `account` on a tool or set `providers.google.account` to prefer one.
 
