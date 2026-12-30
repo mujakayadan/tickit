@@ -11,7 +11,7 @@ For **real personal or production accounts**, never request, read, display, or t
 
 - State the exact service URL and email address to register with, and confirm the user wants to create an account and accept the service's Terms of Service.
 - Check mailbox readiness before starting a signup that sends verification mail:
-  - **Gmail:** call `google_auth_list` and verify the target account has `valid: true`. If expired (`invalid_grant`), give the user `gog auth add <email> --services gmail,calendar,drive,contacts,people,meet` (or offer a connected Outlook inbox).
+  - **Gmail:** call `google_auth_list` and verify the target account has `valid: true`. If expired (`invalid_grant`), give the user `ops google login <email>` (or offer a connected Outlook inbox).
   - **Outlook:** call `msgraph_whoami`.
 
 ## 2. Choose the auth flow
