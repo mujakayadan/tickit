@@ -1,7 +1,9 @@
-import { execFile } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
-import { resolveBinary, tryParseJson } from "./lib/core/cli.ts";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { TextDecoder } from "node:util";
+import { type ResolvedBinary, resolveBinary, tryParseJson } from "./lib/core/cli.ts";
+import { opsHome } from "./lib/core/config.ts";
 import { checkPath } from "./lib/core/paths.ts";
 import { redact } from "./lib/core/redact.ts";
 import {
@@ -354,6 +356,551 @@ export function buildWorkflowDispatchArgs(input: {
 /** Builds the exact typed confirmation string for `github_repo_archive`. */
 export function repoArchiveConfirmFor(repoSlug: string, archived: boolean): string {
   return `${archived ? "archive" : "unarchive"} ${repoSlug}`;
+}
+
+const REPO_NAME_PATTERN = "^[A-Za-z0-9_.-]{1,100}$";
+const REPO_NAME_RE = new RegExp(REPO_NAME_PATTERN);
+
+/** Builds the exact typed confirmation string for `github_repo_rename`. */
+export function repoRenameConfirmFor(repoSlug: string, newName: string): string {
+  return `rename:${repoSlug}->${newName}`;
+}
+
+const GITHUB_SECRET_NAME_PATTERN = "^[A-Z][A-Z0-9_]{0,127}$";
+const GITHUB_SECRET_NAME_RE = new RegExp(GITHUB_SECRET_NAME_PATTERN);
+const BITWARDEN_FIELD_PATTERN = "^(?:password|username|notes|custom:.+)$";
+
+/** Builds the exact typed confirmation string for `github_secret_set_from_bitwarden`. */
+export function repoSecretConfirmFor(repoSlug: string, secretName: string): string {
+  return `secret:${repoSlug}:${secretName}`;
+}
+
+const API_GET_QUERY_HINT =
+  "Do not include a query string ('?') in path; pass query parameters in the separate `query` object (e.g. query: { recursive: \"1\" }).";
+const API_GET_ALLOWED_PATH_RE = /^(?:[A-Za-z0-9_.\-/]|%[0-9A-Fa-f]{2}){1,300}$/;
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function hasSingleLineControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0 || code === 0x0a || code === 0x0d) return true;
+  }
+  return false;
+}
+
+function decodePercentOnce(input: string): string {
+  return input.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
+    const bytes = new Uint8Array(run.length / 3);
+    for (let i = 0; i < bytes.length; i += 1) {
+      const byte = Number.parseInt(run.slice(i * 3 + 1, i * 3 + 3), 16);
+      if (byte <= 0x1f || byte === 0x7f) {
+        throw new ToolError("path must not contain control characters.");
+      }
+      bytes[i] = byte;
+    }
+    try {
+      return UTF8_FATAL_DECODER.decode(bytes);
+    } catch {
+      throw new ToolError("Invalid UTF-8 percent-encoding in path.");
+    }
+  });
+}
+
+function assertNoApiPathHazards(layer: string): void {
+  if (layer.includes("?")) {
+    throw new ToolError(API_GET_QUERY_HINT);
+  }
+  if (hasControlChars(layer)) {
+    throw new ToolError("path must not contain control characters.");
+  }
+  if (layer.includes("\\")) {
+    throw new ToolError("path must not contain backslashes.");
+  }
+  if (layer.includes("#")) {
+    throw new ToolError("path must not contain URL fragments ('#').");
+  }
+  if (layer.includes("..")) {
+    throw new ToolError("path must not contain '..'");
+  }
+  if (layer.split("/").includes(".")) {
+    throw new ToolError("path must not contain '.' traversal segments.");
+  }
+}
+
+/**
+ * Validates a `github_api_get` REST path, preserving valid percent-encoded characters (such as
+ * `%2F` inside branch names) while rejecting embedded query strings, traversal (`..` / `%2e%2e` /
+ * double-encoded), backslashes, control bytes, and credential-bearing endpoints.
+ */
+export function validateApiGetPath(rawPath: string): {
+  cleanPath: string;
+  decodedPath: string;
+} {
+  assertNoApiPathHazards(rawPath);
+  if (rawPath.startsWith("//")) {
+    throw new ToolError("path must be a relative GitHub REST endpoint, not a URL.");
+  }
+  if (/%(?![0-9A-Fa-f]{2})/.test(rawPath)) {
+    throw new ToolError(
+      "Invalid percent-encoding in path; every '%' must be followed by two hex digits (e.g. '%2F').",
+    );
+  }
+  const cleanPath = rawPath.startsWith("/") ? rawPath.slice(1) : rawPath;
+  if (!cleanPath) {
+    throw new ToolError(
+      "Invalid GitHub REST path format; use letters, digits, '_', '.', '-', '/', and '%XX' escapes.",
+    );
+  }
+  notFlag(cleanPath, "path");
+  if (SECRET_API_PATHS.test(rawPath) || SECRET_API_PATHS.test(`/${cleanPath}`)) {
+    throw new ToolError("This endpoint can expose credential material and is blocked by policy.");
+  }
+
+  let current = cleanPath;
+  let rounds = 0;
+  while (/%[0-9A-Fa-f]{2}/.test(current)) {
+    rounds += 1;
+    if (rounds > 4) {
+      throw new ToolError("path must not contain multi-layer percent-encoding.");
+    }
+    current = decodePercentOnce(current);
+    assertNoApiPathHazards(current);
+    if (current.startsWith("/")) {
+      throw new ToolError("path must be a relative GitHub REST endpoint.");
+    }
+    notFlag(current, "path");
+    if (SECRET_API_PATHS.test(current) || SECRET_API_PATHS.test(`/${current}`)) {
+      throw new ToolError("This endpoint can expose credential material and is blocked by policy.");
+    }
+  }
+  if (rounds > 1) {
+    throw new ToolError("path must not contain double-encoded percent sequences.");
+  }
+  if (!API_GET_ALLOWED_PATH_RE.test(cleanPath)) {
+    throw new ToolError(
+      "Invalid GitHub REST path format; use letters, digits, '_', '.', '-', '/', and '%XX' escapes.",
+    );
+  }
+  return { cleanPath, decodedPath: current };
+}
+
+export type ParsedBitwardenField =
+  | { kind: "password" | "username" | "notes"; label: string }
+  | { kind: "custom"; fieldName: string; label: string };
+
+/** Parses a `bitwardenField` selector (`password`, `username`, `notes`, or `custom:<fieldName>`). */
+export function parseBitwardenFieldSelector(selector: string): ParsedBitwardenField {
+  if (selector === "password" || selector === "username" || selector === "notes") {
+    return { kind: selector, label: selector };
+  }
+  if (selector.startsWith("custom:")) {
+    const fieldName = selector.slice("custom:".length).trim();
+    if (!fieldName || hasSingleLineControlChars(fieldName)) {
+      throw new ToolError(
+        'Invalid bitwardenField: "custom:<fieldName>" requires a non-empty custom field name.',
+      );
+    }
+    return { kind: "custom", fieldName, label: `custom:${fieldName}` };
+  }
+  throw new ToolError(
+    'Invalid bitwardenField: must be "password", "username", "notes", or "custom:<fieldName>".',
+  );
+}
+
+export interface BwSecretItem {
+  id?: string | null;
+  notes?: string | null;
+  login?: {
+    username?: string | null;
+    password?: string | null;
+  } | null;
+  fields?: ReadonlyArray<{
+    name?: string | null;
+    value?: string | null;
+  }> | null;
+}
+
+const BITWARDEN_LOCKED_MESSAGE =
+  "Bitwarden vault is locked (no active session in ~/.ops/bitwarden.session or BW_SESSION). Run `ops bitwarden unlock` in your terminal (writes ~/.ops/bitwarden.session at mode 0600 and takes effect immediately with no restart), then retry.";
+
+function resolveOpsHomeForEnv(env: NodeJS.ProcessEnv): string {
+  if (env.OPS_HOME?.trim()) return env.OPS_HOME.trim();
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim();
+  if (home) return join(home, ".ops");
+  return opsHome();
+}
+
+function resolveBitwardenSessionToken(env: NodeJS.ProcessEnv = process.env): string {
+  const sessionPath = join(resolveOpsHomeForEnv(env), "bitwarden.session");
+  if (existsSync(sessionPath)) {
+    try {
+      const raw = readFileSync(sessionPath, "utf8").trim();
+      if (raw) return raw;
+    } catch {
+      // Fall back to BW_SESSION in env when session file is unreadable.
+    }
+  }
+  const fromEnv = env.BW_SESSION?.trim();
+  if (fromEnv) return fromEnv;
+  throw new ToolError(BITWARDEN_LOCKED_MESSAGE);
+}
+
+function unwrapShimTarget(shimPath: string): string | null {
+  try {
+    const text = readFileSync(shimPath, "utf8");
+    const anchored = text.match(/(?:%~dp0|%dp0%|\$basedir)[\\/]([^"'\s;%$]+?\.[cm]?[jt]s)\b/);
+    const loose = text.match(/node_modules[\\/][^"'\s$;]+?\.[cm]?[jt]s/);
+    const absolute = text.match(/["']((?:[A-Za-z]:[\\/]|\/)[^"'\r\n]+?\.[cm]?[jt]s)["']/);
+    for (const rel of [anchored?.[1], loose?.[0], absolute?.[1]]) {
+      if (!rel) continue;
+      const target = resolve(dirname(shimPath), rel);
+      if (existsSync(target)) return target;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function pathPresent(candidate: string): boolean {
+  try {
+    return !lstatSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function findBwInDirs(dirs: readonly string[], env: NodeJS.ProcessEnv): ResolvedBinary | undefined {
+  const isWin = process.platform === "win32";
+  const fileNames = isWin
+    ? [
+        ...(env.PATHEXT || process.env.PATHEXT || ".EXE;.CMD;.BAT")
+          .toLowerCase()
+          .split(";")
+          .filter(Boolean)
+          .map((ext) => `bw${ext}`),
+        "bw.ps1",
+      ]
+    : ["bw"];
+  for (const dir of dirs) {
+    if (!dir) continue;
+    for (const name of fileNames) {
+      const full = join(dir, name);
+      if (!pathPresent(full)) continue;
+      const lower = full.toLowerCase();
+      if (lower.endsWith(".cmd") || lower.endsWith(".bat") || lower.endsWith(".ps1")) {
+        const target = unwrapShimTarget(full);
+        if (target) return { command: process.execPath, prefixArgs: [target] };
+        continue;
+      }
+      return { command: full, prefixArgs: [] };
+    }
+  }
+  return undefined;
+}
+
+function windowsBitwardenDirs(env: NodeJS.ProcessEnv): string[] {
+  if (process.platform !== "win32") return [];
+  const dirs: string[] = [];
+  const localAppData = env.LOCALAPPDATA || process.env.LOCALAPPDATA;
+  if (localAppData) {
+    dirs.push(join(localAppData, "Microsoft", "WinGet", "Links"));
+    const packagesDir = join(localAppData, "Microsoft", "WinGet", "Packages");
+    if (existsSync(packagesDir)) {
+      try {
+        for (const entry of readdirSync(packagesDir)) {
+          if (entry.toLowerCase().startsWith("bitwarden.cli_")) {
+            dirs.push(join(packagesDir, entry));
+          }
+        }
+      } catch {
+        // Ignore unreadable WinGet package dir.
+      }
+    }
+    dirs.push(join(localAppData, "Programs", "Bitwarden CLI"));
+  }
+  const appData = env.APPDATA || process.env.APPDATA;
+  if (appData) dirs.push(join(appData, "npm"));
+  for (const pf of [
+    env.ProgramFiles || process.env.ProgramFiles,
+    env["ProgramFiles(x86)"] || process.env["ProgramFiles(x86)"],
+  ]) {
+    if (pf) dirs.push(join(pf, "Bitwarden CLI"));
+  }
+  return dirs;
+}
+
+function resolveBwBinary(env: NodeJS.ProcessEnv = process.env): ResolvedBinary {
+  const pathVal = env.PATH ?? env.Path ?? "";
+  const envDirs = [
+    join(resolveOpsHomeForEnv(env), "tools", "node_modules", ".bin"),
+    ...pathVal.split(delimiter).filter(Boolean),
+  ];
+  const fromEnv = findBwInDirs(envDirs, env);
+  if (fromEnv) return fromEnv;
+
+  if (env === process.env) {
+    try {
+      const resolved = resolveBinary("bw");
+      if (pathPresent(resolved.command)) return resolved;
+    } catch {
+      // Fall through to Windows AppData/WinGet directories.
+    }
+  }
+
+  const fromWin = findBwInDirs(windowsBitwardenDirs(env), env);
+  if (fromWin) return fromWin;
+
+  throw new ToolError(
+    'Required CLI "bw" (Bitwarden CLI) was not found. Run `ops setup ops-bitwarden` (or install `@bitwarden/cli` / `Bitwarden.CLI`) and unlock via `ops bitwarden unlock`.',
+  );
+}
+
+function fetchBitwardenItemInMemory(
+  itemId: string,
+  session: string,
+  env: NodeJS.ProcessEnv = process.env,
+  timeoutMs = 60_000,
+): Promise<BwSecretItem> {
+  const { command, prefixArgs } = resolveBwBinary(env);
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(command, [...prefixArgs, "--nointeraction", "get", "item", itemId], {
+      env: { ...env, NO_COLOR: "1", BW_SESSION: session },
+      shell: false,
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let prompted = false;
+    let promptWindow = "";
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        // Process already exited.
+      }
+    }, timeoutMs);
+
+    const onData = (chunk: Buffer, stream: "stdout" | "stderr") => {
+      const text = chunk.toString("utf8");
+      if (stream === "stdout") stdout += text;
+      else stderr += text;
+      if (!prompted && promptWindow.length < 4096) {
+        promptWindow = (promptWindow + text).slice(-2048);
+        if (/Master password:|Email address:/i.test(promptWindow)) {
+          prompted = true;
+          try {
+            child.kill();
+          } catch {
+            // Process already exited.
+          }
+        }
+      }
+    };
+
+    child.stdout.on("data", (d: Buffer) => onData(d, "stdout"));
+    child.stderr.on("data", (d: Buffer) => onData(d, "stderr"));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(
+        new ToolError(
+          `Failed to execute Bitwarden CLI: ${redact(err instanceof Error ? err.message : String(err))}`,
+        ),
+      );
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (prompted) {
+        reject(new ToolError(BITWARDEN_LOCKED_MESSAGE));
+        return;
+      }
+      if (timedOut) {
+        reject(new ToolError(`Bitwarden CLI timed out after ${String(timeoutMs)}ms.`));
+        return;
+      }
+      if (code !== 0) {
+        const probe = `${stderr}\n${stdout}`;
+        if (/vault is locked|session key is invalid/i.test(probe)) {
+          reject(new ToolError(BITWARDEN_LOCKED_MESSAGE));
+          return;
+        }
+        if (/not logged in|unauthenticated/i.test(probe)) {
+          reject(
+            new ToolError(
+              "Bitwarden CLI is not logged in. Run `bw login` and `ops bitwarden unlock` in your terminal, then retry.",
+            ),
+          );
+          return;
+        }
+        if (/more than one result/i.test(probe)) {
+          reject(
+            new ToolError(
+              "Multiple Bitwarden items matched that identifier. Pass the exact item UUID from bitwarden_search_items.",
+            ),
+          );
+          return;
+        }
+        if (/not found/i.test(probe)) {
+          reject(new ToolError(`Bitwarden item "${itemId}" was not found.`));
+          return;
+        }
+        reject(
+          new ToolError(
+            `Bitwarden CLI failed to read item "${itemId}" (exit code ${String(code)}). Run \`ops bitwarden unlock\` in your terminal and verify the item UUID.`,
+          ),
+        );
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          reject(new ToolError("Bitwarden CLI did not return a valid item object."));
+          return;
+        }
+        resolvePromise(parsed as BwSecretItem);
+      } catch {
+        reject(new ToolError("Bitwarden CLI did not return valid JSON for the requested item."));
+      }
+    });
+    child.stdin.end();
+  });
+}
+
+function extractBitwardenSecretField(
+  item: BwSecretItem,
+  itemId: string,
+  field: ParsedBitwardenField,
+): string {
+  let raw: string | null | undefined;
+  switch (field.kind) {
+    case "password":
+      raw = item.login?.password;
+      break;
+    case "username":
+      raw = item.login?.username;
+      break;
+    case "notes":
+      raw = item.notes;
+      break;
+    case "custom": {
+      const match = (item.fields ?? []).find((f) => f?.name === field.fieldName);
+      if (!match) {
+        throw new ToolError(
+          `Custom field "${field.fieldName}" was not found on Bitwarden item "${itemId}".`,
+        );
+      }
+      raw = match.value;
+      break;
+    }
+    default: {
+      const unreachable: never = field;
+      throw new Error(`Unhandled Bitwarden field selector: ${String(unreachable)}`);
+    }
+  }
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new ToolError(
+      `Bitwarden item "${itemId}" has an empty or missing "${field.label}" value.`,
+    );
+  }
+  if (raw.indexOf("\u0000") !== -1) {
+    throw new ToolError(
+      `Bitwarden item "${itemId}" field "${field.label}" contains a NUL byte and cannot be set as a GitHub secret.`,
+    );
+  }
+  return raw;
+}
+
+export interface SecretProvisionOptions {
+  env?: NodeJS.ProcessEnv | undefined;
+  fetchItem?: ((itemId: string, session: string) => Promise<BwSecretItem>) | undefined;
+}
+
+/**
+ * Blindly provisions a GitHub repository secret from an unlocked Bitwarden vault item without
+ * exposing secret material or secret length in return values, logs, temp files, or error messages.
+ */
+export async function provisionSecretFromBitwarden(
+  input: {
+    repo: string;
+    secretName: string;
+    bitwardenItemId: string;
+    bitwardenField: string;
+    app: "actions" | "dependabot";
+    confirm: string;
+  },
+  cli: Cli,
+  options: SecretProvisionOptions = {},
+): Promise<{
+  repo: string;
+  secretName: string;
+  app: "actions" | "dependabot";
+  sourceItemId: string;
+  sourceField: string;
+  updated: true;
+}> {
+  if (!GITHUB_SECRET_NAME_RE.test(input.secretName)) {
+    throw new ToolError(
+      `Invalid secretName "${input.secretName}": must match ${GITHUB_SECRET_NAME_PATTERN}.`,
+    );
+  }
+  if (/^GITHUB_/i.test(input.secretName)) {
+    throw new ToolError(
+      `Invalid secretName "${input.secretName}": GitHub reserves the GITHUB_ prefix for built-in secrets.`,
+    );
+  }
+  const itemId = notFlag(input.bitwardenItemId.trim(), "bitwardenItemId");
+  if (!itemId || hasControlChars(itemId)) {
+    throw new ToolError("Invalid bitwardenItemId.");
+  }
+  const parsedField = parseBitwardenFieldSelector(input.bitwardenField);
+  const expectedConfirm = repoSecretConfirmFor(input.repo, input.secretName);
+  if (input.confirm !== expectedConfirm) {
+    throw new ToolError(
+      `Confirmation mismatch. Re-run with confirm="${expectedConfirm}" only after the user explicitly approves setting secret "${input.secretName}" on "${input.repo}".`,
+    );
+  }
+
+  const env = options.env ?? process.env;
+  const session = resolveBitwardenSessionToken(env);
+  const item = options.fetchItem
+    ? await options.fetchItem(itemId, session)
+    : await fetchBitwardenItemInMemory(itemId, session, env);
+  const secretValue = extractBitwardenSecretField(item, itemId, parsedField);
+
+  try {
+    await cli(["secret", "set", input.secretName, "--repo", input.repo, "--app", input.app], {
+      input: secretValue,
+      parse: "text",
+    });
+  } catch (err) {
+    let safeMessage = errorMessage(err).split(secretValue).join("[REDACTED]");
+    const trimmed = secretValue.trim();
+    if (trimmed.length > 0 && trimmed !== secretValue) {
+      safeMessage = safeMessage.split(trimmed).join("[REDACTED]");
+    }
+    throw new ToolError(redact(safeMessage));
+  }
+
+  return {
+    repo: input.repo,
+    secretName: input.secretName,
+    app: input.app,
+    sourceItemId: itemId,
+    sourceField: parsedField.label,
+    updated: true,
+  };
 }
 
 interface CheckRun {
@@ -1838,12 +2385,16 @@ const tools = [
     title: "GitHub REST GET",
     tier: "read",
     description:
-      "Read-only GitHub REST call (GET only) for endpoints without a dedicated tool, e.g. 'repos/OWNER/REPO/branches/main/protection'. Pass `jq` to project specific fields on large endpoints such as 'releases/latest'; oversized JSON responses are compacted automatically.",
+      "Read-only GitHub REST call (GET only) for endpoints without a dedicated tool, e.g. 'repos/OWNER/REPO/branches/main/protection' or percent-encoded branch refs like 'repos/OWNER/REPO/branches/octocat%2Ffeat%2Fdemo'. Pass query parameters via `query` (never '?' in `path`) and `jq` to project specific fields on large endpoints such as 'releases/latest'; oversized JSON responses are compacted automatically.",
     input: obj(
       {
-        path: str("REST path without host, e.g. repos/OWNER/REPO/pulls/1/reviews.", {
-          pattern: "^/?[A-Za-z0-9_.\\-/]{1,300}$",
-        }),
+        path: str(
+          "REST path without host or query string, e.g. repos/OWNER/REPO/pulls/1/reviews (encode '/' inside branch refs as '%2F'; pass query parameters via `query`).",
+          {
+            minLength: 1,
+            maxLength: 500,
+          },
+        ),
         query: dict("Query parameters."),
         jq: str(
           "Optional jq filter expression passed to gh api --jq to select fields (e.g. '{tag_name, target_commitish, html_url}').",
@@ -1854,21 +2405,32 @@ const tools = [
       ["path"],
     ),
     scope: (a, pcfg) => {
-      const match = a.path.replace(/^\/+/, "").match(/^repos\/([^/]+)\//i);
-      return match?.[1] ? checkOwner(match[1], pcfg) : undefined;
+      const candidates = [a.path];
+      if (/%[0-9A-Fa-f]{2}/.test(a.path)) {
+        try {
+          let cur = a.path;
+          for (let i = 0; i < 4 && /%[0-9A-Fa-f]{2}/.test(cur); i += 1) {
+            cur = decodePercentOnce(cur);
+            candidates.push(cur);
+          }
+        } catch {
+          // Malformed percent-encoding is rejected in run() by validateApiGetPath.
+        }
+      }
+      for (const candidate of candidates) {
+        const match = candidate.replace(/^\/+/, "").match(/^repos\/([^/?#\\]+)(?:\/|$)/i);
+        const ownerErr = match?.[1] ? checkOwner(match[1], pcfg) : undefined;
+        if (ownerErr) return ownerErr;
+      }
+      return undefined;
     },
     run: async (a, { cli }) => {
-      if (a.path.includes("..")) throw new ToolError("path must not contain '..'");
-      if (SECRET_API_PATHS.test(a.path)) {
-        throw new ToolError(
-          "This endpoint can expose credential material and is blocked by policy.",
-        );
-      }
-      const args = ["api", "-X", "GET", a.path.replace(/^\//, "")];
+      const { cleanPath } = validateApiGetPath(a.path);
+      const args = ["api", "-X", "GET", cleanPath];
       for (const [k, v] of Object.entries(a.query ?? {})) args.push("-f", `${k}=${v}`);
       if (a.paginate) args.push("--paginate");
       if (a.jq !== undefined) {
-        if (/[\r\n\0]/.test(a.jq)) {
+        if (hasSingleLineControlChars(a.jq)) {
           throw new ToolError("jq filter must be a single-line expression.");
         }
         if (/(?<![.\w])env\b|\$ENV\b/.test(a.jq)) {
@@ -2932,6 +3494,87 @@ const tools = [
   }),
 
   tool({
+    name: "github_repo_rename",
+    title: "Rename repository",
+    tier: "write",
+    description:
+      'Rename a GitHub repository in place via REST PATCH (preserving repository ID, stars, issues, pull requests, and redirects, including case-only renames). Requires explicit user approval and typed confirm matching "rename:OWNER/REPO->NEW_NAME".',
+    input: obj(
+      {
+        repo,
+        newName: str("New repository name (without owner), e.g. 'my-service'.", {
+          pattern: REPO_NAME_PATTERN,
+        }),
+        confirm: str(
+          'Typed confirmation. Must equal "rename:OWNER/REPO->NEW_NAME" after explicit user approval.',
+          { minLength: 1, maxLength: 250 },
+        ),
+      },
+      ["repo", "newName", "confirm"],
+    ),
+    scope: ownerScope,
+    summarize: (a) => `${a.repo}: rename repository → ${a.repo.split("/")[0] ?? ""}/${a.newName}`,
+    run: async (a, { cli }) => {
+      if (
+        !REPO_NAME_RE.test(a.newName) ||
+        a.newName === "." ||
+        a.newName === ".." ||
+        /\.git$/i.test(a.newName)
+      ) {
+        throw new ToolError(
+          `Invalid newName "${a.newName}": must match ${REPO_NAME_PATTERN} and must not be ".", "..", or end with ".git".`,
+        );
+      }
+      const [repoOwner = "", currentName = ""] = a.repo.split("/");
+      const expectedConfirm = repoRenameConfirmFor(a.repo, a.newName);
+      if (a.confirm !== expectedConfirm) {
+        throw new ToolError(
+          `Confirmation mismatch. Re-run with confirm="${expectedConfirm}" only after the user explicitly approves renaming "${a.repo}" to "${repoOwner}/${a.newName}".`,
+        );
+      }
+      if (a.newName === currentName) {
+        throw new ToolError(`Repository "${a.repo}" already has the exact name "${a.newName}".`);
+      }
+      const patched = await cli<{
+        id?: unknown;
+        name?: unknown;
+        full_name?: unknown;
+        html_url?: unknown;
+      }>(["api", "-X", "PATCH", `repos/${a.repo}`, "-f", `name=${a.newName}`], {
+        parse: "json",
+      });
+      const id = patched?.id;
+      const name = patched?.name;
+      const fullName = patched?.full_name;
+      const htmlUrl = patched?.html_url;
+      const [returnedOwner = "", returnedRepo = ""] =
+        typeof fullName === "string" ? fullName.split("/") : [];
+      if (
+        typeof id !== "number" ||
+        !Number.isInteger(id) ||
+        id <= 0 ||
+        name !== a.newName ||
+        typeof fullName !== "string" ||
+        returnedOwner.toLowerCase() !== repoOwner.toLowerCase() ||
+        returnedRepo !== a.newName ||
+        typeof htmlUrl !== "string" ||
+        !htmlUrl.endsWith(`/${a.newName}`)
+      ) {
+        throw new ToolError(
+          `GitHub rename verification failed for "${a.repo}" -> "${a.newName}" (received name=${JSON.stringify(name)}, full_name=${JSON.stringify(fullName)}).`,
+        );
+      }
+      return {
+        previousRepo: a.repo,
+        id,
+        name,
+        full_name: fullName,
+        html_url: htmlUrl,
+      };
+    },
+  }),
+
+  tool({
     name: "github_repo_archive",
     title: "Archive or unarchive repository",
     tier: "write",
@@ -3009,6 +3652,46 @@ const tools = [
         status: compare.status,
       };
     },
+  }),
+
+  tool({
+    name: "github_secret_set_from_bitwarden",
+    title: "Provision repository secret from Bitwarden",
+    tier: "write",
+    description:
+      'Blindly provision a GitHub Actions or Dependabot repository secret directly from an unlocked Bitwarden vault item without exposing the secret value or length in agent context, logs, or files. Reads ~/.ops/bitwarden.session or host BW_SESSION live and requires typed confirm matching "secret:OWNER/REPO:SECRET_NAME".',
+    input: obj(
+      {
+        repo,
+        secretName: str(
+          "GitHub repository secret name (uppercase letters, digits, underscores; cannot start with GITHUB_).",
+          { pattern: GITHUB_SECRET_NAME_PATTERN },
+        ),
+        bitwardenItemId: str("Bitwarden item UUID (from bitwarden_search_items).", {
+          minLength: 1,
+          maxLength: 200,
+        }),
+        bitwardenField: str(
+          'Bitwarden item field to extract: "password", "username", "notes", or "custom:<fieldName>".',
+          {
+            minLength: 1,
+            maxLength: 220,
+            pattern: BITWARDEN_FIELD_PATTERN,
+            default: "password",
+          },
+        ),
+        app: oneOf(["actions", "dependabot"], "Target GitHub secret application.", "actions"),
+        confirm: str(
+          'Typed confirmation. Must equal "secret:OWNER/REPO:SECRET_NAME" after explicit user approval.',
+          { minLength: 1, maxLength: 250 },
+        ),
+      },
+      ["repo", "secretName", "bitwardenItemId", "confirm"],
+    ),
+    scope: ownerScope,
+    summarize: (a) =>
+      `${a.repo}: set ${a.app} secret ${a.secretName} from Bitwarden item ${a.bitwardenItemId} (${a.bitwardenField})`,
+    run: (a, { cli }) => provisionSecretFromBitwarden(a, cli),
   }),
 
   tool({
@@ -3334,7 +4017,7 @@ const shellRules: ShellRule[] = [
     decision: "deny",
     re: new RegExp(`${gh}(pr|issue|run|workflow|repo|release|search|project|api)(?=\\s|$)`, "i"),
     reason:
-      "Use ops-github MCP tools instead of raw `gh` (`github_pr_list`, `github_pr_view`, `github_pr_checks`, `github_pr_create`, `github_pr_edit`, `github_pr_close`, `github_pr_comment`, `github_pr_merge`, `github_pr_auto_merge`, `github_issue_*`, `github_run_*`, `github_workflow_dispatch`, `github_repo_*`, `github_release_*`, `github_search_code`, `github_project_*`, `github_api_get`), or `ops github pr-wait <owner/repo>#<n>` for event-driven CI waiting. Keep `gh auth`, `gh --version`/`--help`, and `gh secret|variable` for setup and secrets.",
+      "Use ops-github MCP tools instead of raw `gh` (`github_pr_list`, `github_pr_view`, `github_pr_checks`, `github_pr_create`, `github_pr_edit`, `github_pr_close`, `github_pr_comment`, `github_pr_merge`, `github_pr_auto_merge`, `github_issue_*`, `github_run_*`, `github_workflow_dispatch`, `github_repo_*`, `github_secret_set_from_bitwarden`, `github_release_*`, `github_search_code`, `github_project_*`, `github_api_get`), or `ops github pr-wait <owner/repo>#<n>` for event-driven CI waiting. Keep `gh auth`, `gh --version`/`--help`, and `gh secret|variable` for setup and variables.",
   },
   {
     id: "gh-secret",

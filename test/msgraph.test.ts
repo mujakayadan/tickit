@@ -1246,6 +1246,724 @@ describe("ops-msgraph tools over fetch(): multi-account, whoami, mail, and chunk
       assert.equal(sessionItem.contentId, "hero-banner");
     });
   });
+
+  it("creates threaded reply and replyAll drafts (replyToId) with recipient scope fencing, patching, and attachments", async () => {
+    const home = makeTempDir();
+    const attachDir = makeTempDir("ops-msgraph-reply-draft-");
+    const chartPath = join(attachDir, "chart.png");
+    const largeAttachmentPath = join(attachDir, "evidence.bin");
+    writeFileSync(chartPath, Buffer.from("png-chart"));
+    writeFileSync(largeAttachmentPath, Buffer.alloc(ATTACHMENT_CHUNK_BYTES + 64, 0x33));
+
+    await withEnvOpsHome(home, async () => {
+      seedStore(process.env, [makeConnection({ accessToken: "at-reply-draft-secret" })]);
+      const cfg = deepMerge(loadConfig(), {
+        providers: {
+          msgraph: {
+            scope: {
+              allowedRoots: [attachDir],
+              allowedRecipientDomains: ["contoso.com"],
+            },
+          },
+        },
+      }) as Config;
+      const writeTools = toolsForTier(msgraph, "write", cfg);
+
+      const draftTool = msgraph.tools.find((t) => t.name === "msgraph_mail_draft_create");
+      assert.ok(draftTool?.summarize);
+      assert.match(
+        draftTool.summarize({
+          replyToId: "AAMkOriginalThreadMsg01",
+          replyAll: true,
+          cc: ["lead@contoso.com"],
+          body: "On it",
+        } as never),
+        /save reply-all draft to message lThreadMsg01, \+cc lead@contoso\.com/,
+      );
+
+      // Standalone drafts still require `to` and `subject`, and reject `replyAll` without `replyToId`.
+      await assert.rejects(
+        () =>
+          callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_draft_create",
+            { subject: "No recipient", body: "Hello" },
+            cfg,
+          ),
+        /standalone drafts require at least one `to` recipient/,
+      );
+      await assert.rejects(
+        () =>
+          callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_draft_create",
+            { to: ["ana@contoso.com"], body: "Hello" },
+            cfg,
+          ),
+        /standalone drafts require a `subject`/,
+      );
+      await assert.rejects(
+        () =>
+          callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_draft_create",
+            { to: ["ana@contoso.com"], subject: "Hi", body: "Hello", replyAll: true },
+            cfg,
+          ),
+        /replyAll requires replyToId/,
+      );
+
+      // Extra recipients on a reply draft are fenced before any Graph call.
+      await assert.rejects(
+        () =>
+          callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_draft_create",
+            {
+              replyToId: "msg-inside-cc-outside",
+              body: "Adding external cc",
+              cc: ["ext@outside.example"],
+            },
+            cfg,
+          ),
+        /Scope policy: ext@outside\.example not in providers\.msgraph\.scope\.allowedRecipientDomains/,
+      );
+
+      const requests: { method: string; url: string; body?: Record<string, unknown> }[] = [];
+      await withMockGlobalFetch(
+        (url, init) => {
+          const method = init?.method ?? "GET";
+          const parsedBody =
+            typeof init?.body === "string"
+              ? (JSON.parse(init.body) as Record<string, unknown>)
+              : undefined;
+          requests.push({
+            method,
+            url,
+            ...(parsedBody !== undefined ? { body: parsedBody } : {}),
+          });
+
+          // Scope check GET /me/messages/{id}?$select=from,replyTo,toRecipients,ccRecipients,bccRecipients
+          if (method === "GET" && url.includes("/me/messages/msg-outside-sender?")) {
+            return new Response(
+              JSON.stringify({
+                from: { emailAddress: { address: "vendor@external.example" } },
+                toRecipients: [{ emailAddress: { address: "alice@contoso.com" } }],
+              }),
+              { status: 200 },
+            );
+          }
+          if (method === "GET" && url.includes("/me/messages/msg-inside-cc-outside?")) {
+            return new Response(
+              JSON.stringify({
+                from: { emailAddress: { name: "Ana", address: "ana@contoso.com" } },
+                toRecipients: [{ emailAddress: { address: "alice@contoso.com" } }],
+                ccRecipients: [{ emailAddress: { address: "guest@external.example" } }],
+              }),
+              { status: 200 },
+            );
+          }
+          if (method === "GET" && url.includes("/me/messages/msg-all-inside%3A1?")) {
+            return new Response(
+              JSON.stringify({
+                from: { emailAddress: { name: "Ana", address: "ana@contoso.com" } },
+                toRecipients: [{ emailAddress: { address: "alice@contoso.com" } }],
+                ccRecipients: [{ emailAddress: { name: "Team", address: "team@eu.contoso.com" } }],
+              }),
+              { status: 200 },
+            );
+          }
+
+          if (method === "POST" && url.endsWith("/me/messages/msg-inside-cc-outside/createReply")) {
+            return new Response(
+              JSON.stringify({
+                id: "reply-draft-simple",
+                conversationId: "conv-simple-1",
+                webLink: "https://outlook.office.com/mail/drafts/id/reply-draft-simple",
+                toRecipients: [{ emailAddress: { name: "Ana", address: "ana@contoso.com" } }],
+                body: {
+                  contentType: "html",
+                  content: "<div>Looks good</div><hr><blockquote>Hi</blockquote>",
+                },
+              }),
+              { status: 201 },
+            );
+          }
+
+          if (method === "POST" && url.endsWith("/me/messages/msg-all-inside%3A1/createReplyAll")) {
+            const comment = String(parsedBody?.comment ?? "");
+            return new Response(
+              JSON.stringify({
+                id: "reply-draft-rich",
+                conversationId: "conv-rich-2",
+                webLink: "https://outlook.office.com/mail/drafts/id/reply-draft-rich",
+                toRecipients: [{ emailAddress: { name: "Ana", address: "ana@contoso.com" } }],
+                ccRecipients: [{ emailAddress: { name: "Team", address: "team@eu.contoso.com" } }],
+                // Simulate a plain-text parent thread so bodyType:"html" upgrades and preserves quoted history.
+                body: {
+                  contentType: "text",
+                  content: `${comment}\n\n-----Original Message-----\nFrom: Ana <ana@contoso.com>\nCheck a < b`,
+                },
+              }),
+              { status: 201 },
+            );
+          }
+
+          if (method === "PATCH" && url.endsWith("/me/messages/reply-draft-rich")) {
+            return new Response(
+              JSON.stringify({
+                id: "reply-draft-rich",
+                conversationId: "conv-rich-2",
+                webLink: "https://outlook.office.com/mail/drafts/id/reply-draft-rich-patched",
+              }),
+              { status: 200 },
+            );
+          }
+          if (method === "POST" && url.endsWith("/me/messages/reply-draft-rich/attachments")) {
+            return new Response(JSON.stringify({ id: "att-inline" }), { status: 201 });
+          }
+          if (
+            method === "POST" &&
+            url.endsWith("/me/messages/reply-draft-rich/attachments/createUploadSession")
+          ) {
+            return new Response(
+              JSON.stringify({
+                uploadUrl:
+                  "https://outlook.office.com/api/v1.0/Users('u')/Messages('reply-draft-rich')/AttachmentSessions('s-reply')?authtoken=x",
+              }),
+              { status: 200 },
+            );
+          }
+          if (method === "PUT" && url.startsWith("https://outlook.office.com/")) {
+            return new Response(null, { status: 200 });
+          }
+          return new Response("unexpected", { status: 404 });
+        },
+        async () => {
+          // 1. Reply to external sender is blocked by allowedRecipientDomains.
+          await assert.rejects(
+            () =>
+              callTool(
+                msgraph,
+                writeTools,
+                "msgraph_mail_draft_create",
+                { replyToId: "msg-outside-sender", body: "Hello" },
+                cfg,
+              ),
+            /Scope policy: vendor@external\.example not in providers\.msgraph\.scope\.allowedRecipientDomains/,
+          );
+
+          // 2. ReplyAll when original message has an external CC is blocked, while sender-only reply is allowed!
+          await assert.rejects(
+            () =>
+              callTool(
+                msgraph,
+                writeTools,
+                "msgraph_mail_draft_create",
+                { replyToId: "msg-inside-cc-outside", replyAll: true, body: "Hello all" },
+                cfg,
+              ),
+            /Scope policy: guest@external\.example not in providers\.msgraph\.scope\.allowedRecipientDomains/,
+          );
+
+          const simpleReply = (await callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_draft_create",
+            { replyToId: "msg-inside-cc-outside", body: "Looks good" },
+            cfg,
+          )) as {
+            id: string;
+            conversationId: string;
+            replyToId: string;
+            replyAll: boolean;
+            webLink: string;
+            attachments: string[];
+          };
+          assert.deepEqual(simpleReply, {
+            id: "reply-draft-simple",
+            conversationId: "conv-simple-1",
+            replyToId: "msg-inside-cc-outside",
+            replyAll: false,
+            webLink: "https://outlook.office.com/mail/drafts/id/reply-draft-simple",
+            attachments: [],
+          });
+
+          // 3. Rich replyAll with URL-encoded replyToId, HTML body upgrade preserving quoted history,
+          //    deduped extra recipients, subject override, inline cid: attachment, and >3MB upload session.
+          const richReply = (await callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_draft_create",
+            {
+              replyToId: "msg-all-inside:1",
+              replyAll: true,
+              subject: "Re: Q4 Metrics (Updated)",
+              to: ["ANA@contoso.com", "reviewer@contoso.com"],
+              cc: ["lead@contoso.com"],
+              bcc: ["archive@sub.contoso.com"],
+              body: '<p>Updated chart: <img src="cid:q4-chart"></p>',
+              bodyType: "html",
+              attachments: [
+                { path: chartPath, contentId: "q4-chart" },
+                { path: largeAttachmentPath },
+              ],
+            },
+            cfg,
+          )) as {
+            id: string;
+            conversationId: string;
+            replyToId: string;
+            replyAll: boolean;
+            webLink: string;
+            attachments: string[];
+          };
+          assert.deepEqual(richReply, {
+            id: "reply-draft-rich",
+            conversationId: "conv-rich-2",
+            replyToId: "msg-all-inside:1",
+            replyAll: true,
+            webLink: "https://outlook.office.com/mail/drafts/id/reply-draft-rich-patched",
+            attachments: ["chart.png", "evidence.bin"],
+          });
+        },
+      );
+
+      // Verify simple reply made zero PATCH or /send calls.
+      assert.equal(
+        requests.some((r) => r.method === "PATCH" && r.url.endsWith("/reply-draft-simple")),
+        false,
+      );
+      assert.equal(
+        requests.some((r) => r.url.endsWith("/send") || r.url.endsWith("/sendMail")),
+        false,
+      );
+      const createReplyReq = requests.find((r) =>
+        r.url.endsWith("/me/messages/msg-inside-cc-outside/createReply"),
+      );
+      assert.deepEqual(createReplyReq?.body, { comment: "Looks good" });
+
+      // Verify rich replyAll PATCH merged recipients without duplicating Ana, set subject, and preserved quoted text.
+      const patchReq = requests.find(
+        (r) => r.method === "PATCH" && r.url.endsWith("/me/messages/reply-draft-rich"),
+      );
+      assert.ok(patchReq?.body);
+      assert.equal(patchReq.body.subject, "Re: Q4 Metrics (Updated)");
+      assert.deepEqual(patchReq.body.toRecipients, [
+        { emailAddress: { name: "Ana", address: "ana@contoso.com" } },
+        { emailAddress: { address: "reviewer@contoso.com" } },
+      ]);
+      assert.deepEqual(patchReq.body.ccRecipients, [
+        { emailAddress: { name: "Team", address: "team@eu.contoso.com" } },
+        { emailAddress: { address: "lead@contoso.com" } },
+      ]);
+      assert.deepEqual(patchReq.body.bccRecipients, [
+        { emailAddress: { address: "archive@sub.contoso.com" } },
+      ]);
+      const patchedBody = patchReq.body.body as { contentType: string; content: string };
+      assert.equal(patchedBody.contentType, "html");
+      assert.ok(patchedBody.content.startsWith('<p>Updated chart: <img src="cid:q4-chart"></p>'));
+      assert.ok(patchedBody.content.includes("-----Original Message-----"));
+      assert.ok(patchedBody.content.includes("Check a &lt; b"));
+    });
+  });
+
+  it("lists subfolders, inspects inbox messageRules, creates folders, and moves/renames mail folders non-destructively", async () => {
+    const home = makeTempDir();
+    assert.equal(
+      msgraph.tools.some((t) => t.name === "msgraph_mail_folder_delete"),
+      false,
+    );
+
+    await withEnvOpsHome(home, async () => {
+      seedStore(process.env, [
+        makeConnection({
+          name: "alice@contoso.com",
+          active: true,
+          accessToken: "at-alice-folders",
+        }),
+        makeConnection({
+          name: "ops@contoso.com",
+          active: false,
+          accessToken: "at-ops-folders",
+        }),
+      ]);
+      const cfg = loadConfig();
+      const readTools = toolsForTier(msgraph, "read", cfg);
+      const writeTools = toolsForTier(msgraph, "write", cfg);
+
+      const seen: { method: string; url: string; auth: string; body?: Record<string, unknown> }[] =
+        [];
+
+      await withMockGlobalFetch(
+        (url, init) => {
+          const method = init?.method ?? "GET";
+          const auth = new Headers(init?.headers).get("Authorization") ?? "";
+          const parsedBody =
+            typeof init?.body === "string"
+              ? (JSON.parse(init.body) as Record<string, unknown>)
+              : undefined;
+          seen.push({
+            method,
+            url,
+            auth,
+            ...(parsedBody !== undefined ? { body: parsedBody } : {}),
+          });
+
+          if (
+            method === "GET" &&
+            url.startsWith("https://graph.microsoft.com/v1.0/me/mailFolders?")
+          ) {
+            return new Response(
+              JSON.stringify({
+                "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#users/mailFolders",
+                value: [
+                  {
+                    id: "fld-app-dev",
+                    displayName: "App Development",
+                    parentFolderId: "fld-root",
+                    unreadItemCount: 2,
+                    totalItemCount: 15,
+                    childFolderCount: 1,
+                    isHidden: false,
+                  },
+                  {
+                    id: "fld-dependabot",
+                    displayName: "GH Dependabot",
+                    parentFolderId: "fld-root",
+                    unreadItemCount: 4,
+                    totalItemCount: 40,
+                    childFolderCount: 0,
+                    isHidden: false,
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+
+          if (
+            method === "GET" &&
+            url.includes("/me/mailFolders/fld-app-dev/childFolders?") &&
+            url.includes("includeHiddenFolders=true")
+          ) {
+            return new Response(
+              JSON.stringify({
+                value: [
+                  {
+                    id: "fld-dependabot-moved",
+                    displayName: "Dependabot Alerts",
+                    parentFolderId: "fld-app-dev",
+                    unreadItemCount: 4,
+                    totalItemCount: 40,
+                    childFolderCount: 0,
+                    isHidden: true,
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+
+          if (method === "GET" && url.endsWith("/me/mailFolders/inbox/messageRules")) {
+            return new Response(
+              JSON.stringify({
+                value: [
+                  {
+                    id: "rule-2",
+                    displayName: "Copy CI notifications",
+                    sequence: 2,
+                    isEnabled: false,
+                    hasError: false,
+                    isReadOnly: false,
+                    conditions: {
+                      "@odata.type": "#microsoft.graph.messageRulePredicates",
+                      subjectContains: ["[CI]"],
+                      bodyContains: [],
+                    },
+                    exceptions: {
+                      "@odata.type": "#microsoft.graph.messageRulePredicates",
+                      senderContains: [],
+                    },
+                    actions: {
+                      "@odata.type": "#microsoft.graph.messageRuleActions",
+                      copyToFolder: "fld-app-dev",
+                      assignCategories: [],
+                    },
+                  },
+                  {
+                    id: "rule-1",
+                    displayName: "Route Dependabot",
+                    sequence: 1,
+                    isEnabled: true,
+                    hasError: false,
+                    isReadOnly: false,
+                    conditions: {
+                      "@odata.type": "#microsoft.graph.messageRulePredicates",
+                      senderContains: ["dependabot[bot]"],
+                    },
+                    exceptions: {
+                      senderContains: ["security-override@contoso.com"],
+                    },
+                    actions: {
+                      "@odata.type": "#microsoft.graph.messageRuleActions",
+                      moveToFolder: "fld-dependabot",
+                      stopProcessingRules: true,
+                    },
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+
+          if (method === "POST" && url.endsWith("/me/mailFolders")) {
+            return new Response(
+              JSON.stringify({
+                id: "fld-created-top",
+                displayName: parsedBody?.displayName,
+                parentFolderId: "fld-root",
+                childFolderCount: 0,
+                unreadItemCount: 0,
+                totalItemCount: 0,
+                isHidden: false,
+              }),
+              { status: 201 },
+            );
+          }
+
+          if (method === "POST" && url.endsWith("/me/mailFolders/fld-app-dev/childFolders")) {
+            return new Response(
+              JSON.stringify({
+                id: "fld-created-sub",
+                displayName: parsedBody?.displayName,
+                parentFolderId: "fld-app-dev",
+                childFolderCount: 0,
+                unreadItemCount: 0,
+                totalItemCount: 0,
+                isHidden: Boolean(parsedBody?.isHidden),
+              }),
+              { status: 201 },
+            );
+          }
+
+          if (method === "POST" && url.endsWith("/me/mailFolders/fld-dependabot/move")) {
+            return new Response(
+              JSON.stringify({
+                id: "fld-dependabot-moved",
+                displayName: "GH Dependabot",
+                parentFolderId: parsedBody?.destinationId,
+                unreadItemCount: 4,
+                totalItemCount: 40,
+                childFolderCount: 0,
+              }),
+              { status: 200 },
+            );
+          }
+
+          if (method === "PATCH" && url.endsWith("/me/mailFolders/fld-dependabot-moved")) {
+            return new Response(
+              JSON.stringify({
+                id: "fld-dependabot-moved",
+                displayName: parsedBody?.displayName,
+                parentFolderId: "fld-app-dev",
+                unreadItemCount: 4,
+                totalItemCount: 40,
+                childFolderCount: 0,
+              }),
+              { status: 200 },
+            );
+          }
+
+          if (method === "PATCH" && url.endsWith("/me/mailFolders/fld-app-dev")) {
+            return new Response(
+              JSON.stringify({
+                id: "fld-app-dev",
+                displayName: parsedBody?.displayName,
+                parentFolderId: "fld-root",
+              }),
+              { status: 200 },
+            );
+          }
+
+          return new Response("unexpected", { status: 404 });
+        },
+        async () => {
+          // 1. Top-level folders vs childFolders with includeHidden and account override.
+          const topFolders = (await callTool(
+            msgraph,
+            readTools,
+            "msgraph_mail_folders",
+            {},
+            cfg,
+          )) as { id: string; displayName: string }[];
+          assert.equal(topFolders.length, 2);
+          assert.equal(topFolders[0]?.id, "fld-app-dev");
+
+          const childFolders = (await callTool(
+            msgraph,
+            readTools,
+            "msgraph_mail_folders",
+            {
+              parentFolderId: "fld-app-dev",
+              includeHidden: true,
+              account: "ops@contoso.com",
+            },
+            cfg,
+          )) as { id: string; parentFolderId: string; isHidden: boolean }[];
+          assert.equal(childFolders.length, 1);
+          assert.equal(childFolders[0]?.id, "fld-dependabot-moved");
+          assert.equal(childFolders[0]?.parentFolderId, "fld-app-dev");
+          assert.equal(childFolders[0]?.isHidden, true);
+
+          // 2. Inbox messageRules sorted by sequence with cleaned predicates and targetFolderIds.
+          const rulesRes = (await callTool(
+            msgraph,
+            readTools,
+            "msgraph_mail_rules_list",
+            { account: "ops@contoso.com" },
+            cfg,
+          )) as {
+            folderId: string;
+            rules: {
+              id: string;
+              sequence: number;
+              isEnabled: boolean;
+              conditions: Record<string, unknown>;
+              exceptions?: Record<string, unknown>;
+              actions: Record<string, unknown>;
+              targetFolderIds?: string[];
+            }[];
+          };
+          assert.equal(rulesRes.folderId, "inbox");
+          assert.deepEqual(
+            rulesRes.rules.map((r) => r.id),
+            ["rule-1", "rule-2"],
+          );
+          assert.deepEqual(rulesRes.rules[0]?.targetFolderIds, ["fld-dependabot"]);
+          assert.deepEqual(rulesRes.rules[0]?.conditions, {
+            senderContains: ["dependabot[bot]"],
+          });
+          assert.deepEqual(rulesRes.rules[0]?.exceptions, {
+            senderContains: ["security-override@contoso.com"],
+          });
+          assert.equal(rulesRes.rules[1]?.exceptions, undefined);
+          assert.deepEqual(rulesRes.rules[1]?.targetFolderIds, ["fld-app-dev"]);
+
+          // 3. Create top-level folder and nested hidden subfolder.
+          const createdTop = (await callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_folder_create",
+            { displayName: "  Engineering  " },
+            cfg,
+          )) as { id: string; displayName: string };
+          assert.equal(createdTop.id, "fld-created-top");
+          assert.equal(createdTop.displayName, "Engineering");
+
+          const createdSub = (await callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_folder_create",
+            {
+              displayName: "CI Alerts",
+              parentFolderId: "fld-app-dev",
+              isHidden: true,
+              account: "ops@contoso.com",
+            },
+            cfg,
+          )) as { id: string; parentFolderId: string; isHidden: boolean };
+          assert.equal(createdSub.id, "fld-created-sub");
+          assert.equal(createdSub.parentFolderId, "fld-app-dev");
+          assert.equal(createdSub.isHidden, true);
+
+          // 4. Move folder under parent + optional rename, and rename-only without moving.
+          const movedAndRenamed = (await callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_folder_move",
+            {
+              folderId: "fld-dependabot",
+              destinationId: "fld-app-dev",
+              newDisplayName: "Dependabot Alerts",
+            },
+            cfg,
+          )) as { id: string; displayName: string; parentFolderId: string };
+          assert.deepEqual(movedAndRenamed, {
+            id: "fld-dependabot-moved",
+            displayName: "Dependabot Alerts",
+            parentFolderId: "fld-app-dev",
+            unreadItemCount: 4,
+            totalItemCount: 40,
+            childFolderCount: 0,
+          });
+
+          const renamedOnly = (await callTool(
+            msgraph,
+            writeTools,
+            "msgraph_mail_folder_move",
+            {
+              folderId: "fld-app-dev",
+              newDisplayName: "Application Development",
+            },
+            cfg,
+          )) as { id: string; displayName: string };
+          assert.equal(renamedOnly.id, "fld-app-dev");
+          assert.equal(renamedOnly.displayName, "Application Development");
+
+          // Validation errors on folder move/create.
+          await assert.rejects(
+            () =>
+              callTool(
+                msgraph,
+                writeTools,
+                "msgraph_mail_folder_move",
+                { folderId: "fld-app-dev" },
+                cfg,
+              ),
+            /provide destinationId, newDisplayName, or both/,
+          );
+          await assert.rejects(
+            () =>
+              callTool(
+                msgraph,
+                writeTools,
+                "msgraph_mail_folder_move",
+                { folderId: "fld-app-dev", destinationId: "fld-app-dev" },
+                cfg,
+              ),
+            /destinationId must differ from folderId/,
+          );
+          await assert.rejects(
+            () =>
+              callTool(
+                msgraph,
+                writeTools,
+                "msgraph_mail_folder_move",
+                { folderId: "fld-app-dev", newDisplayName: "   " },
+                cfg,
+              ),
+            /newDisplayName must not be blank/,
+          );
+        },
+      );
+
+      // Verify account override routed Bearer token to ops@contoso.com without switching active connection.
+      const childCall = seen.find((s) => s.url.includes("/childFolders?"));
+      assert.equal(childCall?.auth, "Bearer at-ops-folders");
+      const rulesCall = seen.find((s) => s.url.endsWith("/me/mailFolders/inbox/messageRules"));
+      assert.equal(rulesCall?.auth, "Bearer at-ops-folders");
+      const topCall = seen.find((s) =>
+        s.url.startsWith("https://graph.microsoft.com/v1.0/me/mailFolders?"),
+      );
+      assert.equal(topCall?.auth, "Bearer at-alice-folders");
+      assert.equal(topCall?.url.includes("includeHiddenFolders"), false);
+    });
+  });
 });
 
 describe("ops msgraph login and status CLI helpers", () => {

@@ -118,5 +118,65 @@
     "expect": {
       "decision": "allow"
     }
+  },
+  {
+    "name": "mail folders subfolder listing read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-msgraph-read",
+      "mcpTool": "msgraph_mail_folders",
+      "toolInput": "{\"parentFolderId\":\"inbox\",\"includeHidden\":true}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "mail rules list read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-msgraph-read",
+      "mcpTool": "msgraph_mail_rules_list",
+      "toolInput": "{}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "threaded reply draft create asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-msgraph-write",
+      "mcpTool": "msgraph_mail_draft_create",
+      "toolInput": "{\"replyToId\":\"AAMkAGI2\",\"body\":\"Thanks\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "mail folder create asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-msgraph-write",
+      "mcpTool": "msgraph_mail_folder_create",
+      "toolInput": "{\"displayName\":\"App Development\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "mail folder move asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-msgraph-write",
+      "mcpTool": "msgraph_mail_folder_move",
+      "toolInput": "{\"folderId\":\"AAMkDependabot\",\"destinationId\":\"AAMkAppDev\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
   }
 ]

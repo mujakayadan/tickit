@@ -32,18 +32,22 @@ const GIT_ARG = String.raw`(?:"[^"]+"|'[^']+'|\S+)`;
 const GIT = String.raw`\bgit(?:\.exe)?(?:\s+(?:-C|-c)\s+${GIT_ARG}|\s+--(?:git-dir|work-tree|no-pager|bare)(?:=${GIT_ARG})?)*\s+`;
 
 // Start of a command: beginning, after a separator/block, after a nested shell flag (`bash -c "..."`, `pwsh -Command "..."`), or after sudo/env.
-const NESTED_SHELL_QUOTE = String.raw`(?:(?:^|\s)(?:-[a-zA-Z]*c|\/[ck]|-(?:Command|EncodedCommand)|--(?:command|eval)|-e)\s+|\b(?:ssh|su|wsl)\b[^;&|{}]*\s)["']\s*`;
+const NESTED_SHELL_QUOTE = String.raw`(?:(?:^|\s)(?:-[a-zA-Z]*c|-(?:Command|EncodedCommand)|--(?:command|eval)|-e)\s+["']\s*|(?:^|\s)\/[ck]\s+["']?\s*|\b(?:ssh|su|wsl)\b[^;&|{}]*\s["']\s*)`;
 const CMD = String.raw`(?:^|[;&|({\x60]\s*|${NESTED_SHELL_QUOTE}|\b(?:sudo|doas|exec|env|nohup|xargs)\s+(?:\S+=\S+\s+)*)`;
 
 // Deletion targets that wipe a whole tree: roots, home, OS temp roots, cwd, parent traversal, glob-all, or .git.
 const PATH_DOTDOT = String.raw`[^\s;&|{}'"]*(?:^|[\\/])\.\.(?:[\\/][^\s;&|{}'"]*)?`;
 const UNIX_TEMP_ROOT = String.raw`(?:\/tmp|(?:\$TMPDIR|\$\{TMPDIR\}))(?:\/\*?)?`;
-const WIN_TEMP_ROOT = String.raw`(?:(?:\$env:(?:TEMP|TMP|TMPDIR)|\$\{env:(?:TEMP|TMP|TMPDIR)\}|%(?:TEMP|TMP|TMPDIR)%)|(?:[A-Za-z]:[\\/]+Users[\\/]+[^\\/'"\s;&|{}]+|\$env:USERPROFILE|\$HOME|~)[\\/]+AppData[\\/]+Local[\\/]+Temp|(?:\$env:LOCALAPPDATA|%LOCALAPPDATA%)[\\/]+Temp)(?:[\\/]\*?)?`;
+const PS_GET_TEMP_PATH = String.raw`(?:\(\s*)?\[(?:System\.)?IO\.Path\]::GetTempPath\s*\(\s*\)(?:\s*\))?(?:\.TrimEnd\([^)]*\))?`;
+const PS_CMDLET_TEMP_ROOT = String.raw`\(\s*(?:Get-Item|gi|Resolve-Path|rvpa)\b[^)]*(?:\$env:(?:TEMP|TMP|TMPDIR)|\$\{env:(?:TEMP|TMP|TMPDIR)\}|\[(?:System\.)?IO\.Path\]::GetTempPath\s*\(\s*\))[^)]*\)\.(?:FullName|Path)(?:\.TrimEnd\([^)]*\))?`;
+const WIN_TEMP_ROOT = String.raw`(?:(?:(?:\$env:(?:TEMP|TMP|TMPDIR)|\$\{env:(?:TEMP|TMP|TMPDIR)\}|%(?:TEMP|TMP|TMPDIR)%|\$\((?:${PS_GET_TEMP_PATH}|${PS_CMDLET_TEMP_ROOT})\))|(?:[A-Za-z]:[\\/]+Users[\\/]+[^\\/'"\s;&|{}]+|\$env:USERPROFILE|\$HOME|~)[\\/]+AppData[\\/]+Local[\\/]+Temp|(?:\$env:LOCALAPPDATA|%LOCALAPPDATA%)[\\/]+Temp)(?:[\\/]\*?|\*)?|${PS_GET_TEMP_PATH}|${PS_CMDLET_TEMP_ROOT})`;
 const UNIX_TARGET = String.raw`['"]?(?:\/\*?|~\/?\*?|\$(?:HOME|\{HOME\})\/?\*?|\.\/?\*?|\.\.\/?\*?|\*|\.git\/?|${UNIX_TEMP_ROOT}|${PATH_DOTDOT}|\/(?:etc|usr|bin|sbin|lib|boot|var|home|root|opt|Users|System|Applications)\/?)['"]?`;
 const WIN_TARGET = String.raw`['"]?(?:[A-Za-z]:\\?\*?|~[\\/]?~?\*?|~[\\/]\*|\$(?:HOME|\{HOME\})(?:[\\/]\*?)?|\$env:USERPROFILE(?:[\\/]\*?)?|\$env:SystemRoot(?:[\\/]\*?)?|\.[\\/]?\*?|\.\.[\\/]?|\*|\.git[\\/]?|${WIN_TEMP_ROOT}|${PATH_DOTDOT}|[A-Za-z]:\\Users\\[^\\/'"\s;&|{}]+\\?\*?|[A-Za-z]:\\(?:Windows|Users|Program Files(?: \(x86\))?)\\?\*?)['"]?`;
 const END = String.raw`(?=\s|$|;|&|\|)`;
 const END_BLOCK = String.raw`(?=\s|$|[;&|{})])`;
 const A_RM = String.raw`(?:(?!\s#)[^;&|{}])*`;
+const PAREN_GROUP = String.raw`\((?:[^();&|{}]|\((?:[^();&|{}]|\([^();&|{}]*\))*\))*\)`;
+const A_RM_OUTER = String.raw`(?:(?!\s#)(?:${PAREN_GROUP}|[^;&|{}()]))*`;
 
 const re = (source: string, flags = "i"): RegExp => new RegExp(source, flags);
 
@@ -502,9 +506,20 @@ function resolveGitBranchVars(normalized: string): string {
   return out;
 }
 
+const DOTDOT_SENTINEL = "__ops_dotdot__";
+
+function hasDotDotSegment(raw: string): boolean {
+  return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(raw);
+}
+
+function osTempRoot(): string {
+  return lookupPathEnv("TEMP") ?? lookupPathEnv("TMP") ?? lookupPathEnv("TMPDIR") ?? tmpdir();
+}
+
 function expandKnownPathVars(raw: string, localVars?: LocalPathVars): string | undefined {
   if (/`|\$\(/.test(raw)) return undefined;
   let missing = false;
+  let dotdot = false;
   const subEnv = (_match: string, name: string): string => {
     const value = lookupPathEnv(name);
     if (!value) {
@@ -520,17 +535,446 @@ function expandKnownPathVars(raw: string, localVars?: LocalPathVars): string | u
       missing = true;
       return "";
     }
+    if (value === DOTDOT_SENTINEL) dotdot = true;
+    return value;
+  };
+  const subLocalProp = (_match: string, name: string): string => {
+    const local = lookupLocalPathVar(name, localVars);
+    const value = local.shadowed ? local.value : undefined;
+    if (!value) {
+      missing = true;
+      return "";
+    }
+    if (value === DOTDOT_SENTINEL) dotdot = true;
     return value;
   };
   const expanded = raw
     .replace(/^~(?=$|[\\/])/, () => homedir())
     .replace(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/gi, subEnv)
     .replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, subEnv)
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}\.(?:FullName|Path)\b/gi, subLocalProp)
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)\.(?:FullName|Path)\b/gi, subLocalProp)
     .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, subAny)
     .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, subAny)
     .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, subEnv);
   if (missing || /[$%]/.test(expanded)) return undefined;
+  if (dotdot || hasDotDotSegment(expanded)) return DOTDOT_SENTINEL;
   return expanded;
+}
+
+function stripBalancedOuterParens(raw: string): string {
+  let cur = raw.trim();
+  while (cur.startsWith("(") && cur.endsWith(")")) {
+    let depth = 0;
+    let quote: '"' | "'" | null = null;
+    let wrapsAll = true;
+    for (let i = 0; i < cur.length; i += 1) {
+      const ch = cur[i] ?? "";
+      if (quote) {
+        if (ch === quote && cur[i - 1] !== "\\") quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0 && i < cur.length - 1) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsAll || depth !== 0) break;
+    cur = cur.slice(1, -1).trim();
+  }
+  return cur;
+}
+
+function tokenizePowerShellArgs(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let parenDepth = 0;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i] ?? "";
+    if (quote) {
+      current += ch;
+      if (ch === quote && segment[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+      current += ch;
+      continue;
+    }
+    if (parenDepth === 0 && /\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+function splitTopLevelDelimited(raw: string, delimiter: "," | "+"): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let parenDepth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i] ?? "";
+    if (quote) {
+      current += ch;
+      if (ch === quote && raw[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      current += ch;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+      current += ch;
+      continue;
+    }
+    if (parenDepth === 0 && ch === delimiter) {
+      parts.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim() || parts.length > 0) parts.push(current.trim());
+  return parts;
+}
+
+const SAFE_DYNAMIC_ID_EXPR_RE =
+  /^(?:\[(?:System\.)?Guid\]::NewGuid\s*\(\s*\)(?:\.ToString\s*\([^)]*\))?|\(\s*New-Guid\s*\)(?:\.Guid|\.ToString\s*\([^)]*\))?|New-Guid\b.*|\[(?:System\.)?IO\.Path\]::GetRandomFileName\s*\(\s*\)|Get-Random\b.*|\$PID)$/i;
+
+function isSafeLiteralAffix(raw: string): boolean {
+  const clean = unquoteArg(raw.trim());
+  return (
+    clean.length > 0 &&
+    ((raw.trim().startsWith("'") && raw.trim().endsWith("'")) ||
+      (raw.trim().startsWith('"') && raw.trim().endsWith('"'))) &&
+    /[A-Za-z0-9_-]/.test(clean) &&
+    !/[\\/*$%`]|\.\./.test(clean)
+  );
+}
+
+function joinResolvedPath(parentPath: string, children: readonly string[]): string | undefined {
+  if (parentPath === DOTDOT_SENTINEL) return DOTDOT_SENTINEL;
+  let cur = parentPath;
+  for (const rawChild of children) {
+    const child = rawChild.trim();
+    if (child === DOTDOT_SENTINEL || hasDotDotSegment(child)) return DOTDOT_SENTINEL;
+    if (!child || child === ".") continue;
+    if (child === "*" || /[\\/]+\*$/.test(child)) {
+      const prefix = child === "*" ? "" : child.replace(/[\\/]+\*$/, "");
+      const base = prefix ? resolve(cur, prefix) : cur;
+      cur = `${base.replace(/[\\/]+$/, "")}${sep}*`;
+      continue;
+    }
+    cur = resolve(cur, child);
+  }
+  return cur;
+}
+
+function isResolvableSubExpr(subExpr: string): boolean {
+  const inner = stripBalancedOuterParens(subExpr);
+  return (
+    inner.startsWith("$") ||
+    /^\[(?:System\.)?IO\.Path\]::(?:GetTempPath|Combine)\s*\(/i.test(inner) ||
+    /^(?:Join-Path|Get-Item|gi|Resolve-Path|rvpa|New-Item|ni)(?:\s|$)/i.test(inner)
+  );
+}
+
+function expandDoubleQuotedPathExpr(
+  inner: string,
+  localVars: LocalPathVars | undefined,
+  depth: number,
+): string | undefined {
+  let out = "";
+  let i = 0;
+  while (i < inner.length) {
+    if (inner[i] === "$" && inner[i + 1] === "(") {
+      let parenDepth = 1;
+      let quote: '"' | "'" | null = null;
+      let j = i + 2;
+      while (j < inner.length && parenDepth > 0) {
+        const ch = inner[j] ?? "";
+        if (quote) {
+          if (ch === quote && inner[j - 1] !== "\\") quote = null;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "(") {
+          parenDepth += 1;
+        } else if (ch === ")") {
+          parenDepth -= 1;
+        }
+        j += 1;
+      }
+      if (parenDepth !== 0) return undefined;
+      const subExpr = inner.slice(i + 2, j - 1).trim();
+      const subResolved = isResolvableSubExpr(subExpr)
+        ? resolvePathExpr(subExpr, localVars, depth + 1)
+        : undefined;
+      if (subResolved === DOTDOT_SENTINEL) return DOTDOT_SENTINEL;
+      if (subResolved) {
+        const isRawGetTempPath = /^\[(?:System\.)?IO\.Path\]::GetTempPath\s*\(\s*\)$/i.test(
+          stripBalancedOuterParens(subExpr),
+        );
+        out +=
+          isRawGetTempPath && !subResolved.endsWith(sep) ? `${subResolved}${sep}` : subResolved;
+      } else if (
+        SAFE_DYNAMIC_ID_EXPR_RE.test(stripBalancedOuterParens(subExpr)) &&
+        /[\\/][A-Za-z0-9_.-]*$/.test(out)
+      ) {
+        out += "__ops_temp_id__";
+      } else {
+        return undefined;
+      }
+      i = j;
+      continue;
+    }
+    out += inner[i];
+    i += 1;
+  }
+  return expandKnownPathVars(out, localVars);
+}
+
+function resolveChildSegmentExpr(
+  raw: string,
+  localVars: LocalPathVars | undefined,
+  depth: number,
+): string | undefined {
+  const expr = stripBalancedOuterParens(raw);
+  if (!expr) return undefined;
+
+  if (expr.startsWith("'") && expr.endsWith("'") && !expr.slice(1, -1).includes("'")) {
+    const inner = expr.slice(1, -1).trim();
+    if (hasDotDotSegment(inner)) return DOTDOT_SENTINEL;
+    return inner;
+  }
+
+  const direct = resolvePathExpr(expr, localVars, depth + 1);
+  if (direct !== undefined) return direct;
+
+  if (SAFE_DYNAMIC_ID_EXPR_RE.test(expr)) return "__ops_temp_id__";
+
+  const plusParts = splitTopLevelDelimited(expr, "+");
+  if (plusParts.length >= 2) {
+    const hasSafeAffix = plusParts.some((p) => isSafeLiteralAffix(p));
+    const hasUnsafe = plusParts.some((p) => /\.\.|[\\/*]/.test(unquoteArg(p)));
+    if (hasSafeAffix && !hasUnsafe) return "__ops_temp_id__";
+  }
+
+  const fmtMatch = expr.match(/^(['"][^'"]+['"])\s+-f\s+.+$/i);
+  if (fmtMatch?.[1]) {
+    const tpl = unquoteArg(fmtMatch[1]);
+    if (/^[A-Za-z0-9_-]+/.test(tpl) && !/\.\.|[\\/*]/.test(tpl)) return "__ops_temp_id__";
+  }
+
+  if (expr.startsWith('"') && expr.endsWith('"') && !expr.slice(1, -1).includes('"')) {
+    const inner = expr.slice(1, -1);
+    if (/^[A-Za-z0-9_]+-[A-Za-z0-9_$-()*[\]:.]+$/.test(inner) && !/\.\.|[\\/*]/.test(inner)) {
+      return "__ops_temp_id__";
+    }
+  }
+
+  return undefined;
+}
+
+const ITEM_CMD_SKIP_FLAGS = new Set([
+  "-erroraction",
+  "-ea",
+  "-warningaction",
+  "-wa",
+  "-informationaction",
+  "-ia",
+  "-outvariable",
+  "-ov",
+  "-errorvariable",
+  "-ev",
+  "-filter",
+  "-include",
+  "-exclude",
+  "-stream",
+  "-itemtype",
+  "-type",
+  "-value",
+]);
+
+function resolvePathExpr(
+  rawExpr: string,
+  localVars?: LocalPathVars,
+  depth = 0,
+): string | undefined {
+  if (depth > 8) return undefined;
+  const expr = stripBalancedOuterParens(rawExpr);
+  if (!expr) return undefined;
+
+  const trimEndMatch = expr.match(/^([\s\S]+?)\.TrimEnd\s*\([^)]*\)$/i);
+  if (trimEndMatch?.[1]) {
+    const base = resolvePathExpr(trimEndMatch[1], localVars, depth + 1);
+    if (!base || base === DOTDOT_SENTINEL) return base;
+    return base.replace(/(?<![A-Za-z]:)[\\/]+$/, "") || base;
+  }
+
+  const propMatch = expr.match(/^([\s\S]+?)\.(?:FullName|Path)$/i);
+  if (propMatch?.[1]) {
+    return resolvePathExpr(propMatch[1], localVars, depth + 1);
+  }
+
+  if (/^\[(?:System\.)?IO\.Path\]::GetTempPath\s*\(\s*\)$/i.test(expr)) {
+    return osTempRoot();
+  }
+
+  const combineMatch = expr.match(/^\[(?:System\.)?IO\.Path\]::Combine\s*\(([\s\S]+)\)$/i);
+  if (combineMatch?.[1]) {
+    const args = splitTopLevelDelimited(combineMatch[1], ",");
+    if (args.length === 0 || !args[0]) return undefined;
+    const parent = resolvePathExpr(args[0], localVars, depth + 1);
+    if (!parent) return undefined;
+    const children: string[] = [];
+    for (const arg of args.slice(1)) {
+      const child = resolveChildSegmentExpr(arg, localVars, depth + 1);
+      if (child === undefined) return undefined;
+      children.push(child);
+    }
+    return joinResolvedPath(parent, children);
+  }
+
+  if (/^(?:Join-Path|Get-Item|gi|Resolve-Path|rvpa|New-Item|ni)(?:\s|$)/i.test(expr)) {
+    const tokens = tokenizePowerShellArgs(expr);
+    const cmd = (tokens[0] ?? "").toLowerCase();
+
+    if (cmd === "join-path") {
+      let parentArg: string | undefined;
+      const childArgs: string[] = [];
+      for (let i = 1; i < tokens.length; i += 1) {
+        const tok = tokens[i] ?? "";
+        const lower = tok.toLowerCase();
+        if (lower === "-path") {
+          parentArg = tokens[i + 1];
+          i += 1;
+        } else if (lower === "-childpath" || lower === "-additionalchildpath") {
+          const next = tokens[i + 1];
+          if (next !== undefined) childArgs.push(next);
+          i += 1;
+        } else if (ITEM_CMD_SKIP_FLAGS.has(lower)) {
+          i += 1;
+        } else if (tok.startsWith("-")) {
+          // Ignore boolean switches such as -Resolve.
+        } else if (parentArg === undefined) {
+          parentArg = tok;
+        } else {
+          childArgs.push(tok);
+        }
+      }
+      if (!parentArg || childArgs.length === 0) return undefined;
+      const parent = resolvePathExpr(parentArg, localVars, depth + 1);
+      if (!parent) return undefined;
+      const resolvedChildren: string[] = [];
+      for (const childArg of childArgs) {
+        const child = resolveChildSegmentExpr(childArg, localVars, depth + 1);
+        if (child === undefined) return undefined;
+        resolvedChildren.push(child);
+      }
+      return joinResolvedPath(parent, resolvedChildren);
+    }
+
+    if (cmd === "get-item" || cmd === "gi" || cmd === "resolve-path" || cmd === "rvpa") {
+      let targetArg: string | undefined;
+      for (let i = 1; i < tokens.length; i += 1) {
+        const tok = tokens[i] ?? "";
+        const lower = tok.toLowerCase();
+        if (RM_PATH_FLAGS.has(lower)) {
+          targetArg = tokens[i + 1];
+          break;
+        }
+        if (ITEM_CMD_SKIP_FLAGS.has(lower)) {
+          i += 1;
+          continue;
+        }
+        if (tok.startsWith("-")) continue;
+        targetArg = tok;
+        break;
+      }
+      return targetArg ? resolvePathExpr(targetArg, localVars, depth + 1) : undefined;
+    }
+
+    if (cmd === "new-item" || cmd === "ni") {
+      let pathArg: string | undefined;
+      let nameArg: string | undefined;
+      for (let i = 1; i < tokens.length; i += 1) {
+        const tok = tokens[i] ?? "";
+        const lower = tok.toLowerCase();
+        if (RM_PATH_FLAGS.has(lower)) {
+          pathArg = tokens[i + 1];
+          i += 1;
+        } else if (lower === "-name" || lower === "-n") {
+          nameArg = tokens[i + 1];
+          i += 1;
+        } else if (ITEM_CMD_SKIP_FLAGS.has(lower)) {
+          i += 1;
+        } else if (tok.startsWith("-")) {
+          // Ignore switches such as -Force.
+        } else if (pathArg === undefined) {
+          pathArg = tok;
+        }
+      }
+      if (!pathArg) return undefined;
+      const base = resolvePathExpr(pathArg, localVars, depth + 1);
+      if (!base) return undefined;
+      if (nameArg !== undefined) {
+        const child = resolveChildSegmentExpr(nameArg, localVars, depth + 1);
+        return child !== undefined ? joinResolvedPath(base, [child]) : undefined;
+      }
+      return base;
+    }
+  }
+
+  const isSingleQuoted =
+    expr.startsWith("'") && expr.endsWith("'") && !expr.slice(1, -1).includes("'");
+  if (isSingleQuoted) {
+    const inner = expr.slice(1, -1).trim();
+    if (!inner || DYNAMIC_REF_RE.test(inner)) return undefined;
+    return hasDotDotSegment(inner) ? DOTDOT_SENTINEL : inner;
+  }
+
+  const isDoubleQuoted =
+    expr.startsWith('"') && expr.endsWith('"') && !expr.slice(1, -1).includes('"');
+  const isBareToken = /^\S+$/.test(expr);
+  if (isDoubleQuoted || isBareToken) {
+    const inner = isDoubleQuoted ? expr.slice(1, -1) : expr;
+    return expandDoubleQuotedPathExpr(inner, localVars, depth)?.trim() || undefined;
+  }
+
+  return undefined;
 }
 
 function trackLocalVarAssignment(segment: string, localVars: Map<string, string | null>): boolean {
@@ -556,10 +1000,10 @@ function trackLocalVarAssignment(segment: string, localVars: Map<string, string 
 
   let resolved: string | undefined;
   if (isSingleQuoted) {
-    resolved = rawVal.slice(1, -1).trim() || undefined;
-  } else if (isDoubleQuoted || isBareToken) {
-    const inner = isDoubleQuoted ? rawVal.slice(1, -1) : rawVal;
-    resolved = expandKnownPathVars(inner, localVars)?.trim() || undefined;
+    const inner = rawVal.slice(1, -1).trim();
+    resolved = inner ? (hasDotDotSegment(inner) ? DOTDOT_SENTINEL : inner) : undefined;
+  } else {
+    resolved = resolvePathExpr(rawVal, localVars)?.trim() || undefined;
   }
 
   for (const existing of [...localVars.keys()]) {
@@ -586,9 +1030,11 @@ function resolveTargetDir(
   const expanded = singleQuoted
     ? DYNAMIC_REF_RE.test(clean)
       ? undefined
-      : clean
-    : expandKnownPathVars(clean, localVars);
-  if (!expanded) return undefined;
+      : hasDotDotSegment(clean)
+        ? DOTDOT_SENTINEL
+        : clean
+    : resolvePathExpr(trimmed, localVars);
+  if (!expanded || expanded === DOTDOT_SENTINEL) return undefined;
   if (isAbsolute(expanded)) return { path: expanded, absolute: true };
   return base ? { path: resolve(base, expanded), absolute: false } : undefined;
 }
@@ -909,8 +1355,9 @@ export const DATABASE_RULES: ShellRule[] = [
   },
 ];
 
+const DOTNET_DIR_DELETE_RE = /\[(?:System\.)?IO\.Directory\]::Delete\s*\(/i;
 const RECURSIVE_DELETE_SEG_RE = re(
-  `(?:${CMD}\\brm\\b(?=${A_RM}\\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b)|${CMD}\\b(?:Remove-Item|ri|rmdir|del|erase|rd)\\b(?=${A_RM}\\s(?:-r(?:ecurse)?|\\/s)\\b))`,
+  `(?:${CMD}\\brm\\b(?=${A_RM}\\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b)|${CMD}\\b(?:Remove-Item|ri|rmdir|del|erase|rd)\\b(?=${A_RM}\\s(?:-r(?:ecurse)?|\\/s)\\b)|\\[(?:System\\.)?IO\\.Directory\\]::Delete\\s*\\()`,
 );
 const RM_SKIP_VALUE_FLAGS = new Set([
   "-erroraction",
@@ -933,6 +1380,11 @@ const RM_PATH_FLAGS = new Set(["-path", "-literalpath", "-lp"]);
 function normalizeRootForCompare(p: string): string {
   const abs = resolve(p);
   return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+
+function isDriveOrFsRoot(candidate: string): boolean {
+  const norm = normalizeRootForCompare(candidate);
+  return norm === "/" || /^[a-z]:\\?$/i.test(norm);
 }
 
 function isSameOrAncestorPath(candidate: string, protectedRoot: string): boolean {
@@ -986,6 +1438,115 @@ function splitSubBlocks(rawSegment: string): string[] {
   return blocks;
 }
 
+function unwrapNestedShellBody(segment: string): string | undefined {
+  const shellMatch = segment.match(
+    /^(?:pwsh|powershell|bash|sh|zsh|dash|ksh)(?:\.exe)?\b[^;&|]*?\s(?:-Command|-[a-zA-Z]*c|--command|--eval|-e)\s+("[\s\S]+"|'[\s\S]+')$/i,
+  );
+  if (shellMatch?.[1]) {
+    const body = shellMatch[1];
+    const inner = body.slice(1, -1);
+    return body.startsWith('"') ? inner.replace(/\\"/g, '"') : inner;
+  }
+  const cmdMatch = segment.match(/^cmd(?:\.exe)?\s+\/[ck]\s+([\s\S]+)$/i);
+  if (cmdMatch?.[1]) {
+    const body = cmdMatch[1].trim();
+    if (
+      (body.startsWith('"') && body.endsWith('"')) ||
+      (body.startsWith("'") && body.endsWith("'"))
+    ) {
+      return body.slice(1, -1);
+    }
+    return body;
+  }
+  return undefined;
+}
+
+function expandSegmentsWithNestedShells(command: string): string[] {
+  const out: string[] = [];
+  for (const rawSegment of splitShellSegments(command)) {
+    const inner = unwrapNestedShellBody(rawSegment.trim());
+    if (inner) {
+      for (const nestedSeg of splitShellSegments(inner)) {
+        out.push(...splitSubBlocks(nestedSeg));
+      }
+    } else {
+      out.push(...splitSubBlocks(rawSegment));
+    }
+  }
+  return out;
+}
+
+function extractDotnetDirectoryDeleteTargets(segment: string): string[] {
+  const targets: string[] = [];
+  const callRe = /\[(?:System\.)?IO\.Directory\]::Delete\s*\(/gi;
+  let match: RegExpExecArray | null = callRe.exec(segment);
+  while (match) {
+    let parenDepth = 1;
+    let quote: '"' | "'" | null = null;
+    let j = match.index + match[0].length;
+    const argStart = j;
+    while (j < segment.length && parenDepth > 0) {
+      const ch = segment[j] ?? "";
+      if (quote) {
+        if (ch === quote && segment[j - 1] !== "\\") quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "(") {
+        parenDepth += 1;
+      } else if (ch === ")") {
+        parenDepth -= 1;
+      }
+      j += 1;
+    }
+    if (parenDepth === 0) {
+      const argsText = segment.slice(argStart, j - 1);
+      const commaArgs = splitTopLevelDelimited(argsText, ",");
+      if (commaArgs[0]) targets.push(commaArgs[0]);
+    }
+    match = callRe.exec(segment);
+  }
+  return targets;
+}
+
+function targetHitsProtectedRoot(
+  rawTarget: string,
+  curDir: string | undefined,
+  localVars: LocalPathVars,
+  protectedRoots: readonly string[],
+): boolean {
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return false;
+
+  const singleQuoted =
+    trimmed.startsWith("'") && trimmed.endsWith("'") && !trimmed.slice(1, -1).includes("'");
+  let resolvedPath: string | undefined;
+  if (singleQuoted) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner || DYNAMIC_REF_RE.test(inner)) return false;
+    if (hasDotDotSegment(inner)) return true;
+    resolvedPath = inner;
+  } else {
+    const normalizedInput = process.platform === "win32" ? trimmed : trimmed.replace(/\\/g, "/");
+    resolvedPath = resolvePathExpr(normalizedInput, localVars);
+  }
+
+  if (!resolvedPath) return false;
+  if (resolvedPath === DOTDOT_SENTINEL || hasDotDotSegment(resolvedPath)) return true;
+
+  const stripped =
+    resolvedPath === "*" ? "." : resolvedPath.replace(/[\\/]+\*$/, "") || resolvedPath;
+  const candidate = isAbsolute(stripped)
+    ? stripped
+    : curDir
+      ? resolve(curDir, stripped)
+      : undefined;
+  if (!candidate) return false;
+
+  const candidatePath = process.platform === "win32" ? candidate : candidate.replace(/\\/g, "/");
+  if (isDriveOrFsRoot(candidatePath)) return true;
+  return protectedRoots.some((root) => isSameOrAncestorPath(candidatePath, root));
+}
+
 function recursiveDeleteTargetsProtectedRoot(p: CanonicalHookInput): boolean {
   if (!p.command) return false;
   const baseCwd = p.cwd || p.workspaceRoots?.[0];
@@ -1008,80 +1569,73 @@ function recursiveDeleteTargetsProtectedRoot(p: CanonicalHookInput): boolean {
   const currentFrame = (): DirFrame =>
     dirStack[dirStack.length - 1] ?? { dir: baseCwd, uncertain: false };
 
-  for (const rawSegment of splitShellSegments(normalized)) {
-    const subBlocks = splitSubBlocks(rawSegment);
+  for (const segment of expandSegmentsWithNestedShells(normalized)) {
+    if (trackLocalVarAssignment(segment, localVars)) continue;
 
-    for (const segment of subBlocks) {
-      if (trackLocalVarAssignment(segment, localVars)) continue;
-
-      if (/^(?:popd|Pop-Location)(?:\s|$)/i.test(segment)) {
-        if (dirStack.length > 1) dirStack.pop();
-        continue;
-      }
-      const pushMatch = segment.match(
-        /^(?:pushd|Push-Location)\s+(?:-(?:Path|LiteralPath)\s+)?("[^"]+"|'[^']+'|\S+)/i,
-      );
-      if (pushMatch?.[1]) {
-        const cur = currentFrame();
-        const resolved = resolveTargetDir(cur.dir, pushMatch[1], localVars);
-        dirStack.push(
-          resolved
-            ? { dir: resolved.path, uncertain: resolved.absolute ? false : cur.uncertain }
-            : { dir: baseCwd, uncertain: true },
-        );
-        continue;
-      }
-      const cdMatch = segment.match(
-        /^(?:cd(?:\s+\/d)?|chdir|Set-Location|sl)\s+(?:-(?:Path|LiteralPath)\s+)?("[^"]+"|'[^']+'|\S+)/i,
-      );
-      if (cdMatch?.[1]) {
-        const cur = currentFrame();
-        const resolved = resolveTargetDir(cur.dir, cdMatch[1], localVars);
-        dirStack[dirStack.length - 1] = resolved
-          ? { dir: resolved.path, uncertain: resolved.absolute ? false : cur.uncertain }
-          : { dir: baseCwd, uncertain: true };
-        continue;
-      }
-
-      if (!RECURSIVE_DELETE_SEG_RE.test(segment)) continue;
-      const tokens = tokenizeArgs(segment);
-      const verbIdx = tokens.findIndex((t) =>
-        /^(?:rm|Remove-Item|ri|rmdir|del|erase|rd)$/i.test(t),
-      );
-      if (verbIdx === -1) continue;
-
+    if (/^(?:popd|Pop-Location)(?:\s|$)/i.test(segment)) {
+      if (dirStack.length > 1) dirStack.pop();
+      continue;
+    }
+    const pushMatch = segment.match(
+      /^(?:pushd|Push-Location)\s+(?:-(?:Path|LiteralPath)\s+)?("[^"]+"|'[^']+'|\S+)/i,
+    );
+    if (pushMatch?.[1]) {
       const cur = currentFrame();
-      for (let i = verbIdx + 1; i < tokens.length; i += 1) {
-        const tok = tokens[i] ?? "";
-        if (tok === "#") break;
-        const lower = tok.toLowerCase();
-        if (RM_SKIP_VALUE_FLAGS.has(lower)) {
-          i += 1;
-          continue;
+      const resolved = resolveTargetDir(cur.dir, pushMatch[1], localVars);
+      dirStack.push(
+        resolved
+          ? { dir: resolved.path, uncertain: resolved.absolute ? false : cur.uncertain }
+          : { dir: baseCwd, uncertain: true },
+      );
+      continue;
+    }
+    const cdMatch = segment.match(
+      /^(?:cd(?:\s+\/d)?|chdir|Set-Location|sl)\s+(?:-(?:Path|LiteralPath)\s+)?("[^"]+"|'[^']+'|\S+)/i,
+    );
+    if (cdMatch?.[1]) {
+      const cur = currentFrame();
+      const resolved = resolveTargetDir(cur.dir, cdMatch[1], localVars);
+      dirStack[dirStack.length - 1] = resolved
+        ? { dir: resolved.path, uncertain: resolved.absolute ? false : cur.uncertain }
+        : { dir: baseCwd, uncertain: true };
+      continue;
+    }
+
+    if (!RECURSIVE_DELETE_SEG_RE.test(segment)) continue;
+    const cur = currentFrame();
+
+    if (DOTNET_DIR_DELETE_RE.test(segment)) {
+      for (const target of extractDotnetDirectoryDeleteTargets(segment)) {
+        if (targetHitsProtectedRoot(target, cur.dir, localVars, protectedRoots)) {
+          return true;
         }
-        let rawTarget: string | undefined;
-        if (RM_PATH_FLAGS.has(lower)) {
-          rawTarget = tokens[i + 1];
-          i += 1;
-        } else if (tok.startsWith("-") || /^\/[a-z]$/i.test(tok)) {
-          continue;
-        } else {
-          rawTarget = tok;
-        }
-        if (!rawTarget) continue;
-        const cleanRaw = unquoteArg(rawTarget).replace(/[\\/]+\*$/, "");
-        if (!cleanRaw) continue;
-        const normalizedRaw =
-          process.platform === "win32" ? cleanRaw : cleanRaw.replace(/\\/g, "/");
-        const quotedRaw =
-          rawTarget.startsWith("'") && rawTarget.endsWith("'")
-            ? `'${normalizedRaw}'`
-            : normalizedRaw;
-        const resolved = resolveTargetDir(cur.dir, quotedRaw, localVars);
-        if (!resolved) continue;
-        const candidatePath =
-          process.platform === "win32" ? resolved.path : resolved.path.replace(/\\/g, "/");
-        if (protectedRoots.some((root) => isSameOrAncestorPath(candidatePath, root))) {
+      }
+    }
+
+    const tokens = tokenizePowerShellArgs(segment);
+    const verbIdx = tokens.findIndex((t) => /^(?:rm|Remove-Item|ri|rmdir|del|erase|rd)$/i.test(t));
+    if (verbIdx === -1) continue;
+
+    for (let i = verbIdx + 1; i < tokens.length; i += 1) {
+      const tok = tokens[i] ?? "";
+      if (tok === "#") break;
+      const lower = tok.toLowerCase();
+      if (RM_SKIP_VALUE_FLAGS.has(lower)) {
+        i += 1;
+        continue;
+      }
+      let rawTarget: string | undefined;
+      if (RM_PATH_FLAGS.has(lower)) {
+        rawTarget = tokens[i + 1];
+        i += 1;
+      } else if (tok.startsWith("-") || /^\/[a-z]$/i.test(tok)) {
+        continue;
+      } else {
+        rawTarget = tok;
+      }
+      if (!rawTarget) continue;
+      for (const part of splitTopLevelDelimited(rawTarget, ",")) {
+        if (targetHitsProtectedRoot(part, cur.dir, localVars, protectedRoots)) {
           return true;
         }
       }
@@ -1103,7 +1657,7 @@ export const FILESYSTEM_RULES: ShellRule[] = [
     id: "ps-remove-tree",
     decision: "deny",
     re: re(
-      `${CMD}\\b(?:Remove-Item|ri|rm|rmdir|del|erase|rd)\\b(?=${A_RM}\\s(?:-r(?:ecurse)?|\\/s)\\b)${A_RM}\\s${WIN_TARGET}${END_BLOCK}`,
+      `(?:${CMD}\\b(?:Remove-Item|ri|rm|rmdir|del|erase|rd)\\b(?=${A_RM}\\s(?:-r(?:ecurse)?|\\/s)\\b)${A_RM_OUTER}(?<!\\b-(?:Include|Exclude|Filter))\\s${WIN_TARGET}${END_BLOCK}|\\[(?:System\\.)?IO\\.Directory\\]::Delete\\s*\\(\\s*${WIN_TARGET}\\s*(?:,|\\)))`,
     ),
     reason:
       "Recursive delete of a drive, home, OS temp root, current, parent, system or .git directory.",

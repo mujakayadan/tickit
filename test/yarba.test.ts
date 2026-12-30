@@ -18,6 +18,7 @@ import {
   type PortfolioSummaryContent,
   parsePortfolio,
   readTokenFromEnvFile,
+  regenerateResume,
   resolveYarbaEndpoint,
   saveResumePdf,
   updatePortfolio,
@@ -96,18 +97,20 @@ describe("yarba endpoint & status", () => {
   it("reports missing, env, and hot-reloaded file tokens without leaking raw token", async () => {
     await withTempOpsHome(async (home) => {
       const empty = await yarbaStatus({ OPS_HOME: home }, fetch, { probe: false });
-      assert.deepEqual(empty, {
-        ready: false,
-        source: null,
-        host: "api.yarba.app",
-        endpoint: "https://api.yarba.app/mcp",
-      });
+      assert.equal(empty.ready, false);
+      assert.equal(empty.source, null);
+      assert.equal(empty.host, "api.yarba.app");
+      assert.equal(empty.endpoint, "https://api.yarba.app/mcp");
+      assert.equal(empty.portfolioWriteReady, false);
+      assert.deepEqual(empty.missingScopes, ["profiles:write"]);
+      assert.match(empty.remediation ?? "", /YARBA_AGENT_TOKEN/);
 
       const blankEnv = await yarbaStatus({ OPS_HOME: home, YARBA_AGENT_TOKEN: "   " }, fetch, {
         probe: false,
       });
       assert.equal(blankEnv.ready, false);
       assert.equal(blankEnv.source, null);
+      assert.equal(blankEnv.portfolioWriteReady, false);
 
       const envStatus = await yarbaStatus(
         { OPS_HOME: home, YARBA_AGENT_TOKEN: `Bearer ${TOKEN}` },
@@ -119,6 +122,7 @@ describe("yarba endpoint & status", () => {
         source: "env",
         host: "api.yarba.app",
         endpoint: "https://api.yarba.app/mcp",
+        portfolioWriteReady: "unknown",
       });
       assert.equal(JSON.stringify(envStatus).includes(TOKEN), false);
 
@@ -131,39 +135,109 @@ describe("yarba endpoint & status", () => {
         source: "file",
         host: "api.yarba.app",
         endpoint: "https://api.yarba.app/mcp",
+        portfolioWriteReady: "unknown",
       });
       assert.equal(JSON.stringify(fileStatus).includes(TOKEN), false);
     });
   });
 
-  it("probes GET /mcp discovery when online and degrades cleanly when offline", async () => {
+  it("probes GET /mcp discovery and authenticated tools/list scope preflight, degrading cleanly when offline (RPT-0122)", async () => {
     await withTempOpsHome(async (home) => {
-      const online = await yarbaStatus(
+      const readOnlyOnline = await yarbaStatus(
         { OPS_HOME: home, YARBA_AGENT_TOKEN: TOKEN },
         async (input, init) => {
           assert.equal(String(input), "https://api.yarba.app/mcp");
-          assert.equal(init?.method, "GET");
+          if (init?.method === "GET") {
+            return jsonResponse(200, {
+              name: "yarba-mcp",
+              version: "1.0.0",
+              protocolVersion: "2025-03-26",
+              tools: [{ name: "get_portfolio" }, "update_portfolio", "list_resumes"],
+            });
+          }
+          assert.equal(init?.method, "POST");
+          const headers = new Headers(init?.headers);
+          assert.equal(headers.get("authorization"), `Bearer ${TOKEN}`);
+          const rpc = JSON.parse(String(init?.body)) as { method: string };
+          assert.equal(rpc.method, "tools/list");
           return jsonResponse(200, {
-            name: "yarba-mcp",
-            version: "1.0.0",
-            protocolVersion: "2025-03-26",
-            tools: [{ name: "get_portfolio" }, "list_resumes"],
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              tools: [{ name: "get_portfolio" }, { name: "list_resumes" }],
+            },
           });
         },
       );
-      assert.equal(online.ready, true);
-      assert.deepEqual(online.discovery, {
+      assert.equal(readOnlyOnline.ready, true);
+      assert.equal(readOnlyOnline.portfolioWriteReady, false);
+      assert.deepEqual(readOnlyOnline.scopes, ["profiles:read", "resumes:read"]);
+      assert.deepEqual(readOnlyOnline.missingScopes, ["profiles:write"]);
+      assert.match(readOnlyOnline.remediation ?? "", /profiles:write/);
+      assert.match(readOnlyOnline.remediation ?? "", /YARBA Settings/);
+      assert.equal(JSON.stringify(readOnlyOnline).includes(TOKEN), false);
+      assert.deepEqual(readOnlyOnline.discovery, {
         reachable: true,
         serverName: "yarba-mcp",
         version: "1.0.0",
         protocolVersion: "2025-03-26",
-        tools: ["get_portfolio", "list_resumes"],
+        tools: ["get_portfolio", "update_portfolio", "list_resumes"],
       });
+
+      const writableOnline = await yarbaStatus(
+        { OPS_HOME: home, YARBA_AGENT_TOKEN: TOKEN },
+        async (_input, init) => {
+          if (init?.method === "GET") {
+            return jsonResponse(200, {
+              name: "yarba-mcp",
+              version: "1.0.0",
+              protocolVersion: "2025-03-26",
+              tools: ["get_portfolio", "update_portfolio"],
+            });
+          }
+          return jsonResponse(200, {
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              tools: [{ name: "get_portfolio" }, { name: "update_portfolio" }],
+            },
+          });
+        },
+      );
+      assert.equal(writableOnline.portfolioWriteReady, true);
+      assert.deepEqual(writableOnline.scopes, ["profiles:read", "profiles:write"]);
+      assert.equal(writableOnline.missingScopes, undefined);
+      assert.equal(writableOnline.remediation, undefined);
+
+      const explicitScopesHeader = await yarbaStatus(
+        { OPS_HOME: home, YARBA_AGENT_TOKEN: TOKEN },
+        async (_input, init) => {
+          if (init?.method === "GET") {
+            return jsonResponse(200, {
+              name: "yarba-mcp",
+              version: "1.0.0",
+              protocolVersion: "2025-03-26",
+              tools: ["get_portfolio", "update_portfolio"],
+            });
+          }
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-yarba-scopes": "profiles:read, resumes:write",
+            },
+          });
+        },
+      );
+      assert.equal(explicitScopesHeader.portfolioWriteReady, false);
+      assert.deepEqual(explicitScopesHeader.scopes, ["profiles:read", "resumes:write"]);
+      assert.deepEqual(explicitScopesHeader.missingScopes, ["profiles:write"]);
 
       const offline = await yarbaStatus({ OPS_HOME: home }, async () => {
         throw new Error("ECONNREFUSED");
       });
       assert.equal(offline.ready, false);
+      assert.equal(offline.portfolioWriteReady, false);
       assert.deepEqual(offline.discovery, {
         reachable: false,
         serverName: null,
@@ -171,6 +245,15 @@ describe("yarba endpoint & status", () => {
         protocolVersion: null,
         tools: [],
       });
+
+      const tokenOffline = await yarbaStatus(
+        { OPS_HOME: home, YARBA_AGENT_TOKEN: TOKEN },
+        async () => {
+          throw new Error("ECONNREFUSED");
+        },
+      );
+      assert.equal(tokenOffline.ready, true);
+      assert.equal(tokenOffline.portfolioWriteReady, "unknown");
     });
   });
 });
@@ -625,7 +708,7 @@ describe("yarba resume PDF save", () => {
 });
 
 describe("yarba provider catalog", () => {
-  it("exposes 7 read tools and 4 write tools with matching tiers", () => {
+  it("exposes 7 read tools and 6 write tools with matching tiers", () => {
     const readTools = yarba.tools.filter((t) => t.tier === "read").map((t) => t.name);
     const writeTools = yarba.tools.filter((t) => t.tier === "write").map((t) => t.name);
     assert.deepEqual(readTools, [
@@ -640,6 +723,7 @@ describe("yarba provider catalog", () => {
     assert.deepEqual(writeTools, [
       "yarba_portfolio_update",
       "yarba_resume_create",
+      "yarba_resume_regenerate",
       "yarba_resume_fit_pages",
       "yarba_cover_letter_create",
       "yarba_resume_pdf_save",
@@ -780,9 +864,207 @@ describe("yarba provider catalog", () => {
           ),
         (err: Error) => {
           assert.match(err.message, /profiles:write/);
+          assert.match(err.message, /YARBA Settings -> Agent Tokens/);
+          assert.match(err.message, /yarba\.token/);
           assert.equal(err.message.includes(TOKEN), false);
           return true;
         },
+      );
+    });
+  });
+
+  it("regenerates resumes via MCP job polling + %PDF- verification and falls back cleanly to REST /api/v1/resumes/{id}/regenerate (RPT-0114)", async () => {
+    await withTempOpsHome(async (home) => {
+      const env = { OPS_HOME: home, YARBA_AGENT_TOKEN: TOKEN };
+      const mcpCalls: string[] = [];
+      let jobPolls = 0;
+
+      const mcpRes = await regenerateResume(
+        {
+          resumeId: RESUME_OID,
+          fitPages: 1,
+          idempotencyKey: "regen-key-01",
+        },
+        {
+          env,
+          pollIntervalMs: 1,
+          sleep: async () => {},
+          fetchImpl: async (_input, init) => {
+            const body = JSON.parse(String(init?.body)) as {
+              params: { name: string; arguments: Record<string, unknown> };
+            };
+            mcpCalls.push(body.params.name);
+            switch (body.params.name) {
+              case "regenerate_resume":
+                assert.deepEqual(body.params.arguments, {
+                  resume_id: RESUME_OID,
+                  generate_pdf: true,
+                  include_pdf_base64: false,
+                  idempotency_key: "regen-key-01",
+                });
+                return rpcToolResult({
+                  job_id: "job_regen_1",
+                  state: "queued",
+                  sequence: 1,
+                  message: "Queued",
+                });
+              case "get_resume_job":
+                jobPolls += 1;
+                return rpcToolResult({
+                  job_id: "job_regen_1",
+                  state: jobPolls === 1 ? "compiling" : "completed",
+                  sequence: jobPolls + 1,
+                  message: jobPolls === 1 ? "Compiling PDF" : "Completed",
+                  resume_id: RESUME_OID,
+                  pdf_url: "https://cdn.yarba.app/regenerated.pdf",
+                });
+              case "fit_resume_pages":
+                return rpcToolResult({
+                  resume_id: RESUME_OID,
+                  pages: 1,
+                  fitted: true,
+                });
+              case "get_resume_pdf":
+                return rpcToolResult({
+                  resume_id: RESUME_OID,
+                  pdf_url: "https://cdn.yarba.app/regenerated.pdf",
+                  filename: "ada-regenerated.pdf",
+                  size_bytes: SAMPLE_PDF_BYTES.length,
+                  pdf_base64: SAMPLE_PDF_B64,
+                });
+              default:
+                throw new Error(`Unexpected MCP tool ${body.params.name}`);
+            }
+          },
+        },
+      );
+
+      assert.deepEqual(mcpCalls, [
+        "regenerate_resume",
+        "get_resume_job",
+        "get_resume_job",
+        "fit_resume_pages",
+        "get_resume_pdf",
+      ]);
+      assert.deepEqual(mcpRes, {
+        resumeId: RESUME_OID,
+        jobId: "job_regen_1",
+        status: "completed",
+        transport: "mcp",
+        pdfReady: true,
+        pdfVerified: true,
+        pdfBytes: SAMPLE_PDF_BYTES.length,
+        pdfUrl: "https://cdn.yarba.app/regenerated.pdf",
+        filename: "ada-regenerated.pdf",
+        pageFit: {
+          resume_id: RESUME_OID,
+          pages: 1,
+          fitted: true,
+        },
+      });
+      assert.equal("pdf_base64" in mcpRes, false);
+
+      // REST fallback when MCP server reports unknown tool for regenerate_resume
+      const restRequests: Array<{ method: string; url: string; idempotency: string | null }> = [];
+      const restRes = await regenerateResume(
+        {
+          resumeId: RESUME_OID,
+          verifyPdf: true,
+          idempotencyKey: "rest-regen-02",
+        },
+        {
+          env,
+          pollIntervalMs: 1,
+          sleep: async () => {},
+          fetchImpl: async (input, init) => {
+            const url = String(input);
+            const method = init?.method ?? "GET";
+            const headers = new Headers(init?.headers);
+            assert.equal(headers.get("authorization"), `Bearer ${TOKEN}`);
+            restRequests.push({
+              method,
+              url,
+              idempotency: headers.get("idempotency-key"),
+            });
+            if (url === "https://api.yarba.app/mcp") {
+              return jsonResponse(200, {
+                jsonrpc: "2.0",
+                id: 1,
+                error: { code: -32601, message: "Unknown tool: regenerate_resume" },
+              });
+            }
+            if (
+              url ===
+              `https://api.yarba.app/api/v1/resumes/${RESUME_OID}/regenerate?generate_pdf=true`
+            ) {
+              return jsonResponse(202, {
+                job_id: "job_rest_1",
+                sequence: 1,
+                state: "queued",
+                message: "Queued",
+              });
+            }
+            if (url === "https://api.yarba.app/api/v1/jobs/job_rest_1") {
+              return jsonResponse(200, {
+                job_id: "job_rest_1",
+                sequence: 2,
+                state: "completed",
+                message: "Done",
+                resume_id: RESUME_OID,
+              });
+            }
+            if (url === `https://api.yarba.app/api/v1/resumes/${RESUME_OID}/pdf`) {
+              return jsonResponse(200, {
+                pdf_url: "https://cdn.yarba.app/rest.pdf",
+              });
+            }
+            if (url === `https://api.yarba.app/api/v1/resumes/${RESUME_OID}/pdf/download`) {
+              return new Response(SAMPLE_PDF_BYTES, {
+                status: 200,
+                headers: {
+                  "content-type": "application/pdf",
+                  "content-disposition": 'attachment; filename="rest-resume.pdf"',
+                },
+              });
+            }
+            throw new Error(`Unexpected URL ${method} ${url}`);
+          },
+        },
+      );
+
+      assert.equal(restRequests[1]?.idempotency, "rest-regen-02");
+      assert.deepEqual(restRes, {
+        resumeId: RESUME_OID,
+        jobId: "job_rest_1",
+        status: "completed",
+        transport: "rest",
+        pdfReady: true,
+        pdfVerified: true,
+        pdfBytes: SAMPLE_PDF_BYTES.length,
+        pdfUrl: "https://cdn.yarba.app/rest.pdf",
+        filename: "rest-resume.pdf",
+      });
+
+      // Rejects invalid PDF payload on verification
+      await assert.rejects(
+        () =>
+          regenerateResume(
+            { resumeId: RESUME_OID, verifyPdf: true },
+            {
+              env,
+              fetchImpl: async (_input, init) => {
+                const body = JSON.parse(String(init?.body)) as { params: { name: string } };
+                if (body.params.name === "regenerate_resume") {
+                  return rpcToolResult({ resume_id: RESUME_OID, status: "completed" });
+                }
+                return rpcToolResult({
+                  resume_id: RESUME_OID,
+                  pdf_base64: Buffer.from("not-a-pdf", "utf8").toString("base64"),
+                });
+              },
+            },
+          ),
+        /%PDF-/,
       );
     });
   });

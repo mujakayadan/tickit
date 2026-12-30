@@ -1926,6 +1926,76 @@
     }
   },
   {
+    "name": "allows Remove-Item -Recurse on GetTempPath staging subdir verified via Get-Item LinkType",
+    "event": "beforeShell",
+    "input": {
+      "command": "$dir = Join-Path ([IO.Path]::GetTempPath()) 'staging-lf-check'; $item = Get-Item -LiteralPath $dir -Force; if (-not $item.LinkType) { Remove-Item -LiteralPath $item.FullName -Recurse -Force }"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "allows Remove-Item -Recurse on New-Item temp subdir verified via Resolve-Path",
+    "event": "beforeShell",
+    "input": {
+      "command": "$dir = New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) 'staging-ci') -Force; $resolved = (Resolve-Path -LiteralPath $dir.FullName).Path; if (-not $dir.LinkType) { Remove-Item -LiteralPath $resolved -Recurse -Force }"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "allows inline Join-Path temp subdirectory cleanup",
+    "event": "beforeShell",
+    "input": {
+      "command": "Remove-Item -LiteralPath (Join-Path $env:TEMP 'staging-lf-check') -Recurse -Force"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "denies Remove-Item -Recurse on variable assigned [System.IO.Path]::GetTempPath()",
+    "event": "beforeShell",
+    "input": {
+      "command": "$root = [System.IO.Path]::GetTempPath(); Remove-Item -LiteralPath $root -Recurse -Force"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "denies Remove-Item -Recurse on wildcard under (Resolve-Path $env:TEMP).Path",
+    "event": "beforeShell",
+    "input": {
+      "command": "$root = (Resolve-Path $env:TEMP).Path; Remove-Item -Path \"$root\\*\" -Recurse -Force"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "denies Remove-Item -Recurse on Join-Path traversal escaping GetTempPath",
+    "event": "beforeShell",
+    "input": {
+      "command": "$dir = Join-Path ([IO.Path]::GetTempPath()) '..'; Remove-Item -LiteralPath $dir -Recurse -Force"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "denies [System.IO.Directory]::Delete on OS temp root",
+    "event": "beforeShell",
+    "input": {
+      "command": "[System.IO.Directory]::Delete([System.IO.Path]::GetTempPath(), $true)"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
     "name": "denies Remove-Item -Recurse on $env:TEMP root wildcard",
     "event": "beforeShell",
     "input": {
