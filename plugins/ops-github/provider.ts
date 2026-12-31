@@ -1,9 +1,18 @@
-import { execFile, spawn } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { execFile } from "node:child_process";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { TextDecoder } from "node:util";
-import { type ResolvedBinary, resolveBinary, tryParseJson } from "./lib/core/cli.ts";
-import { opsHome } from "./lib/core/config.ts";
+import {
+  type BwSecretItem,
+  extractBitwardenSecretField,
+  fetchBitwardenItemInMemory,
+  maskSecretsInText,
+  type ParsedBitwardenField,
+  parseBitwardenFieldSelector,
+  resolveBitwardenSessionToken,
+  validateBitwardenItemId,
+} from "./lib/core/blind-secrets.ts";
+import { resolveBinary, tryParseJson } from "./lib/core/cli.ts";
 import { checkPath } from "./lib/core/paths.ts";
 import { redact } from "./lib/core/redact.ts";
 import {
@@ -502,335 +511,7 @@ export function validateApiGetPath(rawPath: string): {
   return { cleanPath, decodedPath: current };
 }
 
-export type ParsedBitwardenField =
-  | { kind: "password" | "username" | "notes"; label: string }
-  | { kind: "custom"; fieldName: string; label: string };
-
-/** Parses a `bitwardenField` selector (`password`, `username`, `notes`, or `custom:<fieldName>`). */
-export function parseBitwardenFieldSelector(selector: string): ParsedBitwardenField {
-  if (selector === "password" || selector === "username" || selector === "notes") {
-    return { kind: selector, label: selector };
-  }
-  if (selector.startsWith("custom:")) {
-    const fieldName = selector.slice("custom:".length).trim();
-    if (!fieldName || hasSingleLineControlChars(fieldName)) {
-      throw new ToolError(
-        'Invalid bitwardenField: "custom:<fieldName>" requires a non-empty custom field name.',
-      );
-    }
-    return { kind: "custom", fieldName, label: `custom:${fieldName}` };
-  }
-  throw new ToolError(
-    'Invalid bitwardenField: must be "password", "username", "notes", or "custom:<fieldName>".',
-  );
-}
-
-export interface BwSecretItem {
-  id?: string | null;
-  notes?: string | null;
-  login?: {
-    username?: string | null;
-    password?: string | null;
-  } | null;
-  fields?: ReadonlyArray<{
-    name?: string | null;
-    value?: string | null;
-  }> | null;
-}
-
-const BITWARDEN_LOCKED_MESSAGE =
-  "Bitwarden vault is locked (no active session in ~/.ops/bitwarden.session or BW_SESSION). Run `ops bitwarden unlock` in your terminal (writes ~/.ops/bitwarden.session at mode 0600 and takes effect immediately with no restart), then retry.";
-
-function resolveOpsHomeForEnv(env: NodeJS.ProcessEnv): string {
-  if (env.OPS_HOME?.trim()) return env.OPS_HOME.trim();
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim();
-  if (home) return join(home, ".ops");
-  return opsHome();
-}
-
-function resolveBitwardenSessionToken(env: NodeJS.ProcessEnv = process.env): string {
-  const sessionPath = join(resolveOpsHomeForEnv(env), "bitwarden.session");
-  if (existsSync(sessionPath)) {
-    try {
-      const raw = readFileSync(sessionPath, "utf8").trim();
-      if (raw) return raw;
-    } catch {
-      // Fall back to BW_SESSION in env when session file is unreadable.
-    }
-  }
-  const fromEnv = env.BW_SESSION?.trim();
-  if (fromEnv) return fromEnv;
-  throw new ToolError(BITWARDEN_LOCKED_MESSAGE);
-}
-
-function unwrapShimTarget(shimPath: string): string | null {
-  try {
-    const text = readFileSync(shimPath, "utf8");
-    const anchored = text.match(/(?:%~dp0|%dp0%|\$basedir)[\\/]([^"'\s;%$]+?\.[cm]?[jt]s)\b/);
-    const loose = text.match(/node_modules[\\/][^"'\s$;]+?\.[cm]?[jt]s/);
-    const absolute = text.match(/["']((?:[A-Za-z]:[\\/]|\/)[^"'\r\n]+?\.[cm]?[jt]s)["']/);
-    for (const rel of [anchored?.[1], loose?.[0], absolute?.[1]]) {
-      if (!rel) continue;
-      const target = resolve(dirname(shimPath), rel);
-      if (existsSync(target)) return target;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function pathPresent(candidate: string): boolean {
-  try {
-    return !lstatSync(candidate).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function findBwInDirs(dirs: readonly string[], env: NodeJS.ProcessEnv): ResolvedBinary | undefined {
-  const isWin = process.platform === "win32";
-  const fileNames = isWin
-    ? [
-        ...(env.PATHEXT || process.env.PATHEXT || ".EXE;.CMD;.BAT")
-          .toLowerCase()
-          .split(";")
-          .filter(Boolean)
-          .map((ext) => `bw${ext}`),
-        "bw.ps1",
-      ]
-    : ["bw"];
-  for (const dir of dirs) {
-    if (!dir) continue;
-    for (const name of fileNames) {
-      const full = join(dir, name);
-      if (!pathPresent(full)) continue;
-      const lower = full.toLowerCase();
-      if (lower.endsWith(".cmd") || lower.endsWith(".bat") || lower.endsWith(".ps1")) {
-        const target = unwrapShimTarget(full);
-        if (target) return { command: process.execPath, prefixArgs: [target] };
-        continue;
-      }
-      return { command: full, prefixArgs: [] };
-    }
-  }
-  return undefined;
-}
-
-function windowsBitwardenDirs(env: NodeJS.ProcessEnv): string[] {
-  if (process.platform !== "win32") return [];
-  const dirs: string[] = [];
-  const localAppData = env.LOCALAPPDATA || process.env.LOCALAPPDATA;
-  if (localAppData) {
-    dirs.push(join(localAppData, "Microsoft", "WinGet", "Links"));
-    const packagesDir = join(localAppData, "Microsoft", "WinGet", "Packages");
-    if (existsSync(packagesDir)) {
-      try {
-        for (const entry of readdirSync(packagesDir)) {
-          if (entry.toLowerCase().startsWith("bitwarden.cli_")) {
-            dirs.push(join(packagesDir, entry));
-          }
-        }
-      } catch {
-        // Ignore unreadable WinGet package dir.
-      }
-    }
-    dirs.push(join(localAppData, "Programs", "Bitwarden CLI"));
-  }
-  const appData = env.APPDATA || process.env.APPDATA;
-  if (appData) dirs.push(join(appData, "npm"));
-  for (const pf of [
-    env.ProgramFiles || process.env.ProgramFiles,
-    env["ProgramFiles(x86)"] || process.env["ProgramFiles(x86)"],
-  ]) {
-    if (pf) dirs.push(join(pf, "Bitwarden CLI"));
-  }
-  return dirs;
-}
-
-function resolveBwBinary(env: NodeJS.ProcessEnv = process.env): ResolvedBinary {
-  const pathVal = env.PATH ?? env.Path ?? "";
-  const envDirs = [
-    join(resolveOpsHomeForEnv(env), "tools", "node_modules", ".bin"),
-    ...pathVal.split(delimiter).filter(Boolean),
-  ];
-  const fromEnv = findBwInDirs(envDirs, env);
-  if (fromEnv) return fromEnv;
-
-  if (env === process.env) {
-    try {
-      const resolved = resolveBinary("bw");
-      if (pathPresent(resolved.command)) return resolved;
-    } catch {
-      // Fall through to Windows AppData/WinGet directories.
-    }
-  }
-
-  const fromWin = findBwInDirs(windowsBitwardenDirs(env), env);
-  if (fromWin) return fromWin;
-
-  throw new ToolError(
-    'Required CLI "bw" (Bitwarden CLI) was not found. Run `ops setup ops-bitwarden` (or install `@bitwarden/cli` / `Bitwarden.CLI`) and unlock via `ops bitwarden unlock`.',
-  );
-}
-
-function fetchBitwardenItemInMemory(
-  itemId: string,
-  session: string,
-  env: NodeJS.ProcessEnv = process.env,
-  timeoutMs = 60_000,
-): Promise<BwSecretItem> {
-  const { command, prefixArgs } = resolveBwBinary(env);
-  return new Promise((resolvePromise, reject) => {
-    const child = spawn(command, [...prefixArgs, "--nointeraction", "get", "item", itemId], {
-      env: { ...env, NO_COLOR: "1", BW_SESSION: session },
-      shell: false,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let prompted = false;
-    let promptWindow = "";
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill();
-      } catch {
-        // Process already exited.
-      }
-    }, timeoutMs);
-
-    const onData = (chunk: Buffer, stream: "stdout" | "stderr") => {
-      const text = chunk.toString("utf8");
-      if (stream === "stdout") stdout += text;
-      else stderr += text;
-      if (!prompted && promptWindow.length < 4096) {
-        promptWindow = (promptWindow + text).slice(-2048);
-        if (/Master password:|Email address:/i.test(promptWindow)) {
-          prompted = true;
-          try {
-            child.kill();
-          } catch {
-            // Process already exited.
-          }
-        }
-      }
-    };
-
-    child.stdout.on("data", (d: Buffer) => onData(d, "stdout"));
-    child.stderr.on("data", (d: Buffer) => onData(d, "stderr"));
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(
-        new ToolError(
-          `Failed to execute Bitwarden CLI: ${redact(err instanceof Error ? err.message : String(err))}`,
-        ),
-      );
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (prompted) {
-        reject(new ToolError(BITWARDEN_LOCKED_MESSAGE));
-        return;
-      }
-      if (timedOut) {
-        reject(new ToolError(`Bitwarden CLI timed out after ${String(timeoutMs)}ms.`));
-        return;
-      }
-      if (code !== 0) {
-        const probe = `${stderr}\n${stdout}`;
-        if (/vault is locked|session key is invalid/i.test(probe)) {
-          reject(new ToolError(BITWARDEN_LOCKED_MESSAGE));
-          return;
-        }
-        if (/not logged in|unauthenticated/i.test(probe)) {
-          reject(
-            new ToolError(
-              "Bitwarden CLI is not logged in. Run `bw login` and `ops bitwarden unlock` in your terminal, then retry.",
-            ),
-          );
-          return;
-        }
-        if (/more than one result/i.test(probe)) {
-          reject(
-            new ToolError(
-              "Multiple Bitwarden items matched that identifier. Pass the exact item UUID from bitwarden_search_items.",
-            ),
-          );
-          return;
-        }
-        if (/not found/i.test(probe)) {
-          reject(new ToolError(`Bitwarden item "${itemId}" was not found.`));
-          return;
-        }
-        reject(
-          new ToolError(
-            `Bitwarden CLI failed to read item "${itemId}" (exit code ${String(code)}). Run \`ops bitwarden unlock\` in your terminal and verify the item UUID.`,
-          ),
-        );
-        return;
-      }
-      try {
-        const parsed = JSON.parse(stdout) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          reject(new ToolError("Bitwarden CLI did not return a valid item object."));
-          return;
-        }
-        resolvePromise(parsed as BwSecretItem);
-      } catch {
-        reject(new ToolError("Bitwarden CLI did not return valid JSON for the requested item."));
-      }
-    });
-    child.stdin.end();
-  });
-}
-
-function extractBitwardenSecretField(
-  item: BwSecretItem,
-  itemId: string,
-  field: ParsedBitwardenField,
-): string {
-  let raw: string | null | undefined;
-  switch (field.kind) {
-    case "password":
-      raw = item.login?.password;
-      break;
-    case "username":
-      raw = item.login?.username;
-      break;
-    case "notes":
-      raw = item.notes;
-      break;
-    case "custom": {
-      const match = (item.fields ?? []).find((f) => f?.name === field.fieldName);
-      if (!match) {
-        throw new ToolError(
-          `Custom field "${field.fieldName}" was not found on Bitwarden item "${itemId}".`,
-        );
-      }
-      raw = match.value;
-      break;
-    }
-    default: {
-      const unreachable: never = field;
-      throw new Error(`Unhandled Bitwarden field selector: ${String(unreachable)}`);
-    }
-  }
-  if (typeof raw !== "string" || raw.length === 0) {
-    throw new ToolError(
-      `Bitwarden item "${itemId}" has an empty or missing "${field.label}" value.`,
-    );
-  }
-  if (raw.indexOf("\u0000") !== -1) {
-    throw new ToolError(
-      `Bitwarden item "${itemId}" field "${field.label}" contains a NUL byte and cannot be set as a GitHub secret.`,
-    );
-  }
-  return raw;
-}
+export { type BwSecretItem, type ParsedBitwardenField, parseBitwardenFieldSelector };
 
 export interface SecretProvisionOptions {
   env?: NodeJS.ProcessEnv | undefined;
@@ -870,10 +551,7 @@ export async function provisionSecretFromBitwarden(
       `Invalid secretName "${input.secretName}": GitHub reserves the GITHUB_ prefix for built-in secrets.`,
     );
   }
-  const itemId = notFlag(input.bitwardenItemId.trim(), "bitwardenItemId");
-  if (!itemId || hasControlChars(itemId)) {
-    throw new ToolError("Invalid bitwardenItemId.");
-  }
+  const itemId = validateBitwardenItemId(input.bitwardenItemId);
   const parsedField = parseBitwardenFieldSelector(input.bitwardenField);
   const expectedConfirm = repoSecretConfirmFor(input.repo, input.secretName);
   if (input.confirm !== expectedConfirm) {
@@ -895,12 +573,7 @@ export async function provisionSecretFromBitwarden(
       parse: "text",
     });
   } catch (err) {
-    let safeMessage = errorMessage(err).split(secretValue).join("[REDACTED]");
-    const trimmed = secretValue.trim();
-    if (trimmed.length > 0 && trimmed !== secretValue) {
-      safeMessage = safeMessage.split(trimmed).join("[REDACTED]");
-    }
-    throw new ToolError(redact(safeMessage));
+    throw new ToolError(maskSecretsInText(errorMessage(err), [secretValue]));
   }
 
   return {
@@ -916,6 +589,7 @@ export async function provisionSecretFromBitwarden(
 interface CheckRun {
   name: string;
   bucket: string;
+  state?: string | undefined;
 }
 
 /** Refuses to merge unless every check passed: the free-plan substitute for required checks. */
@@ -931,6 +605,372 @@ export function assertChecksGreen(checks: CheckRun[]): void {
       `Checks are not green: ${notGreen.map((c) => `${c.name} (${c.bucket})`).join(", ")}.`,
     );
   }
+}
+
+export interface StatusRollupNode {
+  __typename?: string | undefined;
+  name?: string | undefined;
+  context?: string | undefined;
+  status?: string | undefined;
+  state?: string | undefined;
+  conclusion?: string | null | undefined;
+}
+
+/** Extract pending, failing, and passing check names from a `statusCheckRollup` array. */
+export function classifyStatusRollup(rollup: unknown): {
+  passing: string[];
+  pending: string[];
+  failing: string[];
+} {
+  const passing = new Set<string>();
+  const pending = new Set<string>();
+  const failing = new Set<string>();
+  if (!Array.isArray(rollup)) return { passing: [], pending: [], failing: [] };
+
+  for (const raw of rollup) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as StatusRollupNode;
+    const label = (item.name ?? item.context ?? "").trim();
+    if (!label) continue;
+
+    if (item.__typename === "StatusContext" || (item.context && !item.status)) {
+      const st = (item.state ?? "").toUpperCase();
+      if (st === "SUCCESS") passing.add(label);
+      else if (st === "FAILURE" || st === "ERROR") failing.add(label);
+      else pending.add(label);
+      continue;
+    }
+
+    const status = (item.status ?? "").toUpperCase();
+    const conclusion = (item.conclusion ?? "").toUpperCase();
+    if (status && status !== "COMPLETED") {
+      pending.add(label);
+    } else if (conclusion === "SUCCESS" || conclusion === "SKIPPED" || conclusion === "NEUTRAL") {
+      passing.add(label);
+    } else if (conclusion) {
+      failing.add(label);
+    } else {
+      pending.add(label);
+    }
+  }
+
+  return {
+    passing: [...passing],
+    pending: [...pending],
+    failing: [...failing],
+  };
+}
+
+function isBranchPolicyMergeError(err: unknown): boolean {
+  return /base branch policy prohibits the merge|is not mergeable|protected branch hook declined|required status check|approving review/i.test(
+    errorMessage(err),
+  );
+}
+
+interface BranchRuleRecord {
+  type?: string | undefined;
+  parameters?: Record<string, unknown> | undefined;
+}
+
+interface ClassicBranchProtection {
+  required_status_checks?:
+    | {
+        strict?: boolean | undefined;
+        contexts?: string[] | undefined;
+        checks?: Array<{ context?: string | undefined }> | undefined;
+      }
+    | null
+    | undefined;
+  required_pull_request_reviews?:
+    | {
+        required_approving_review_count?: number | undefined;
+        require_code_owner_reviews?: boolean | undefined;
+      }
+    | null
+    | undefined;
+  required_conversation_resolution?: { enabled?: boolean | undefined } | null | undefined;
+}
+
+export interface PendingMergeResult {
+  merged: false;
+  pending: true;
+  repo: string;
+  number: number;
+  mergeable: string | null;
+  mergeStateStatus: string | null;
+  reviewDecision: string | null;
+  pendingChecks: string[];
+  missingRequiredChecks?: string[];
+  watchCommand: string;
+  message: string;
+}
+
+function extractBranchPolicyRequirements(
+  rules: unknown,
+  protection: ClassicBranchProtection | undefined,
+): {
+  requiredChecks: string[];
+  strictStatusChecks: boolean;
+  requiredApprovals: number;
+  requiresCodeOwners: boolean;
+  requiresThreadResolution: boolean;
+} {
+  const requiredChecks = new Set<string>();
+  let strictStatusChecks = Boolean(protection?.required_status_checks?.strict);
+  let requiredApprovals =
+    protection?.required_pull_request_reviews?.required_approving_review_count ?? 0;
+  let requiresCodeOwners = Boolean(
+    protection?.required_pull_request_reviews?.require_code_owner_reviews,
+  );
+  let requiresThreadResolution = Boolean(protection?.required_conversation_resolution?.enabled);
+
+  for (const ctx of protection?.required_status_checks?.contexts ?? []) {
+    if (typeof ctx === "string" && ctx.trim()) requiredChecks.add(ctx.trim());
+  }
+  for (const chk of protection?.required_status_checks?.checks ?? []) {
+    if (typeof chk?.context === "string" && chk.context.trim()) {
+      requiredChecks.add(chk.context.trim());
+    }
+  }
+
+  if (Array.isArray(rules)) {
+    for (const raw of rules) {
+      if (!raw || typeof raw !== "object") continue;
+      const rule = raw as BranchRuleRecord;
+      const params = rule.parameters ?? {};
+      if (rule.type === "required_status_checks") {
+        if (params.strict_required_status_checks_policy === true) {
+          strictStatusChecks = true;
+        }
+        const list = params.required_status_checks;
+        if (Array.isArray(list)) {
+          for (const entry of list) {
+            if (
+              entry &&
+              typeof entry === "object" &&
+              typeof (entry as { context?: unknown }).context === "string"
+            ) {
+              const c = ((entry as { context: string }).context ?? "").trim();
+              if (c) requiredChecks.add(c);
+            }
+          }
+        }
+      } else if (rule.type === "pull_request") {
+        const count = params.required_approving_review_count;
+        if (typeof count === "number" && count > requiredApprovals) {
+          requiredApprovals = count;
+        }
+        if (params.require_code_owner_review === true) requiresCodeOwners = true;
+        if (params.required_review_thread_resolution === true) {
+          requiresThreadResolution = true;
+        }
+      }
+    }
+  }
+
+  return {
+    requiredChecks: [...requiredChecks],
+    strictStatusChecks,
+    requiredApprovals,
+    requiresCodeOwners,
+    requiresThreadResolution,
+  };
+}
+
+/**
+ * Re-inspect PR merge state, check runs, branch rulesets/protection, and review threads after
+ * `gh pr merge` fails with a branch-policy error. Returns a structured pending object with
+ * `watchCommand` when ready-for-review checks or mergeability evaluation are still in flight,
+ * or throws an enriched `ToolError` naming every unmet branch policy requirement.
+ */
+export async function inspectBranchPolicyBlock(
+  cli: Cli,
+  repoSlug: string,
+  prNumber: number,
+  baseBranch: string,
+  fallbackState: {
+    reviewDecision?: string | undefined;
+    mergeable?: string | undefined;
+    mergeStateStatus?: string | undefined;
+  },
+  originalError: unknown,
+): Promise<PendingMergeResult> {
+  const n = String(prNumber);
+  const encodedBase = encodeBranchPath(baseBranch);
+  const [repoOwner, repoName] = splitRepo(repoSlug);
+
+  const threadsQuery = `
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          reviewThreads(first: 100) {
+            nodes { isResolved }
+          }
+        }
+      }
+    }
+  `;
+
+  const [freshPr, freshRawChecks, rulesRes, protectionRes, threadsRes] = await Promise.all([
+    cli<{
+      reviewDecision?: string;
+      mergeable?: string;
+      mergeStateStatus?: string;
+      statusCheckRollup?: unknown;
+    }>(
+      [
+        "pr",
+        "view",
+        n,
+        "-R",
+        repoSlug,
+        "--json",
+        "reviewDecision,mergeable,mergeStateStatus,statusCheckRollup",
+      ],
+      { parse: "json" },
+    ).catch(() => undefined),
+    cli(["pr", "checks", n, "-R", repoSlug, "--json", "name,state,bucket"], {
+      okCodes: [0, 1, 8],
+      parse: "text",
+    }).catch(() => "[]"),
+    cli<unknown>(["api", `repos/${repoSlug}/rules/branches/${encodedBase}`], {
+      parse: "json",
+    }).catch(() => undefined),
+    cli<ClassicBranchProtection>(["api", `repos/${repoSlug}/branches/${encodedBase}/protection`], {
+      parse: "json",
+    }).catch(() => undefined),
+    runGraphql<{
+      repository?: {
+        pullRequest?: {
+          reviewThreads?: { nodes?: Array<{ isResolved?: boolean } | null> };
+        } | null;
+      } | null;
+    }>(cli, threadsQuery, {
+      owner: repoOwner,
+      name: repoName,
+      number: prNumber,
+    }).catch(() => undefined),
+  ]);
+
+  const mergeable = (freshPr?.mergeable ?? fallbackState.mergeable ?? "").toUpperCase() || null;
+  const mergeStateStatus =
+    (freshPr?.mergeStateStatus ?? fallbackState.mergeStateStatus ?? "").toUpperCase() || null;
+  const reviewDecision =
+    (freshPr?.reviewDecision ?? fallbackState.reviewDecision ?? "").toUpperCase() || null;
+
+  const parsedChecks: CheckRun[] =
+    typeof freshRawChecks === "string" && freshRawChecks.trim().startsWith("[")
+      ? (JSON.parse(freshRawChecks) as CheckRun[])
+      : [];
+  const rollup = classifyStatusRollup(freshPr?.statusCheckRollup);
+
+  const passingSet = new Set<string>(rollup.passing);
+  const pendingSet = new Set<string>(rollup.pending);
+  const failingSet = new Set<string>(rollup.failing);
+
+  for (const chk of parsedChecks) {
+    const name = chk.name?.trim();
+    if (!name) continue;
+    if (chk.bucket === "pass" || chk.bucket === "skipping") {
+      passingSet.add(name);
+      pendingSet.delete(name);
+      failingSet.delete(name);
+    } else if (chk.bucket === "fail" || chk.bucket === "cancel") {
+      failingSet.add(name);
+      pendingSet.delete(name);
+    } else {
+      pendingSet.add(name);
+    }
+  }
+
+  const policy = extractBranchPolicyRequirements(rulesRes, protectionRes);
+  const missingRequiredChecks = policy.requiredChecks.filter(
+    (req) => !passingSet.has(req) && !pendingSet.has(req) && !failingSet.has(req),
+  );
+
+  const threadNodes = threadsRes?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+  const unresolvedThreads = threadNodes.filter((t) => t && t.isResolved === false).length;
+  const pendingChecks = [...pendingSet];
+  const failingChecks = [...failingSet];
+  const watchCommand = `ops github pr-wait ${repoSlug}#${n}`;
+
+  const hasHardBlock =
+    failingChecks.length > 0 ||
+    reviewDecision === "REVIEW_REQUIRED" ||
+    reviewDecision === "CHANGES_REQUESTED" ||
+    mergeStateStatus === "DIRTY" ||
+    mergeable === "CONFLICTING" ||
+    mergeStateStatus === "BEHIND" ||
+    (unresolvedThreads > 0 && policy.requiresThreadResolution);
+
+  if (!hasHardBlock && (pendingChecks.length > 0 || mergeable === "UNKNOWN")) {
+    return {
+      merged: false,
+      pending: true,
+      repo: repoSlug,
+      number: prNumber,
+      mergeable,
+      mergeStateStatus,
+      reviewDecision,
+      pendingChecks,
+      ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
+      watchCommand,
+      message:
+        pendingChecks.length > 0
+          ? `Checks are still pending on ${repoSlug}#${n} (${pendingChecks.join(", ")}). Run \`${watchCommand}\` and merge once green.`
+          : `GitHub is still computing mergeability or queuing ready-for-review checks on ${repoSlug}#${n} (mergeable=UNKNOWN, mergeStateStatus=${mergeStateStatus ?? "UNKNOWN"}). Run \`${watchCommand}\` and retry github_pr_merge.`,
+    };
+  }
+
+  const reasons: string[] = [];
+  if (reviewDecision === "REVIEW_REQUIRED") {
+    const countNote =
+      policy.requiredApprovals > 0
+        ? ` (requires ${policy.requiredApprovals} approving review(s)${policy.requiresCodeOwners ? ", including code owners" : ""})`
+        : policy.requiresCodeOwners
+          ? " (code owner review required)"
+          : "";
+    reasons.push(`approving review required${countNote}`);
+  } else if (reviewDecision === "CHANGES_REQUESTED") {
+    reasons.push("changes requested by reviewer");
+  }
+  if (failingChecks.length > 0) {
+    reasons.push(`failing status checks: ${failingChecks.join(", ")}`);
+  }
+  if (pendingChecks.length > 0) {
+    reasons.push(
+      `pending status checks: ${pendingChecks.join(", ")} (wait via \`${watchCommand}\`)`,
+    );
+  }
+  if (missingRequiredChecks.length > 0) {
+    reasons.push(
+      `missing required status checks for "${baseBranch}": ${missingRequiredChecks.join(", ")}`,
+    );
+  }
+  if (unresolvedThreads > 0) {
+    reasons.push(
+      `${unresolvedThreads} unresolved review thread(s)${policy.requiresThreadResolution ? " (conversation resolution required)" : ""}`,
+    );
+  }
+  if (mergeStateStatus === "BEHIND") {
+    reasons.push(
+      `head branch is behind "${baseBranch}"${policy.strictStatusChecks ? " (strict up-to-date status checks required)" : ""}`,
+    );
+  }
+  if (mergeStateStatus === "DIRTY" || mergeable === "CONFLICTING") {
+    reasons.push(`pull request has merge conflicts with "${baseBranch}"`);
+  }
+
+  const stateSummary = `mergeStateStatus=${mergeStateStatus ?? "UNKNOWN"}, mergeable=${mergeable ?? "UNKNOWN"}, reviewDecision=${reviewDecision ?? "NONE"}`;
+  if (reasons.length > 0) {
+    throw new ToolError(
+      `Pull request ${repoSlug}#${n} cannot be merged into "${baseBranch}" (${stateSummary}): ${reasons.join("; ")}.`,
+    );
+  }
+
+  throw new ToolError(
+    `Pull request ${repoSlug}#${n} is blocked by base branch policy on "${baseBranch}" (${stateSummary}). ${redact(errorMessage(originalError))}`,
+  );
 }
 
 export interface PromoteCommit {
@@ -980,6 +1020,7 @@ interface RestOpenPullRequest {
   html_url?: string | undefined;
   url?: string | undefined;
   body?: string | null | undefined;
+  draft?: boolean | undefined;
 }
 
 async function queryOpenPrByHeadBase(
@@ -987,7 +1028,7 @@ async function queryOpenPrByHeadBase(
   repoSlug: string,
   head: string,
   base: string,
-): Promise<{ number: number; url: string; body: string } | undefined> {
+): Promise<{ number: number; url: string; body: string; draft: boolean } | undefined> {
   const repoOwner = repoSlug.split("/")[0] ?? "";
   const headFilter = head.includes(":")
     ? head
@@ -1005,6 +1046,7 @@ async function queryOpenPrByHeadBase(
     number: first.number,
     url,
     body: first.body ?? "",
+    draft: Boolean(first.draft),
   };
 }
 
@@ -3053,12 +3095,13 @@ const tools = [
     ),
     scope: ownerScope,
     summarize: (a) =>
-      `${a.repo}: ${a.head} → ${a.base ?? "(default)"} "${a.title}"${a.draft ? " [draft]" : ""}`,
+      `${a.repo}: ${a.head} → ${a.base ?? "(default)"} "${a.title}"${(a.draft ?? true) ? " [draft]" : ""}`,
     run: async (a, { cli }) => {
+      const draft = a.draft ?? true;
       const args = ["pr", "create", "-R", a.repo, `--title=${a.title}`, `--body=${a.body}`];
       args.push(`--head=${a.head}`);
       if (a.base) args.push(`--base=${a.base}`);
-      if (a.draft) args.push("--draft");
+      if (draft) args.push("--draft");
       let url: string;
       try {
         url = (await cli(args, { parse: "text" })).trim();
@@ -3086,6 +3129,7 @@ const tools = [
             url: existing.url,
             repo: a.repo,
             number: existing.number,
+            draft: existing.draft,
             alreadyExists: true,
             ...(updated ? { updated: true } : {}),
             watchCommand: `ops github pr-wait ${a.repo}#${String(existing.number)}`,
@@ -3097,6 +3141,7 @@ const tools = [
             url: parsedFromErr.url,
             repo: a.repo,
             number: parsedFromErr.number,
+            draft,
             alreadyExists: true,
             watchCommand: `ops github pr-wait ${a.repo}#${String(parsedFromErr.number)}`,
           };
@@ -3104,12 +3149,13 @@ const tools = [
         throw err;
       }
       const numMatch = /\/pull\/([0-9]+)$/.exec(url);
-      if (!numMatch?.[1]) return { url, repo: a.repo };
+      if (!numMatch?.[1]) return { url, repo: a.repo, draft };
       const prNumber = Number(numMatch[1]);
       return {
         url,
         repo: a.repo,
         number: prNumber,
+        draft,
         watchCommand: `ops github pr-wait ${a.repo}#${prNumber}`,
       };
     },
@@ -3170,9 +3216,26 @@ const tools = [
         const args = ["pr", "ready", n, "-R", a.repo, ...(a.draft ? ["--undo"] : [])];
         await cli(args, { parse: "text" });
       }
-      return cli<JsonObject>(["pr", "view", n, "-R", a.repo, "--json", PR_FIELDS], {
+      const viewFields =
+        a.draft === false ? `${PR_FIELDS},mergeable,mergeStateStatus,statusCheckRollup` : PR_FIELDS;
+      const viewed = await cli<JsonObject>(["pr", "view", n, "-R", a.repo, "--json", viewFields], {
         parse: "json",
       });
+      if (a.draft === false && viewed && typeof viewed === "object") {
+        const rollup = classifyStatusRollup(viewed.statusCheckRollup);
+        const mergeable =
+          typeof viewed.mergeable === "string" ? viewed.mergeable.toUpperCase() : "";
+        const mergeState =
+          typeof viewed.mergeStateStatus === "string" ? viewed.mergeStateStatus.toUpperCase() : "";
+        if (rollup.pending.length > 0 || mergeable === "UNKNOWN" || mergeState === "BLOCKED") {
+          return {
+            ...viewed,
+            ...(rollup.pending.length > 0 ? { pendingChecks: rollup.pending } : {}),
+            watchCommand: `ops github pr-wait ${a.repo}#${n}`,
+          };
+        }
+      }
+      return viewed;
     },
   }),
   tool({
@@ -3607,6 +3670,8 @@ const tools = [
         isDraft: boolean;
         state: string;
         reviewDecision: string;
+        mergeable?: string;
+        mergeStateStatus?: string;
       }>(
         [
           "pr",
@@ -3615,7 +3680,7 @@ const tools = [
           "-R",
           a.repo,
           "--json",
-          "baseRefName,headRefName,headRefOid,isDraft,state,reviewDecision",
+          "baseRefName,headRefName,headRefOid,isDraft,state,reviewDecision,mergeable,mergeStateStatus",
         ],
         { parse: "json" },
       );
@@ -3642,11 +3707,62 @@ const tools = [
         okCodes: [0, 1, 8],
         parse: "text",
       });
-      assertChecksGreen(raw.trim().startsWith("[") ? (JSON.parse(raw) as CheckRun[]) : []);
+      const checks = raw.trim().startsWith("[") ? (JSON.parse(raw) as CheckRun[]) : [];
+      if (!checks.length) {
+        assertChecksGreen(checks);
+      }
+      const failingChecks = checks.filter((c) => c.bucket === "fail" || c.bucket === "cancel");
+      if (failingChecks.length > 0) {
+        assertChecksGreen(checks);
+      }
+      const pendingChecks = checks
+        .filter((c) => c.bucket !== "pass" && c.bucket !== "skipping")
+        .map((c) => c.name);
+      if (
+        pendingChecks.length > 0 &&
+        pr.reviewDecision !== "REVIEW_REQUIRED" &&
+        (pr.mergeStateStatus ?? "").toUpperCase() !== "DIRTY" &&
+        (pr.mergeable ?? "").toUpperCase() !== "CONFLICTING" &&
+        (pr.mergeStateStatus ?? "").toUpperCase() !== "BEHIND"
+      ) {
+        const watchCommand = `ops github pr-wait ${a.repo}#${n}`;
+        return {
+          merged: false,
+          pending: true,
+          repo: a.repo,
+          number: a.number,
+          mergeable: pr.mergeable ?? null,
+          mergeStateStatus: pr.mergeStateStatus ?? null,
+          reviewDecision: pr.reviewDecision || null,
+          pendingChecks,
+          watchCommand,
+          message: `Checks are still pending on ${a.repo}#${n} (${pendingChecks.join(", ")}). Run \`${watchCommand}\` and merge once green.`,
+        };
+      }
+      assertChecksGreen(checks);
       const args = ["pr", "merge", n, "-R", a.repo, `--${method}`];
       args.push("--match-head-commit", pr.headRefOid);
       if (a.deleteBranch && !isEnvBranch(pr.headRefName)) args.push("--delete-branch");
-      const merged = await cli(args, { parse: "text" });
+      let merged: string;
+      try {
+        merged = await cli(args, { parse: "text" });
+      } catch (err) {
+        if (isBranchPolicyMergeError(err)) {
+          return await inspectBranchPolicyBlock(
+            cli,
+            a.repo,
+            a.number,
+            pr.baseRefName,
+            {
+              reviewDecision: pr.reviewDecision,
+              mergeable: pr.mergeable,
+              mergeStateStatus: pr.mergeStateStatus,
+            },
+            err,
+          );
+        }
+        throw err;
+      }
       if (pr.baseRefName !== "dev") return merged;
       try {
         const promotePr = await ensurePromotePr(cli, a.repo);

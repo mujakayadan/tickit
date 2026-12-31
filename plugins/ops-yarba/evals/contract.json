@@ -2,6 +2,8 @@
   { "name": "resume list rejects limit below 1", "server": "read", "tool": "yarba_resume_list", "arguments": { "limit": 0 }, "expectError": "must be >= 1" },
   { "name": "portfolio rejects empty section filter", "server": "read", "tool": "yarba_portfolio", "arguments": { "section": "" }, "expectError": "too short" },
   { "name": "portfolio rejects empty sections array", "server": "read", "tool": "yarba_portfolio", "arguments": { "sections": [] }, "expectError": "needs at least 1" },
+  { "name": "portfolio rejects negative offset", "server": "read", "tool": "yarba_portfolio", "arguments": { "offset": -1 }, "expectError": "must be >= 0" },
+  { "name": "portfolio rejects maxSections above 40", "server": "read", "tool": "yarba_portfolio", "arguments": { "maxSections": 41 }, "expectError": "must be <= 40" },
   { "name": "portfolio rejects unknown arguments", "server": "read", "tool": "yarba_portfolio", "arguments": { "extra": true }, "expectError": "is not allowed" },
   { "name": "resume list rejects limit above 50", "server": "read", "tool": "yarba_resume_list", "arguments": { "limit": 51 }, "expectError": "must be <= 50" },
   { "name": "resume list rejects empty searchTerm", "server": "read", "tool": "yarba_resume_list", "arguments": { "searchTerm": "" }, "expectError": "too short" },

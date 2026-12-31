@@ -30,8 +30,8 @@ Use `memory_query` for structured lookups: combine FTS5 `text`, `type`, `scope`,
 ## Record
 
 Remember what a later conversation would otherwise have to rediscover or ask:
-- lasting facts, preferences, traits, and mental models about the user (scope `user`), such as preferred names, mailing addresses, communication style, autonomy/workflow preferences, engineering trade-offs, and recurring values explicitly shown or stated for future sessions (never invent speculative psychology);
-- lasting user preferences (scope `user`) that go beyond the profile's expertise level, which `control_profile_set` (ops-control) stores;
+- lasting facts, preferences, traits, and mental models about the user (scope `user`), such as preferred names, mailing addresses, how the agent should communicate *to* the user, autonomy/workflow preferences, engineering trade-offs, and recurring values explicitly shown or stated for future sessions (never invent speculative psychology);
+- lasting user preferences (scope `user`) that go beyond the profile's expertise level, which `control_profile_set` (ops-control) stores — while routing expressive authorship rules about how to write *as / on behalf of* the user (phrasing, cadence, register greetings/sign-offs, banned clichés, and writing samples) to `ops-persona` (`persona_style_set` / `persona_style_enroll`) rather than duplicating them across memory nodes;
 - decisions with their reason (`decision`), linked to the components they shape;
 - conventions the code doesn't show (`convention`), such as the release flow or naming rules;
 - components and services (`component`) with their owners, repositories and dependencies;

@@ -9,11 +9,13 @@
 | `ops status` | Checkout, branch, active host harness and compiled bundles, read hub status, plugin versions, and review settings |
 | `ops setup [--optional] [--yes] [--dry-run] [plugin...]` | Installs missing provider CLIs (`pnpm` tools in `~/.ops/tools`; OS packages via `winget` or `brew`) |
 | `ops doctor --investigation control\|github [--json]` | Check a single selected read route through the running hub. Verify authenticated tool discovery followed by control_status or github_whoami. Reports include a run identifier, elapsed time, attempt stages and a remedy on failure. Identity data is omitted. |
-| `ops doctor [--dir <compiled-dir>] [--json]` | Checks Node `>= 24`, `litemcp`, `OPS_MCP_TOKEN`, read hub `/health`, optional compiled bundle, config, and sign-in per tier |
+| `ops doctor [--dir <compiled-dir>] [--json]` | Checks Node `>= 24`, `litemcp`, `OPS_MCP_TOKEN`, read hub `/health`, linked-worktree `pre-commit` / `GIT_CONFIG_COUNT` environment health, optional compiled bundle, config, and sign-in per tier |
 | `ops serve [--background\|--stop\|--restart]` | Starts, checks, or stops `litemcp serve --config <suite> --token-env OPS_MCP_TOKEN --token-file ~/.ops/serve.token` |
-| `ops worktree add\|list\|remove ...` | Manages linked worktrees under `$OPS_WORKTREE_ROOT` (or OS temp directory) |
-| `ops wait pr\|vercel\|do\|event\|publish ...` | Event-driven waiters (`ops github pr-wait`, `ops vercel deploy-wait`, `ops do deploy-wait`, and local hub `/events` waiters) for one-shot background wakeup instead of polling timers |
+| `ops worktree add\|list\|remove\|clean ...` | Manages linked worktrees under `$OPS_WORKTREE_ROOT` (or OS temp directory) |
+| `ops temp clean <dir> [--dry-run] [--json]` | Safely removes a verified disposable subdirectory strictly inside the OS temp directory (or `$OPS_WORKTREE_ROOT`), refusing roots, symlinks, active git worktrees, `~/.ops`, and CWD |
+| `ops wait pr\|vercel\|do\|reports\|event\|publish ...` | Event-driven waiters (`ops github pr-wait`, `ops vercel deploy-wait`, `ops do deploy-wait`, `ops reports watch`, and local hub `/events` waiters) for one-shot background wakeup instead of polling timers |
 | `ops reports [--status ...] [--type ...] [--component <name>] [--limit <n>] [--json]` | Lists local suite feedback reports from `~/.ops/feedback/reports.json` |
+| `ops reports watch [--debounce <sec>] [--timeout <sec>] [--json]` | Event-driven queue consumer that drains open reports immediately or blocks passively on `control.report.submitted` (hub EventBus + `fs.watch`) and coalesces bursts before waking a maintainer session |
 | `ops fs status\|refresh [--semantic] [--limit <n>]` | Inspects or incrementally refreshes the `ops-fs` SQLite index and logs runs to `~/.ops/fs/refresh.log` |
 | `ops google login\|youtube-login\|status [...]` | Signs in to Google Workspace via `gog` (optionally chaining YouTube OAuth with `--with-youtube`), runs standalone YouTube OAuth PKCE reusing `gogcli`'s stored Desktop client, or inspects Workspace + YouTube readiness |
 | `ops install [--profile <starter\|dev\|full>] [--to <harness>] [--out <dir>] [--no-user-env]` / `ops uninstall` | Sets up `~/.ops/`, `ops` launcher, `serve.token`, `OPS_MCP_TOKEN`, optional plugin profile (`starter` = core 10, `dev` = default lean suite, `full` = all plugins), and compiles target harness bundles |
@@ -37,9 +39,9 @@ See [config.example.json](../config.example.json) for defaults.
 | `providers.<p>.credentials.{read,write}.{env,args}` | `{}` / `[]` | Per-tier CLI identity (`--profile`, `--context`, `GH_CONFIG_DIR`, `--global-config`) |
 | `providers.<p>.allowPrivileged` | `false` | Register and permit privileged tools (`OPS_ALLOW_PRIVILEGED=1` for break-glass) |
 | `providers.github.scope.owners` | `[]` | Allowed repository owners |
-| `providers.vercel.scope.teamId` / `allowedTeams` | `null` / `[]` | Team scoping for Vercel API calls |
+| `providers.vercel.scope.teamId` / `allowedTeams` / `allowedRoots` | `null` / `[]` / `[]` | Team scoping for Vercel API/CLI calls and allowed target directories for `vercel_ai_gateway_key_create` `.env` delivery |
 | `providers.aws.scope.allowedAccounts` / `allowedRegions`, `defaultRegion` | `[]` | Account and region allowlists |
-| `providers.digitalocean.scope.protectedTags` | `["production"]` | Tags protected from privileged actions |
+| `providers.digitalocean.scope.protectedTags` / `allowedRoots` | `["production"]` / `[]` | Tags protected from privileged actions and allowed `.env` source roots for `digitalocean_app_secret_set` |
 | `providers.scaffold.source` / `ref` | repo GitHub URL / latest tag | Copier template source and ref |
 | `providers.scaffold.scope.allowedRoots` | `[]` (anywhere) | Allowed parent folders for new projects |
 | `providers.msgraph.scope.allowedRecipientDomains` / `account` / `timeZone` | `[]` / `null` / `null` | Allowed mail/calendar domains, preferred connection, and default time zone |

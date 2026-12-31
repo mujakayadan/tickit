@@ -8,7 +8,7 @@ description: Deliver a change as a GitHub pull request end-to-end with the ops-g
 ## Open
 - Branch names, targets and titles follow `gitops-workflow`: work branches `<user>/<type>/<name>` target `dev`, titles are Conventional Commits.
 - For upstream OSS repositories that require a GitHub Discussion before opening a PR or contributing from a fork, inspect/search discussions with `github_discussion_list` and `github_discussion_view`, open or reply with `github_discussion_create` and `github_discussion_comment`, and create a fork via `github_repo_fork`.
-- Push the branch locally with git. Then call `github_pr_create` (write tier). It defaults to `draft: true`.
+- Push the branch locally with git. Then call `github_pr_create` (write tier). It defaults to `draft: true` and returns `{ url, repo, number, draft, watchCommand }` so you immediately see whether `github_pr_edit(draft: false)` is needed before merging.
 - Write the body as **Summary** (why), **Changes** (what), **Testing** (evidence), **Risk/Rollback**.
 
 ## Keep green

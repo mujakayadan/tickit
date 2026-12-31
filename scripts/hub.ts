@@ -35,7 +35,9 @@ function registerWorkerCleanup(stop: () => void): void {
 
 class ReadWorkerBridge {
   private readonly runnerPath: string;
+  private readonly getMtimeMs: () => number;
   private child: ChildProcessByStdio<Writable, Readable, null> | undefined;
+  private spawnedMtimeMs = 0;
   private initialized = false;
   private nextId = 1;
   private readonly pending = new Map<
@@ -48,8 +50,9 @@ class ReadWorkerBridge {
   >();
   private queue: Promise<unknown> = Promise.resolve();
 
-  constructor(runnerPath: string) {
+  constructor(runnerPath: string, getMtimeMs: () => number) {
     this.runnerPath = runnerPath;
+    this.getMtimeMs = getMtimeMs;
   }
 
   private closeChild(): void {
@@ -79,6 +82,7 @@ class ReadWorkerBridge {
       windowsHide: true,
     });
     this.child = child;
+    this.spawnedMtimeMs = this.getMtimeMs();
     this.initialized = false;
 
     const cleanup = () => this.closeChild();
@@ -135,8 +139,11 @@ class ReadWorkerBridge {
     });
   }
 
-  call(msg: Record<string, unknown>): Promise<unknown> {
+  call(msg: Record<string, unknown>, checkReload = false): Promise<unknown> {
     const task = this.queue.then(async () => {
+      if (checkReload && this.child && this.getMtimeMs() > this.spawnedMtimeMs) {
+        this.closeChild();
+      }
       const child = this.ensureChild();
       if (!this.initialized) {
         await this.sendRaw(child, {
@@ -205,9 +212,9 @@ export async function buildHubHandlers(ctx?: HubContext): Promise<Record<string,
         bridge ||
         (shouldCheckReload && latestPluginMtimeMs(pluginDir) > bootMtime && existsSync(runnerPath))
       ) {
-        bridge ??= new ReadWorkerBridge(runnerPath);
+        bridge ??= new ReadWorkerBridge(runnerPath, () => latestPluginMtimeMs(pluginDir));
         try {
-          return await bridge.call(msg);
+          return await bridge.call(msg, shouldCheckReload);
         } catch (err) {
           if (msg.id === undefined) return undefined;
           return {

@@ -141,17 +141,30 @@ export type PortfolioItemOp = (typeof PORTFOLIO_ITEM_OPS)[number];
 export const PORTFOLIO_BULLET_OPS = ["append", "insert", "replace", "delete"] as const;
 export type PortfolioBulletOp = (typeof PORTFOLIO_BULLET_OPS)[number];
 
+export const MAX_PORTFOLIO_OUTPUT_CHARS = 55_000;
+
 export interface PortfolioContent {
   personalInformation: PortfolioPersonalInfo;
   lifeStory: string | null;
   sections: PortfolioSection[];
   truncated: boolean;
+  totalSections?: number | undefined;
+  totalMatchedSections?: number | undefined;
+  offset?: number | undefined;
+  includedSections?: string[] | undefined;
+  remainingSections?: string[] | undefined;
+  truncatedSections?: string[] | undefined;
+  nextOffset?: number | null | undefined;
+  nextCallHint?: string | undefined;
 }
 
 export interface PortfolioQueryOptions {
   section?: string | undefined;
   sections?: string[] | undefined;
   summaryOnly?: boolean | undefined;
+  offset?: number | undefined;
+  maxSections?: number | undefined;
+  maxChars?: number | undefined;
 }
 
 export interface PortfolioSummaryItem {
@@ -1234,7 +1247,194 @@ function summarizePortfolioSection(section: PortfolioSection): PortfolioSectionS
   };
 }
 
-/** Apply optional `section` / `sections` filters and `summaryOnly` projection to a parsed portfolio. */
+function portfolioSectionIdentifier(section: PortfolioSection, fallbackIndex: number): string {
+  for (const candidate of [section.id, section.key, section.title, section.type]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return `section_${fallbackIndex}`;
+}
+
+function trimOversizedSectionToFit(
+  section: PortfolioSection,
+  measureWithSection: (candidate: PortfolioSection) => number,
+  maxChars: number,
+): PortfolioSection {
+  const listKey = (["entries", "items", "groups", "bullets"] as const).find((k) =>
+    Array.isArray(section[k]),
+  );
+  if (listKey) {
+    const arr = section[listKey] as unknown[];
+    let lo = 0;
+    let hi = arr.length;
+    let best: PortfolioSection = { ...section, [listKey]: [] };
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const candidate: PortfolioSection = {
+        ...section,
+        [listKey]: arr.slice(0, mid),
+        totalItemsInSection: arr.length,
+        returnedItemsInSection: mid,
+      };
+      if (measureWithSection(candidate) <= maxChars) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best;
+  }
+  if (typeof section.text === "string" && section.text.length > 200) {
+    const nextLen = Math.max(200, Math.floor(section.text.length / 2));
+    return { ...section, text: `${section.text.slice(0, nextLen)}...` };
+  }
+  return section;
+}
+
+function requireNonNegativeInt(value: number | undefined, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || value < 0) {
+    throw new ToolError(`${field} must be a non-negative integer`);
+  }
+  return value;
+}
+
+/**
+ * Bound a `PortfolioContent` payload to valid, parseable JSON (`<= maxChars`), packing complete
+ * sections in order and emitting continuation metadata whenever sections are paginated or trimmed.
+ */
+export function boundPortfolioContent(
+  base: {
+    personalInformation: PortfolioPersonalInfo;
+    lifeStory: string | null;
+    truncated: boolean;
+  },
+  allMatchedSections: readonly PortfolioSection[],
+  totalPortfolioSections: number,
+  options: {
+    offset?: number | undefined;
+    maxSections?: number | undefined;
+    maxChars?: number | undefined;
+  } = {},
+): PortfolioContent {
+  const startOffset = requireNonNegativeInt(options.offset, "offset") ?? 0;
+  const maxSections =
+    options.maxSections !== undefined
+      ? requireLimit(options.maxSections, "maxSections")
+      : undefined;
+  const maxChars = Math.max(4_000, options.maxChars ?? MAX_PORTFOLIO_OUTPUT_CHARS);
+
+  const hasExplicitPageArgs = options.offset !== undefined || options.maxSections !== undefined;
+  if (!hasExplicitPageArgs) {
+    const fastCandidate: PortfolioContent = {
+      personalInformation: base.personalInformation,
+      lifeStory: base.lifeStory,
+      sections: [...allMatchedSections],
+      truncated: base.truncated,
+    };
+    if (JSON.stringify(fastCandidate, null, 2).length <= maxChars) {
+      return fastCandidate;
+    }
+  }
+
+  const sliced =
+    startOffset >= allMatchedSections.length
+      ? []
+      : allMatchedSections.slice(
+          startOffset,
+          maxSections !== undefined ? startOffset + maxSections : undefined,
+        );
+
+  const buildEnvelope = (
+    keptSections: PortfolioSection[],
+    truncatedSectionIds: string[],
+  ): PortfolioContent => {
+    const nextIdx = startOffset + keptSections.length;
+    const hasMoreAfter = nextIdx < allMatchedSections.length;
+    const nextOffset = hasMoreAfter ? nextIdx : null;
+    const includedSections = keptSections.map((sec, idx) =>
+      portfolioSectionIdentifier(sec, startOffset + idx),
+    );
+    const remainingSections = allMatchedSections
+      .slice(nextIdx)
+      .map((sec, idx) => portfolioSectionIdentifier(sec, nextIdx + idx));
+    const isPaginatedOrTrimmed = hasMoreAfter || startOffset > 0 || truncatedSectionIds.length > 0;
+
+    let nextCallHint: string | undefined;
+    if (nextOffset !== null) {
+      const preview = remainingSections
+        .slice(0, 3)
+        .map((s) => `"${s}"`)
+        .join(", ");
+      nextCallHint = `Pass \`offset: ${nextOffset}\` (or \`sections: [${preview}]\` / \`summaryOnly: true\`) to read the remaining ${remainingSections.length} section(s).`;
+    } else if (truncatedSectionIds.length > 0) {
+      nextCallHint = `Section(s) [${truncatedSectionIds.join(", ")}] had entries trimmed to stay under ${maxChars} characters; pass \`summaryOnly: true\` to inspect all item ids/titles.`;
+    }
+
+    // Omit lifeStory on follow-up pages (`offset > 0`) so repeated pagination calls do not waste budget.
+    const pageLifeStory = startOffset > 0 ? null : base.lifeStory;
+
+    return {
+      personalInformation: base.personalInformation,
+      lifeStory: pageLifeStory,
+      sections: keptSections,
+      truncated: base.truncated || hasMoreAfter || truncatedSectionIds.length > 0,
+      ...(isPaginatedOrTrimmed || hasExplicitPageArgs
+        ? {
+            totalSections: totalPortfolioSections,
+            totalMatchedSections: allMatchedSections.length,
+            offset: startOffset,
+            includedSections,
+            remainingSections,
+            ...(truncatedSectionIds.length > 0 ? { truncatedSections: truncatedSectionIds } : {}),
+            nextOffset,
+            ...(nextCallHint ? { nextCallHint } : {}),
+          }
+        : {}),
+    };
+  };
+
+  const kept: PortfolioSection[] = [];
+  const truncatedSections: string[] = [];
+
+  for (let i = 0; i < sliced.length; i += 1) {
+    const sec = sliced[i];
+    if (!sec) continue;
+    const trial = buildEnvelope([...kept, sec], truncatedSections);
+    if (JSON.stringify(trial, null, 2).length <= maxChars) {
+      kept.push(sec);
+      continue;
+    }
+
+    if (kept.length === 0) {
+      const secId = portfolioSectionIdentifier(sec, startOffset);
+      const nextTruncated = [...truncatedSections, secId];
+      const trimmed = trimOversizedSectionToFit(
+        sec,
+        (candidate) => JSON.stringify(buildEnvelope([candidate], nextTruncated), null, 2).length,
+        maxChars,
+      );
+      kept.push(trimmed);
+      truncatedSections.push(secId);
+    }
+    break;
+  }
+
+  let envelope = buildEnvelope(kept, truncatedSections);
+  if (JSON.stringify(envelope, null, 2).length > maxChars && envelope.lifeStory) {
+    const maxStory = Math.max(200, Math.min(envelope.lifeStory.length, 1_000));
+    envelope = {
+      ...envelope,
+      lifeStory: `${envelope.lifeStory.slice(0, maxStory)}...`,
+      truncated: true,
+    };
+  }
+  return envelope;
+}
+
+/** Apply optional `section` / `sections` filters, `summaryOnly` projection, and JSON size bounding to a parsed portfolio. */
 export function applyPortfolioQuery(
   portfolio: PortfolioContent,
   query: PortfolioQueryOptions = {},
@@ -1250,16 +1450,24 @@ export function applyPortfolioQuery(
       : portfolio.sections;
 
   if (query.summaryOnly) {
+    const startOffset = requireNonNegativeInt(query.offset, "offset") ?? 0;
+    const maxSections =
+      query.maxSections !== undefined ? requireLimit(query.maxSections, "maxSections") : undefined;
+    const slicedSummarySections = matchedSections.slice(
+      startOffset,
+      maxSections !== undefined ? startOffset + maxSections : undefined,
+    );
     return {
       personalInformation: portfolio.personalInformation,
       lifeStory: null,
       hasLifeStory: portfolio.lifeStory !== null,
       summaryOnly: true,
       totalSections: portfolio.sections.length,
-      sections: matchedSections.map(summarizePortfolioSection),
+      sections: slicedSummarySections.map(summarizePortfolioSection),
       truncated:
         portfolio.truncated ||
-        matchedSections.some((s) => {
+        startOffset + slicedSummarySections.length < matchedSections.length ||
+        slicedSummarySections.some((s) => {
           const listLen = Array.isArray(s.entries)
             ? s.entries.length
             : Array.isArray(s.items)
@@ -1274,16 +1482,20 @@ export function applyPortfolioQuery(
     };
   }
 
-  if (filters.length === 0) {
-    return portfolio;
-  }
-
-  return {
-    personalInformation: portfolio.personalInformation,
-    lifeStory: portfolio.lifeStory,
-    sections: matchedSections,
-    truncated: portfolio.truncated,
-  };
+  return boundPortfolioContent(
+    {
+      personalInformation: portfolio.personalInformation,
+      lifeStory: portfolio.lifeStory,
+      truncated: portfolio.truncated,
+    },
+    matchedSections,
+    portfolio.sections.length,
+    {
+      offset: query.offset,
+      maxSections: query.maxSections,
+      maxChars: query.maxChars,
+    },
+  );
 }
 
 /** Read the published YARBA portfolio via `get_portfolio`. */
@@ -1307,6 +1519,9 @@ export async function getPortfolio(
     section: options.section,
     sections: options.sections,
     summaryOnly: options.summaryOnly,
+    offset: options.offset,
+    maxSections: options.maxSections,
+    maxChars: options.maxChars,
   });
 }
 

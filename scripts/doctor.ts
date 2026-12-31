@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveBinary } from "../packages/core/cli.ts";
 import {
@@ -200,8 +200,80 @@ export function readHubRow(opts: {
   );
 }
 
+export interface GitRepoDirs {
+  topDir: string;
+  gitDir: string;
+  commonDir: string;
+  isLinkedWorktree: boolean;
+}
+
+/**
+ * Resolves a repository's working tree root, `gitDir`, and shared `commonDir` (walking up from
+ * `startDir`), supporting both primary `.git/` directories and linked-worktree `.git` gitfiles.
+ */
+export function resolveGitRepoDirs(startDir: string): GitRepoDirs | null {
+  let cursor = resolve(startDir);
+  while (true) {
+    const dotGit = join(cursor, ".git");
+    if (existsSync(dotGit)) {
+      try {
+        const st = lstatSync(dotGit);
+        if (st.isDirectory()) {
+          return {
+            topDir: cursor,
+            gitDir: dotGit,
+            commonDir: dotGit,
+            isLinkedWorktree: false,
+          };
+        }
+        if (st.isFile()) {
+          const text = readFileSync(dotGit, "utf8").trim();
+          const match = /^gitdir:\s*(.+)$/im.exec(text);
+          const rawGitDir = match?.[1]?.trim();
+          if (!rawGitDir) return null;
+          const gitDir = isAbsolute(rawGitDir) ? resolve(rawGitDir) : resolve(cursor, rawGitDir);
+          const commonFile = join(gitDir, "commondir");
+          let commonDir = gitDir;
+          if (existsSync(commonFile)) {
+            const relCommon = readFileSync(commonFile, "utf8").trim();
+            if (relCommon) {
+              commonDir = isAbsolute(relCommon) ? resolve(relCommon) : resolve(gitDir, relCommon);
+            }
+          }
+          return {
+            topDir: cursor,
+            gitDir,
+            commonDir,
+            isLinkedWorktree: true,
+          };
+        }
+      } catch {
+        return null;
+      }
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    cursor = parent;
+  }
+}
+
+function lookupEnvVar(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (Object.hasOwn(env, name)) return env[name];
+  if (platform !== "win32") return undefined;
+  const upper = name.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper) return v;
+  }
+  return undefined;
+}
+
 export function prekHookRow(repoRoot = REPO_ROOT): Row | null {
-  const hookPath = join(repoRoot, ".git", "hooks", "pre-commit");
+  const dirs = resolveGitRepoDirs(repoRoot);
+  const hookPath = join(dirs?.commonDir ?? join(repoRoot, ".git"), "hooks", "pre-commit");
   if (!existsSync(hookPath)) return null;
   let text: string;
   try {
@@ -224,15 +296,17 @@ export function prekHookRow(repoRoot = REPO_ROOT): Row | null {
   );
 }
 
+const VALID_GIT_CONFIG_KEY_RE = /^[A-Za-z0-9-]+(?:\..+)*\.[A-Za-z][A-Za-z0-9-]*$/;
+
 /**
  * Detect broken `GIT_CONFIG_COUNT` environment state (e.g. Windows Python/PowerShell hooks
- * dropping empty `GIT_CONFIG_VALUE_<i>` entries so `git` fails inside pre-commit/prek with exit 128).
+ * dropping empty `GIT_CONFIG_VALUE_<i>` entries or malformed keys so `git` fails inside pre-commit/prek with exit 128).
  */
 export function gitConfigEnvRow(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Row | null {
-  const rawCount = env.GIT_CONFIG_COUNT?.trim();
+  const rawCount = lookupEnvVar(env, "GIT_CONFIG_COUNT", platform)?.trim();
   if (!rawCount || rawCount === "0") return null;
   const clearFix =
     "clear GIT_CONFIG_COUNT (PowerShell: `Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_*, Env:GIT_CONFIG_VALUE_* -ErrorAction SilentlyContinue`; POSIX: `unset GIT_CONFIG_COUNT`) or define every GIT_CONFIG_KEY_<i>/GIT_CONFIG_VALUE_<i> pair";
@@ -249,13 +323,16 @@ export function gitConfigEnvRow(
   const missingValues: string[] = [];
   const emptyWinValues: string[] = [];
   const missingKeys: string[] = [];
+  const invalidKeys: string[] = [];
   for (let i = 0; i < count; i += 1) {
     const keyName = `GIT_CONFIG_KEY_${i}`;
     const valName = `GIT_CONFIG_VALUE_${i}`;
-    const keyVal = env[keyName];
-    const cfgVal = env[valName];
+    const keyVal = lookupEnvVar(env, keyName, platform);
+    const cfgVal = lookupEnvVar(env, valName, platform);
     if (keyVal === undefined) {
       missingKeys.push(keyName);
+    } else if (!VALID_GIT_CONFIG_KEY_RE.test(keyVal.trim())) {
+      invalidKeys.push(`${keyName}="${keyVal}"`);
     }
     if (cfgVal === undefined) {
       missingValues.push(keyVal ? `${valName} (for ${keyName}=${keyVal})` : valName);
@@ -263,7 +340,12 @@ export function gitConfigEnvRow(
       emptyWinValues.push(keyVal ? `${valName} (empty for ${keyName}=${keyVal})` : valName);
     }
   }
-  if (missingValues.length === 0 && emptyWinValues.length === 0 && missingKeys.length === 0) {
+  if (
+    missingValues.length === 0 &&
+    emptyWinValues.length === 0 &&
+    missingKeys.length === 0 &&
+    invalidKeys.length === 0
+  ) {
     return null;
   }
   const parts: string[] = [];
@@ -278,12 +360,166 @@ export function gitConfigEnvRow(
   if (missingKeys.length > 0) {
     parts.push(`missing ${missingKeys.join(", ")}`);
   }
+  if (invalidKeys.length > 0) {
+    parts.push(`invalid config key ${invalidKeys.join(", ")}`);
+  }
   return toRow(
     "git",
     "GIT_CONFIG_COUNT environment",
     null,
     `GIT_CONFIG_COUNT=${count} has ${parts.join("; ")} (causes pre-commit/prek git hooks to fail with exit 128)`,
     clearFix,
+  );
+}
+
+export interface CheckAttrProbeResult {
+  ok: boolean;
+  status: number | null;
+  stderr: string;
+}
+
+function simulateHookSubprocessEnv(
+  env: NodeJS.ProcessEnv,
+  gitDir: string,
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...env, GIT_DIR: gitDir };
+  if (platform === "win32") {
+    // Win32 SetEnvironmentVariable(name, "") and Python/MSYS2 pre-commit wrappers drop empty GIT_CONFIG_* entries.
+    for (const [k, v] of Object.entries(next)) {
+      if (v === "" && /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(k)) {
+        delete next[k];
+      }
+    }
+  }
+  return next;
+}
+
+function defaultProbeCheckAttr(
+  gitDir: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): CheckAttrProbeResult {
+  const res = spawnSync("git", ["check-attr", "filter", "-z", "--stdin"], {
+    cwd,
+    input: "README.md\0",
+    env: simulateHookSubprocessEnv(env, gitDir, platform),
+    encoding: "utf8",
+    timeout: 3000,
+    windowsHide: true,
+  });
+  return {
+    ok: res.status === 0,
+    status: res.status,
+    stderr: (res.stderr ?? "").trim(),
+  };
+}
+
+/**
+ * Detect Windows linked-worktree or pre-commit (`check-added-large-files` / `git check-attr`)
+ * exit-128 failures triggered when a host harness (such as Codex) exports `GIT_CONFIG_COUNT`
+ * pairs into the commit process (including empty `GIT_CONFIG_VALUE_<i>` entries lost on Windows).
+ */
+export function gitWorktreeHookRow(
+  opts: {
+    cwd?: string | undefined;
+    env?: NodeJS.ProcessEnv | undefined;
+    platform?: NodeJS.Platform | undefined;
+    probeCheckAttr?:
+      | ((
+          gitDir: string,
+          cwd: string,
+          env: NodeJS.ProcessEnv,
+          platform?: NodeJS.Platform,
+        ) => CheckAttrProbeResult)
+      | undefined;
+  } = {},
+): Row | null {
+  const cwd = opts.cwd ?? process.cwd();
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const dirs = resolveGitRepoDirs(cwd);
+  if (!dirs) return null;
+
+  const hasPreCommit =
+    existsSync(join(dirs.commonDir, "hooks", "pre-commit")) ||
+    existsSync(join(dirs.topDir, ".pre-commit-config.yaml"));
+  const rawCount = lookupEnvVar(env, "GIT_CONFIG_COUNT", platform)?.trim();
+  const count = rawCount && /^\d+$/.test(rawCount) ? Number(rawCount) : 0;
+  const hasConfigParams = Boolean(lookupEnvVar(env, "GIT_CONFIG_PARAMETERS", platform)?.trim());
+  if (!dirs.isLinkedWorktree && !hasPreCommit) return null;
+  if (count <= 0 && !hasConfigParams) return null;
+
+  const scopedCommitFix =
+    'run git commit in a subshell without GIT_CONFIG_COUNT overrides (PowerShell: `pwsh -NoProfile -Command "Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_*, Env:GIT_CONFIG_VALUE_*, Env:GIT_CONFIG_PARAMETERS -ErrorAction SilentlyContinue; git commit ..."`; POSIX: `env -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS git commit ...`) — never use `--no-verify`';
+
+  const probeEnv = simulateHookSubprocessEnv(env, dirs.gitDir, platform);
+  const probe = (opts.probeCheckAttr ?? defaultProbeCheckAttr)(
+    dirs.gitDir,
+    dirs.topDir,
+    probeEnv,
+    platform,
+  );
+  const checkName = dirs.isLinkedWorktree
+    ? "worktree pre-commit git check-attr"
+    : "pre-commit git check-attr";
+  if (!probe.ok) {
+    const code = probe.status !== null ? `exit ${probe.status}` : "non-zero exit";
+    const errSnippet = probe.stderr ? `: ${probe.stderr.split(/\r?\n/)[0]?.slice(0, 120)}` : "";
+    return toRow(
+      "git",
+      checkName,
+      null,
+      `git check-attr failed under hook GIT_DIR (${code}${errSnippet}) with GIT_CONFIG_COUNT=${rawCount ?? "unset"}`,
+      scopedCommitFix,
+    );
+  }
+
+  if (
+    platform === "win32" &&
+    dirs.isLinkedWorktree &&
+    hasPreCommit &&
+    (count > 0 || hasConfigParams)
+  ) {
+    const keyNames: string[] = [];
+    for (let i = 0; i < Math.min(count, 8); i += 1) {
+      const k = lookupEnvVar(env, `GIT_CONFIG_KEY_${i}`, platform)?.trim();
+      if (k) keyNames.push(k);
+    }
+    const keysNote = keyNames.length > 0 ? ` (${keyNames.join(", ")})` : "";
+    return toRow(
+      "git",
+      "worktree pre-commit git check-attr",
+      null,
+      `Windows linked worktree has pre-commit hooks and exported GIT_CONFIG_COUNT=${count}${keysNote}; MSYS2/Python hooks (e.g. check-added-large-files) can fail git check-attr with exit 128 during commit`,
+      scopedCommitFix,
+    );
+  }
+
+  return null;
+}
+
+/**
+ * Informational diagnostic on Windows Codex sessions distinguishing Codex host command policy
+ * (`execpolicy` / desktop sandbox) rejections from audited `ops-core [<rule-id>]` hook denials.
+ */
+export function codexWindowsHostPolicyRow(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Row | null {
+  if (platform !== "win32") return null;
+  const harness = lookupEnvVar(env, "LITEMCP_HARNESS", platform)?.trim().toLowerCase();
+  const isCodex =
+    harness === "codex" ||
+    Boolean(lookupEnvVar(env, "CODEX_HOME", platform)?.trim()) ||
+    Boolean(lookupEnvVar(env, "CODEX_SANDBOX", platform)?.trim());
+  if (!isCodex) return null;
+  return toRow(
+    "sandbox",
+    "Codex Windows host command policy",
+    true,
+    "host policy restricts GUI/hidden desktop app launches, disposable desktop profiles/HKCU registry edits, and compound Stop-Process + Remove-Item; ops-core blocks always show `ops-core [<rule-id>]` in ~/.ops/audit — prefer headless test runners (`cargo test`, `pnpm test`, `pytest`) with env/temp-file fixtures and `ops temp clean <dir>`",
   );
 }
 
@@ -457,8 +693,19 @@ async function main(): Promise<void> {
   );
   const prekRow = prekHookRow();
   if (prekRow) rows.push(prekRow);
+  const cwdDirs = resolveGitRepoDirs(process.cwd());
+  if (cwdDirs && resolve(cwdDirs.topDir) !== resolve(REPO_ROOT)) {
+    const cwdPrekRow = prekHookRow(cwdDirs.topDir);
+    if (cwdPrekRow && cwdPrekRow.detail !== prekRow?.detail) {
+      rows.push({ ...cwdPrekRow, check: "cwd pre-commit prek hook" });
+    }
+  }
   const gitEnvRow = gitConfigEnvRow();
   if (gitEnvRow) rows.push(gitEnvRow);
+  const wtHookRow = gitWorktreeHookRow();
+  if (wtHookRow) rows.push(wtHookRow);
+  const hostPolicyRow = codexWindowsHostPolicyRow();
+  if (hostPolicyRow) rows.push(hostPolicyRow);
 
   let litemcpBin: ReturnType<typeof resolveBinary> | undefined;
   try {

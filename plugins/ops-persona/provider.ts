@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
   composeVideo,
@@ -26,18 +26,31 @@ import {
 import type { Provider, ProviderConfig, ShellRule } from "./lib/core/types.ts";
 import { sanitizeProviderJobError } from "./providers/job-error.ts";
 import { getAvatarProvider, getVoiceProvider, providerReadiness } from "./providers/registry.ts";
-import type {
-  AvatarBackground,
-  AvatarFraming,
-  AvatarJobResult,
-  AvatarMode,
-  AvatarProviderId,
-  ComposeScene,
-  JobRecord,
-  PersonaProfile,
-  SceneLayout,
-  SynthesizeResult,
-  VoiceProviderId,
+import {
+  applyStylePatch,
+  assessSampleAuthenticity,
+  buildStyleCard,
+  checkDraftStyle,
+  DEFAULT_MIN_HUMAN_SCORE,
+  enrollStyleSamples,
+  type StyleSampleInput,
+  summarizeStyleProfile,
+} from "./style.ts";
+import {
+  type AvatarBackground,
+  type AvatarFraming,
+  type AvatarJobResult,
+  type AvatarMode,
+  type AvatarProviderId,
+  type ComposeScene,
+  type JobRecord,
+  type PersonaProfile,
+  type PersonaStyleProfile,
+  type SceneLayout,
+  STYLE_REGISTERS,
+  type StyleRegister,
+  type SynthesizeResult,
+  type VoiceProviderId,
 } from "./types.ts";
 import {
   assertProfileName,
@@ -48,11 +61,14 @@ import {
   fileSha256,
   getJobRecord,
   getProfile,
+  getStyleProfile,
   listProfiles,
   PROFILE_NAME_RE,
   readCacheMeta,
   saveJobRecord,
   saveProfile,
+  saveStyleProfile,
+  stylesDir,
   vaultStats,
   writeCacheMeta,
 } from "./vault.ts";
@@ -96,6 +112,42 @@ function scopePaths(paths: string[], pcfg: ProviderConfig): string | undefined {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const MAX_STYLE_FILE_BYTES = 512 * 1024;
+const STYLE_REGISTER_OPT = oneOf(
+  STYLE_REGISTERS,
+  "Target communication register (general, chat, email, technical-review, academic-essay, spoken-narration).",
+);
+const STYLE_LANGUAGE_OPT = str("Optional ISO 639-1 language code (e.g. 'en' or 'tr').", {
+  pattern: "^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$",
+});
+
+function resolveOptionalStyleProfile(profileArg?: string | undefined): {
+  styleProfile: PersonaStyleProfile | null;
+  personaProfile: PersonaProfile | null;
+} {
+  if (profileArg) {
+    const styleProfile = getStyleProfile(profileArg);
+    const personaProfile = getProfile(profileArg);
+    if (!styleProfile && !personaProfile) {
+      throw new ToolError(`persona profile "${profileArg}" not found`);
+    }
+    return { styleProfile, personaProfile };
+  }
+  const defaultStyle = getStyleProfile("default");
+  const defaultPersona = getProfile("default");
+  if (defaultStyle || defaultPersona) {
+    return { styleProfile: defaultStyle, personaProfile: defaultPersona };
+  }
+  const all = listProfiles();
+  if (all.length === 1 && all[0]) {
+    return {
+      styleProfile: getStyleProfile(all[0].name),
+      personaProfile: all[0],
+    };
+  }
+  return { styleProfile: null, personaProfile: null };
 }
 
 export function resolveRequestedProfile(args: {
@@ -380,8 +432,383 @@ const tools = [
         consentRecordedAt: a.consentConfirmed ? now : (existing?.consentRecordedAt ?? now),
         voice,
         avatar,
+        style: existing?.style,
       };
       return saveProfile(profile);
+    },
+  }),
+  tool({
+    name: "persona_style_get",
+    title: "Get author linguistic style card",
+    tier: "read",
+    description:
+      "Return a token-budgeted author voice and register conditioning card (stylometric cadence targets, punctuation/casing signature, positive/negative lexicon, and sanitized exemplars) so messages, emails, reviews, scripts, and prose written on the user's behalf match their authentic writing style.",
+    input: obj({
+      profile: PROFILE_NAME,
+      register: STYLE_REGISTER_OPT,
+      language: STYLE_LANGUAGE_OPT,
+      maxChars: int(
+        "Maximum characters in the returned conditioning card (400 to 6000, default 2400).",
+        {
+          minimum: 400,
+          maximum: 6000,
+          default: 2400,
+        },
+      ),
+      includeFullProfile: bool(
+        "Include the full stored style profile JSON alongside the card.",
+        false,
+      ),
+    }),
+    run: (a) => {
+      const register = (a.register ?? "general") as StyleRegister;
+      const { styleProfile, personaProfile } = resolveOptionalStyleProfile(a.profile);
+      if (!styleProfile) {
+        const directionHint = personaProfile?.direction
+          ? ` Direction: ${personaProfile.direction}`
+          : "";
+        return {
+          enrolled: false,
+          profile: personaProfile?.name ?? null,
+          stylesDir: stylesDir(),
+          register,
+          language: a.language ?? "en",
+          card: `# Author Voice Card (unenrolled · register=${register})\nNo linguistic style corpus is enrolled yet.${directionHint}\nAvoid generic AI clichés ("I hope this email finds you well", "delve", "tapestry", "it's worth noting", bold-headed listicles, and heavy unspaced em-dashes). Enroll authentic user-authored texts via persona_style_enroll.`,
+          exemplars: [],
+        };
+      }
+      const compiled = buildStyleCard({
+        styleProfile,
+        personaProfile,
+        register,
+        language: a.language,
+        maxChars: a.maxChars,
+      });
+      return {
+        enrolled: true,
+        profile: styleProfile.profile,
+        register: compiled.register,
+        language: compiled.language,
+        card: compiled.card,
+        targetMetrics: compiled.targetMetrics,
+        exemplars: compiled.exemplars,
+        enrollmentStats: styleProfile.enrollmentStats,
+        ...(a.includeFullProfile ? { styleProfile } : {}),
+      };
+    },
+  }),
+  tool({
+    name: "persona_style_check",
+    title: "Check draft alignment or screen text for AI contamination",
+    tier: "read",
+    description:
+      "Evaluate a draft written on the user's behalf against their enrolled register style profile (flagging banned phrases, RLHF clichés, em-dash/listicle artifacts, and sentence-length or burstiness drift), or screen historical candidate samples for AI contamination before enrollment.",
+    input: obj(
+      {
+        text: str("Draft text or candidate historical sample to evaluate.", {
+          minLength: 1,
+          maxLength: 20000,
+        }),
+        profile: PROFILE_NAME,
+        register: STYLE_REGISTER_OPT,
+        language: STYLE_LANGUAGE_OPT,
+        authenticityOnly: bool(
+          "Only run the AI-contamination / human-authenticity detector without requiring an enrolled profile.",
+          false,
+        ),
+        minHumanScore: num("Minimum human authenticity threshold (0 to 1, default 0.65).", {
+          minimum: 0,
+          maximum: 1,
+        }),
+      },
+      ["text"],
+    ),
+    run: (a) => {
+      const register = (a.register ?? "general") as StyleRegister;
+      if (a.authenticityOnly) {
+        const { styleProfile } = resolveOptionalStyleProfile(a.profile);
+        const anchorMetrics =
+          styleProfile?.registers[register]?.metrics ?? styleProfile?.backboneMetrics;
+        return {
+          register,
+          authenticity: assessSampleAuthenticity(a.text, {
+            register,
+            anchorMetrics,
+            minHumanScore: a.minHumanScore,
+          }),
+        };
+      }
+      const { styleProfile } = resolveOptionalStyleProfile(a.profile);
+      return checkDraftStyle({
+        text: a.text,
+        styleProfile,
+        register,
+        language: a.language,
+      });
+    },
+  }),
+  tool({
+    name: "persona_style_enroll",
+    title: "Enroll author writing style from authentic samples",
+    tier: "write",
+    description:
+      "Extract and update a multi-register linguistic style profile in ~/.ops/persona/styles/<profile>.json from user-authored writing samples (inline text or local files). Automatically screens every sample for AI generation/polishing and excludes suspected AI-contaminated texts below minHumanScore, strips quoted replies and fenced code, and scrubs secrets/PII. Requires consentConfirmed=true.",
+    input: obj(
+      {
+        profile: PROFILE_NAME,
+        samples: list(
+          obj({
+            text: str("User-authored sample text (omit when path is provided).", {
+              minLength: 1,
+              maxLength: 30000,
+            }),
+            path: absPath("Optional local UTF-8 text/Markdown/LaTeX file authored by the user."),
+            register: STYLE_REGISTER_OPT,
+            language: STYLE_LANGUAGE_OPT,
+            intent: str(
+              "Optional brief neutral summary of what the sample communicates (for intent -> phrasing conditioning).",
+              { maxLength: 200 },
+            ),
+            createdAt: str(
+              "Optional ISO-8601 authoring timestamp (pre-2022-11-30 samples receive an organic anchor boost).",
+              { maxLength: 40 },
+            ),
+            trustedHuman: bool(
+              "Set true only when the user explicitly verified this specific sample was written 100% manually without AI.",
+              false,
+            ),
+            sourceLabel: str(
+              "Optional short provenance label (e.g. 'github-pr-312' or 'sent-mail-1').",
+              {
+                maxLength: 120,
+              },
+            ),
+          }),
+          "Candidate user-authored writing samples.",
+          { minItems: 1, maxItems: 100 },
+        ),
+        minHumanScore: num(
+          `Minimum human authenticity score (0 to 1, default ${DEFAULT_MIN_HUMAN_SCORE}) required to accept a sample into the style profile.`,
+          { minimum: 0, maximum: 1 },
+        ),
+        mode: oneOf(
+          ["merge", "replace"],
+          "Merge into existing style metrics/exemplars (default) or replace enrolled corpus metrics.",
+        ),
+        consentConfirmed: bool(
+          "Must be true to confirm explicit user consent to model their personal writing style.",
+          false,
+        ),
+      },
+      ["samples", "consentConfirmed"],
+    ),
+    scope: (a, pcfg) =>
+      scopePaths(
+        a.samples.map((s) => s.path).filter((p): p is string => !!p),
+        pcfg,
+      ),
+    summarize: (a) =>
+      `enroll ${a.samples.length} writing sample(s) into persona style "${a.profile ?? "default"}" (${a.mode ?? "merge"})`,
+    run: (a, ctx) => {
+      if (!a.consentConfirmed) {
+        throw new ToolError(
+          "linguistic style enrollment requires consentConfirmed=true confirming explicit author consent",
+        );
+      }
+      const profileName = assertProfileName(a.profile ?? "default");
+      const resolvedSamples: StyleSampleInput[] = a.samples.map((s, idx) => {
+        if (!s.text && !s.path) {
+          throw new ToolError(`samples[${idx}] must provide either text or path`);
+        }
+        let rawText = s.text ?? "";
+        let label = s.sourceLabel;
+        if (s.path) {
+          const checked = checkPath(s.path, ctx.provider.scope.allowedRoots, "persona");
+          if (!existsSync(checked)) {
+            throw new ToolError(`style sample file not found: ${checked}`);
+          }
+          const st = statSync(checked);
+          if (!st.isFile()) {
+            throw new ToolError(`style sample path is not a file: ${checked}`);
+          }
+          if (st.size > MAX_STYLE_FILE_BYTES) {
+            throw new ToolError(`style sample file exceeds 512 KB limit: ${checked}`);
+          }
+          rawText = readFileSync(checked, "utf8");
+          label = label ?? basename(checked);
+        }
+        return {
+          text: rawText,
+          register: (s.register ?? "general") as StyleRegister,
+          language: s.language,
+          intent: s.intent,
+          createdAt: s.createdAt,
+          trustedHuman: s.trustedHuman,
+          sourceLabel: label,
+        };
+      });
+
+      const existingStyle = getStyleProfile(profileName);
+      const now = new Date().toISOString();
+      const enrolled = enrollStyleSamples({
+        profile: profileName,
+        existing: existingStyle,
+        samples: resolvedSamples,
+        minHumanScore: a.minHumanScore,
+        mode: a.mode,
+        now,
+      });
+      saveStyleProfile(enrolled.styleProfile);
+
+      const existingProfile = getProfile(profileName);
+      const updatedProfile = saveProfile({
+        name: profileName,
+        introPath: existingProfile?.introPath,
+        outroPath: existingProfile?.outroPath,
+        direction: existingProfile?.direction,
+        createdAt: existingProfile?.createdAt ?? now,
+        updatedAt: now,
+        consentRecordedAt: now,
+        voice: existingProfile?.voice,
+        avatar: existingProfile?.avatar,
+        style: enrolled.summary,
+      });
+
+      return {
+        profile: updatedProfile,
+        styleSummary: enrolled.summary,
+        audit: enrolled.audit,
+      };
+    },
+  }),
+  tool({
+    name: "persona_style_set",
+    title: "Configure explicit author style directives and lexicon",
+    tier: "write",
+    description:
+      "Set or refine explicit linguistic style directives, preferred transitions, banned phrases/clichés, register-specific openings/sign-offs, and sanitized contrastive exemplars in ~/.ops/persona/styles/<profile>.json.",
+    input: obj({
+      profile: PROFILE_NAME,
+      summaryDirection: str("Concise overall authorial voice summary.", { maxLength: 600 }),
+      directives: list(
+        str("Concrete writing rule in imperative voice.", { minLength: 1, maxLength: 240 }),
+        "Global authorial writing directives.",
+        { maxItems: 30 },
+      ),
+      preferredPhrases: list(
+        str("Characteristic transition, idiom, or phrasing.", { minLength: 1, maxLength: 120 }),
+        "Preferred phrases.",
+        { maxItems: 40 },
+      ),
+      bannedPhrases: list(
+        str("Word, cliché, or construction never to use in the user's voice.", {
+          minLength: 1,
+          maxLength: 120,
+        }),
+        "Banned phrases.",
+        { maxItems: 60 },
+      ),
+      register: STYLE_REGISTER_OPT,
+      registerDirectives: list(
+        str("Register-specific rule.", { minLength: 1, maxLength: 240 }),
+        "Directives scoped to the selected register.",
+        { maxItems: 20 },
+      ),
+      greetings: list(
+        str("Typical opening / salutation for this register (e.g. 'Hi <Name>,').", {
+          minLength: 1,
+          maxLength: 80,
+        }),
+        "Register greetings.",
+        { maxItems: 10 },
+      ),
+      signOffs: list(
+        str("Typical sign-off for this register (e.g. 'Best,').", { minLength: 1, maxLength: 80 }),
+        "Register sign-offs.",
+        { maxItems: 10 },
+      ),
+      exemplars: list(
+        obj(
+          {
+            register: STYLE_REGISTER_OPT,
+            language: STYLE_LANGUAGE_OPT,
+            intent: str("Optional neutral intent summary.", { maxLength: 200 }),
+            text: str("Short authentic user phrasing (no secrets).", {
+              minLength: 1,
+              maxLength: 500,
+            }),
+          },
+          ["text"],
+        ),
+        "Explicit verified author exemplars.",
+        { maxItems: 20 },
+      ),
+      replaceLists: bool(
+        "Replace existing directive/phrase/exemplar lists instead of merging.",
+        false,
+      ),
+      consentConfirmed: bool(
+        "Required (true) when creating a new persona profile that does not yet exist.",
+        false,
+      ),
+    }),
+    summarize: (a) =>
+      `update persona linguistic style rules for "${a.profile ?? "default"}"${a.register ? ` (${a.register})` : ""}`,
+    run: (a) => {
+      const profileName = assertProfileName(a.profile ?? "default");
+      const existingProfile = getProfile(profileName);
+      const existingStyle = getStyleProfile(profileName);
+      if ((!existingProfile || !existingStyle) && !a.consentConfirmed) {
+        throw new ToolError(
+          "creating a new persona style profile requires consentConfirmed=true confirming explicit subject consent",
+        );
+      }
+      const now = new Date().toISOString();
+      const nextStyle = applyStylePatch(
+        profileName,
+        existingStyle,
+        {
+          summaryDirection: a.summaryDirection,
+          directives: a.directives,
+          preferredPhrases: a.preferredPhrases,
+          bannedPhrases: a.bannedPhrases,
+          register: a.register as StyleRegister | undefined,
+          registerDirectives: a.registerDirectives,
+          greetings: a.greetings,
+          signOffs: a.signOffs,
+          exemplars: a.exemplars as
+            | {
+                register?: StyleRegister | undefined;
+                language?: string | undefined;
+                intent?: string | undefined;
+                text: string;
+              }[]
+            | undefined,
+          replaceLists: a.replaceLists,
+        },
+        now,
+      );
+      saveStyleProfile(nextStyle);
+      const summary = summarizeStyleProfile(nextStyle);
+      const updatedProfile = saveProfile({
+        name: profileName,
+        introPath: existingProfile?.introPath,
+        outroPath: existingProfile?.outroPath,
+        direction: existingProfile?.direction ?? a.summaryDirection,
+        createdAt: existingProfile?.createdAt ?? now,
+        updatedAt: now,
+        consentRecordedAt: a.consentConfirmed
+          ? now
+          : (existingProfile?.consentRecordedAt ?? existingStyle?.consentRecordedAt ?? now),
+        voice: existingProfile?.voice,
+        avatar: existingProfile?.avatar,
+        style: summary,
+      });
+      return {
+        profile: updatedProfile,
+        styleSummary: summary,
+        styleProfile: nextStyle,
+      };
     },
   }),
   tool({
@@ -455,6 +882,9 @@ const tools = [
       const now = new Date().toISOString();
       const updated = saveProfile({
         name: assertProfileName(a.profile),
+        introPath: existing?.introPath,
+        outroPath: existing?.outroPath,
+        direction: existing?.direction,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
         consentRecordedAt: now,
@@ -464,6 +894,7 @@ const tools = [
           samplePaths: uploadPaths,
         },
         avatar: existing?.avatar,
+        style: existing?.style,
       });
       return { enrolled, extractedAudioPaths: uploadPaths, profile: updated };
     },
@@ -540,6 +971,9 @@ const tools = [
       const now = new Date().toISOString();
       const updated = saveProfile({
         name: assertProfileName(a.profile),
+        introPath: existing?.introPath,
+        outroPath: existing?.outroPath,
+        direction: existing?.direction,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
         consentRecordedAt: now,
@@ -553,6 +987,7 @@ const tools = [
           background: (a.background ?? "chroma") as AvatarBackground,
           samplePaths: checked,
         },
+        style: existing?.style,
       });
       return { enrolled, profile: updated };
     },
@@ -953,9 +1388,9 @@ const provider: Provider = {
   },
   baseEnv: { NO_COLOR: "1" },
   instructions: {
-    read: "Inspect local persona profiles, provider readiness (ElevenLabs, HeyGen, Tavus, local-http), FFmpeg availability, and avatar render job status without exposing secrets.",
+    read: "Inspect local persona profiles, linguistic author style cards and draft alignment/AI-contamination checks, provider readiness (ElevenLabs, HeyGen, Tavus, local-http), FFmpeg availability, and avatar render job status without exposing secrets.",
     write:
-      "Enroll voice/likeness (explicit consent required), synthesize speech with word timings, submit audio-driven avatar renders (cached by content hash), and composite storyboard demo videos via FFmpeg. Every call requires user approval.",
+      "Enroll voice, likeness, and authentic linguistic writing style (explicit consent required, with automatic AI-contamination filtering), configure author style directives, synthesize speech with word timings, submit audio-driven avatar renders (cached by content hash), and composite storyboard demo videos via FFmpeg. Every call requires user approval.",
   },
   tools,
   shellRules,

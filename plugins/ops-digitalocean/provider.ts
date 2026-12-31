@@ -1,4 +1,7 @@
 import {
+  APP_COMPONENT_KINDS,
+  APP_LOG_TYPE_INPUTS,
+  APP_SECRET_SCOPES,
   type App,
   compactApp,
   compactDroplet,
@@ -11,9 +14,13 @@ import {
   type ImageInfo,
   type KubernetesCluster,
   listAllDroplets,
+  normalizeAppLogType,
   type RegionInfo,
   type SshKeyInfo,
+  updateAppComponentSecrets,
 } from "./client.ts";
+import { assertBlindEnvFilePath, BITWARDEN_FIELD_PATTERN } from "./lib/core/blind-secrets.ts";
+import { absPath } from "./lib/core/paths.ts";
 import {
   bool,
   int,
@@ -34,6 +41,9 @@ const domain = str("Domain name, e.g. example.com.", { pattern: PATTERNS.hostnam
 const slug = (desc: string) => str(desc, { pattern: PATTERNS.slug });
 const sshKeyId = str("SSH key numeric id or MD5 colon fingerprint.", {
   pattern: "^([0-9]+|([0-9a-fA-F]{2}:){15}[0-9a-fA-F]{2})$",
+});
+const appEnvKey = str("Environment variable name (e.g. DATABASE_URL, AI_GATEWAY_API_KEY).", {
+  pattern: "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
 });
 
 type DropletArgs = { id: string };
@@ -269,7 +279,7 @@ const tools = [
     title: "App logs",
     tier: "read",
     description:
-      "Recent build, deploy or runtime logs for an app component (pass deploymentId to inspect failed or historical deployments such as PRE_DEPLOY jobs).",
+      "Recent build, deploy, runtime, or crashed-container (`run_restarted`) logs for an app component (accepts lowercase or uppercase type: 'build'/'BUILD', 'deploy'/'DEPLOY', 'run'/'RUN', 'run_restarted'/'RUN_RESTARTED'; pass deploymentId to inspect failed or historical deployments such as PRE_DEPLOY jobs).",
     input: obj(
       {
         appId,
@@ -277,7 +287,11 @@ const tools = [
           pattern: PATTERNS.uuid,
         }),
         component: slug("Component name (omit for all)."),
-        type: oneOf(["build", "deploy", "run"], "Log type.", "run"),
+        type: oneOf(
+          APP_LOG_TYPE_INPUTS,
+          "Log type to fetch. Allowed values: 'build', 'deploy', 'run', 'run_restarted' (uppercase 'BUILD', 'DEPLOY', 'RUN', 'RUN_RESTARTED' also accepted; default 'run').",
+          "run",
+        ),
         tail: int("Number of lines.", { minimum: 1, maximum: 2000, default: 200 }),
       },
       ["appId"],
@@ -286,7 +300,7 @@ const tools = [
       fetchAppLogsText(
         a.appId,
         {
-          type: a.type,
+          type: normalizeAppLogType(a.type),
           tail: a.tail,
           ...(a.deploymentId ? { deploymentId: a.deploymentId } : {}),
           ...(a.component ? { component: a.component } : {}),
@@ -372,6 +386,98 @@ const tools = [
         { force_build: a.forceRebuild },
         ctx,
       ),
+  }),
+  tool({
+    name: "digitalocean_app_secret_set",
+    title: "Inject App Platform component secrets blindly",
+    tier: "write",
+    description:
+      'Blindly inject `type: "SECRET"` environment variables (default `scope: "RUN_TIME"`) into a DigitalOcean App Platform component (`services`, `workers`, `jobs`, `functions`, `static_sites`) or app-wide `spec.envs` (`appLevel: true`) from unlocked Bitwarden items (`bitwardenMappings`) and/or selected keys of a local `.env` file (`envFile`). Preserves existing `EV[1:...]` secrets during `PUT /v2/apps/{appId}`, verifies server-side encryption, never exposes secret values in inputs or outputs, and requires typed confirm matching "secret:<appId>:<component>" (or "secret:<appId>:app").',
+    input: obj(
+      {
+        appId,
+        component: slug("Target App Platform component name (omit only when appLevel is true)."),
+        componentKind: oneOf(
+          APP_COMPONENT_KINDS,
+          "Optional component section when two sections share a component name.",
+        ),
+        appLevel: bool("Target app-wide spec.envs instead of a single component.", false),
+        scope: oneOf(
+          APP_SECRET_SCOPES,
+          "Environment variable runtime/build scope (defaults to RUN_TIME).",
+          "RUN_TIME",
+        ),
+        bitwardenMappings: list(
+          obj(
+            {
+              envKey: appEnvKey,
+              itemId: str("Bitwarden item UUID (from bitwarden_search_items).", {
+                minLength: 1,
+                maxLength: 200,
+              }),
+              field: str(
+                'Bitwarden field selector: "password", "username", "totp", "notes", or "custom:<fieldName>".',
+                {
+                  minLength: 1,
+                  maxLength: 220,
+                  pattern: BITWARDEN_FIELD_PATTERN,
+                  default: "password",
+                },
+              ),
+            },
+            ["envKey", "itemId"],
+          ),
+          "Secrets to load in memory from an unlocked Bitwarden vault (~/.ops/bitwarden.session or BW_SESSION).",
+          { minItems: 1, maxItems: 50 },
+        ),
+        envFile: obj(
+          {
+            path: absPath(
+              "Absolute path to a local .env file (.env, .env.<suffix>, or <name>.env).",
+            ),
+            keys: list(appEnvKey, "Explicit variable names to read from the .env file.", {
+              minItems: 1,
+              maxItems: 50,
+            }),
+          },
+          ["path", "keys"],
+        ),
+        confirm: str(
+          'Typed confirmation. Must equal "secret:<appId>:<component>" (or "secret:<appId>:app" when appLevel is true) after explicit user approval.',
+          { minLength: 12, maxLength: 200 },
+        ),
+      },
+      ["appId", "confirm"],
+    ),
+    scope: (a, pcfg) => {
+      if (!a.envFile) return undefined;
+      try {
+        assertBlindEnvFilePath(
+          a.envFile.path,
+          pcfg.scope.allowedRoots,
+          "digitalocean",
+          process.env,
+          {
+            mustExist: true,
+          },
+        );
+        return undefined;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    },
+    summarize: (a) => {
+      const keys = [
+        ...(a.bitwardenMappings ?? []).map((m) => m.envKey),
+        ...(a.envFile?.keys ?? []),
+      ];
+      const target = a.appLevel ? "app" : (a.component ?? "(unspecified)");
+      return `app ${a.appId} [${target}] (${a.scope}): set ${keys.length} SECRET env(s) (${keys.join(", ")})`;
+    },
+    run: (a, ctx) =>
+      updateAppComponentSecrets(a, ctx, {
+        allowedRoots: ctx.provider.scope.allowedRoots,
+      }),
   }),
   tool({
     name: "digitalocean_droplet_create",
@@ -605,7 +711,7 @@ const provider: Provider = {
   instructions: {
     read: "Read-only DigitalOcean access via REST API v2 (droplets including GPU droplets, sizes, regions, images, SSH keys, App Platform, databases, DOKS, DNS, billing).",
     write:
-      "DigitalOcean write access via REST API v2 (droplet create/snapshot, App Platform redeploy, DNS records). Every call requires user approval; privileged tools (reboot, power-off, destroy, DNS delete) require typed confirmation.",
+      "DigitalOcean write access via REST API v2 (droplet create/snapshot, App Platform redeploy and blind Bitwarden/.env component secret updates, DNS records). Every call requires user approval; privileged tools (reboot, power-off, destroy, DNS delete) require typed confirmation.",
   },
   tools,
   shellRules,

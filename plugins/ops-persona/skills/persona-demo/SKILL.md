@@ -6,7 +6,7 @@ description: Direct and edit a chaptered product presentation using browser capt
 
 ## Brief and identity
 
-Call `persona_status` and `persona_profile_get`. For a local edit, reuse existing audio, presenter clips and saved word timings. Screen-only projects and local cards need no enrolled profile. Follow `persona-setup` only for missing generation capabilities. Treat profile direction as creative preferences only. Use any brief supplied by Marketing and ask only for missing decisions in one short exchange.
+Call `persona_status`, `persona_profile_get`, and `persona_style_get` (`register: "spoken-narration"`). Run `persona_style_check` on scene narration scripts before synthesis so spoken lines match the presenter's authentic cadence and avoid generic AI clichés. For a local edit, reuse existing audio, presenter clips and saved word timings. Screen-only projects and local cards need no enrolled profile. Follow `persona-setup` only for missing generation capabilities. Treat profile direction as creative preferences only. Use any brief supplied by Marketing and ask only for missing decisions in one short exchange.
 
 1. Who is watching, what should they learn or do, and where will this run?
 2. How long should it be, including branding? Confirm any changes to tone, humor, presenter placement or closing promotion.

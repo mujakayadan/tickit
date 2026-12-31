@@ -22,7 +22,19 @@ const CONVERT_TIMEOUT_MS = 60000;
 const MAX_RUNS = 4;
 const MAX_SOURCE = 200000;
 const OUTPUT_EXTENSIONS = new Set([".pdf", ".svg", ".png"]);
-const DEFAULT_PACKAGES = ["tikz", "pgfplots", "standalone", "amsmath", "biblatex"];
+const DEFAULT_PACKAGES = [
+  "tikz",
+  "pgfplots",
+  "standalone",
+  "amsmath",
+  "amsthm",
+  "biblatex",
+  "booktabs",
+  "hyperref",
+  "cleveref",
+  "microtype",
+  "siunitx",
+];
 
 const SNIPPET_PREAMBLE = String.raw`\documentclass[tikz,border=8pt]{standalone}
 \usepackage{amsmath,amssymb}
@@ -407,15 +419,20 @@ const tools = [
       const first = ENGINES.find((e) => engines[e]);
       const dist = first ? await distribution(first) : "none";
       const hasKpsewhich = available("kpsewhich");
-      const probed = new Map<string, boolean>();
-      const probeSty = async (pkg: string): Promise<boolean> => {
+      const probed = new Map<string, Promise<boolean>>();
+      const probeSty = (pkg: string): Promise<boolean> => {
         const cached = probed.get(pkg);
         if (cached !== undefined) return cached;
-        const res = await runCommand("kpsewhich", [`${pkg}.sty`], { timeoutMs: 30000 });
-        const found = res.code === 0 && res.stdout.trim().length > 0;
-        probed.set(pkg, found);
-        return found;
+        const pending = runCommand("kpsewhich", [`${pkg}.sty`], { timeoutMs: 30000 }).then(
+          (res) => res.code === 0 && res.stdout.trim().length > 0,
+        );
+        probed.set(pkg, pending);
+        return pending;
       };
+      if (hasKpsewhich) {
+        const allNames = [...new Set([...DEFAULT_PACKAGES, ...(requestedNames ?? [])])];
+        await Promise.all(allNames.map((pkg) => probeSty(pkg)));
+      }
       const packages: Record<string, boolean | null> = {};
       for (const pkg of DEFAULT_PACKAGES) {
         packages[pkg] = hasKpsewhich ? await probeSty(pkg) : null;

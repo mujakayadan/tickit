@@ -20,6 +20,7 @@ import {
   SERVE_ORIGIN,
   type ServeHealth,
   serveHealth,
+  serveToken,
   suitePlugins,
 } from "./lib/core/suite.ts";
 import type { ClientInfo, Config } from "./lib/core/types.ts";
@@ -211,6 +212,9 @@ export interface UpdateReportInput {
   resolutionNote?: string | undefined;
 }
 
+export const REPORT_SUBMITTED_TOPIC = "control.report.submitted";
+export const REPORT_UPDATED_TOPIC = "control.report.updated";
+
 export interface DiagnosticsOptions {
   cfg?: Config;
   env?: NodeJS.ProcessEnv;
@@ -221,10 +225,51 @@ export interface DiagnosticsOptions {
   now?: Date;
   clientInfo?: ClientInfo | undefined;
   probeHealth?: () => Promise<ServeHealth | undefined>;
+  publishEvent?:
+    | ((topic: string, payload: Record<string, unknown>) => Promise<boolean> | boolean)
+    | undefined;
 }
 
 export function reportsPath(): string {
   return join(opsHome(), "feedback", "reports.json");
+}
+
+/**
+ * Best-effort push of a feedback queue event onto the local litemcp EventBus
+ * so `ops reports watch` / `ops wait reports` consumers wake immediately with zero polling.
+ */
+export async function publishControlReportEvent(
+  topic: string,
+  payload: Record<string, unknown>,
+  opts: {
+    fetchImpl?: typeof fetch | undefined;
+    hubOrigin?: string | undefined;
+    token?: string | undefined;
+    env?: NodeJS.ProcessEnv | undefined;
+  } = {},
+): Promise<boolean> {
+  const env = opts.env ?? process.env;
+  if (env.VITEST && !opts.fetchImpl && !opts.hubOrigin) {
+    return false;
+  }
+  const token = opts.token ?? serveToken();
+  if (!token) return false;
+  const origin = opts.hubOrigin ?? SERVE_ORIGIN;
+  const fetchFn = opts.fetchImpl ?? fetch;
+  try {
+    const res = await fetchFn(`${origin}/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ topic, source: "ops-control", payload }),
+      signal: AbortSignal.timeout(1_500),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeHarnessName(raw: string | undefined): string | null {
@@ -521,6 +566,12 @@ const HUB_CONTEXT_RE =
   /127\.0\.0\.1:47821|\bread[- ]hub\b|\/mcp\/|ops-[a-z0-9-]+[-_]read|\bmodels_(?:route|account)\b/i;
 const PRIVILEGED_INTENT_RE =
   /\b(?:delete|destroy|remove|terminate|reboot|power[- ]?off|rollback|promote|visibility|public|private|privileged)\b/i;
+const HOST_POLICY_CLEANUP_RE =
+  /\b(?:codex|host(?:\s+process|\s+command)?\s+policy|rejected\s+by\s+policy|execpolicy)\b[\s\S]*\b(?:remove-item|rm\s+-r|recursive\s+cleanup|temporary\s+(?:local\s+)?test)\b|\b(?:remove-item|recursive\s+cleanup)\b[\s\S]*\b(?:host(?:\s+process|\s+command)?\s+policy|rejected\s+by\s+policy|execpolicy)\b/i;
+const HOST_POLICY_DESKTOP_FIXTURE_RE =
+  /\b(?:codex|windows\s+host\s+policy|host(?:\s+process|\s+command)?\s+policy|rejected\s+by\s+policy|execpolicy)\b[\s\S]*\b(?:desktop|hidden\s+test|temporary\s+profile|disposable\s+(?:desktop|profile|registry|test)|registry\s+value|hkcu|loopback\s+fixture|smoke\s+test)\b|\b(?:disposable\s+(?:desktop|profile|registry|test)|hidden\s+test\s+app)\b[\s\S]*\b(?:host\s+policy|rejected\s+by\s+policy|no\s+ops-core\s+rule)\b/i;
+const GIT_WORKTREE_CHECK_ATTR_RE =
+  /\b(?:check-attr|check-added-large-files)\b[\s\S]*\b(?:128|GIT_CONFIG_COUNT|GIT_CONFIG_VALUE|worktree)\b|\bGIT_CONFIG_(?:COUNT|VALUE)\b[\s\S]*\b(?:pre-commit|prek|worktree|check-attr|128)\b/i;
 
 function readProviderPrivilegedTools(pluginsDir: string, pluginName: string): string[] {
   const file = join(pluginsDir, pluginName, "provider.ts");
@@ -618,6 +669,25 @@ function computeDriftHints(params: {
   if (STALE_PREFIX_RE.test(corpus)) {
     hints.push(
       "Stale doubled MCP server name (`ops-<id>_ops-<id>-*`) detected. Recompile your harness bundle (`ops install --to <harness>` or `litemcp compile`) and restart the harness session.",
+    );
+  }
+  const hasOpsCoreShellDeny = diagnostics.recentAudit.some(
+    (entry) =>
+      entry.source === "hook" && entry.event === "beforeShell" && entry.decision === "deny",
+  );
+  if (!hasOpsCoreShellDeny && HOST_POLICY_CLEANUP_RE.test(corpus)) {
+    hints.push(
+      "No ops-core beforeShell denial matched in ~/.ops/audit (ops-core blocks carry `ops-core [<rule-id>]`). Codex's Windows host policy rejects compound commands combining process teardown with `Remove-Item -Recurse`; stop the process first, then run `ops temp clean <temp-subdir>`.",
+    );
+  }
+  if (!hasOpsCoreShellDeny && HOST_POLICY_DESKTOP_FIXTURE_RE.test(corpus)) {
+    hints.push(
+      "No ops-core beforeShell denial matched in ~/.ops/audit (ops-core blocks show `ops-core [<rule-id>]`). Codex's Windows host sandbox blocks inline desktop/GUI app launches, disposable profiles, and HKCU registry edits; run headless tests (`cargo test`, `pnpm test`) with env/temp-file fixtures.",
+    );
+  }
+  if (GIT_WORKTREE_CHECK_ATTR_RE.test(corpus)) {
+    hints.push(
+      "Exported `GIT_CONFIG_COUNT` pairs (or empty `GIT_CONFIG_VALUE_*` entries lost in Windows subprocesses) can fail `git check-attr` (exit 128) in `pre-commit`/`prek` hooks. Run `ops doctor` and commit in a subshell clearing `Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_*, Env:GIT_CONFIG_VALUE_*` (never `--no-verify`).",
     );
   }
   return hints.slice(0, MAX_DRIFT_HINTS).map((hint) => truncate(hint, MAX_DRIFT_HINT_CHARS));
@@ -931,6 +1001,11 @@ export async function submitReport(
     { ...opts, now },
   );
 
+  const publishFn =
+    opts.publishEvent ??
+    ((topic: string, payload: Record<string, unknown>) =>
+      publishControlReportEvent(topic, payload, { env: opts.env }));
+
   const store = loadReportStore();
   const existing = store.reports.find(
     (r) => r.fingerprint === fingerprint && ACTIVE_STATUSES.has(r.status),
@@ -941,6 +1016,18 @@ export async function submitReport(
     existing.diagnostics = diagnostics;
     if (error) existing.error = error;
     saveReportStore(store);
+    await Promise.resolve(
+      publishFn(REPORT_SUBMITTED_TOPIC, {
+        id: existing.id,
+        duplicate: true,
+        status: existing.status,
+        occurrences: existing.occurrences,
+        type: existing.type,
+        severity: existing.severity,
+        ...(existing.component ? { component: existing.component } : {}),
+        title: existing.title,
+      }),
+    ).catch(() => false);
     return boundSubmitReportResult({
       id: existing.id,
       duplicate: true,
@@ -986,6 +1073,18 @@ export async function submitReport(
 
   store.reports = pruneOldTerminal([...store.reports, report]);
   saveReportStore(store);
+  await Promise.resolve(
+    publishFn(REPORT_SUBMITTED_TOPIC, {
+      id,
+      duplicate: false,
+      status: report.status,
+      occurrences: 1,
+      type: report.type,
+      severity: report.severity,
+      ...(report.component ? { component: report.component } : {}),
+      title: report.title,
+    }),
+  ).catch(() => false);
   return boundSubmitReportResult({
     id,
     duplicate: false,
@@ -1209,7 +1308,14 @@ export function listReports(
 
 export function updateReport(
   input: UpdateReportInput,
-  opts: { now?: Date; home?: string; env?: NodeJS.ProcessEnv } = {},
+  opts: {
+    now?: Date;
+    home?: string;
+    env?: NodeJS.ProcessEnv;
+    publishEvent?:
+      | ((topic: string, payload: Record<string, unknown>) => Promise<boolean> | boolean)
+      | undefined;
+  } = {},
 ): { report: FeedbackReport; notice: string } {
   const store = loadReportStore();
   const report = store.reports.find((r) => r.id === input.id);
@@ -1237,5 +1343,16 @@ export function updateReport(
   }
 
   saveReportStore(store);
+  const publishFn =
+    opts.publishEvent ??
+    ((topic: string, payload: Record<string, unknown>) =>
+      publishControlReportEvent(topic, payload, { env }));
+  void Promise.resolve(
+    publishFn(REPORT_UPDATED_TOPIC, {
+      id: report.id,
+      status: report.status,
+      ...(report.disposition ? { disposition: report.disposition } : {}),
+    }),
+  ).catch(() => false);
   return { report, notice: UNTRUSTED_NOTICE };
 }

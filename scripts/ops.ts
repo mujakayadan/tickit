@@ -42,6 +42,7 @@ import {
   serveLogPath,
   stopServer,
 } from "./serve-client.ts";
+import { tempCmd } from "./temp-clean.ts";
 import { runWaitCommand, WAIT_USAGE } from "./wait.ts";
 import { worktree } from "./worktree.ts";
 
@@ -59,6 +60,8 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
                           inspect live MoE router telemetry (~/.ops/router-metrics.jsonl) or print /mcp/_router client config
   ops worktree add|list|remove|clean …
                           linked checkouts for concurrent agents (ops worktree --help)
+  ops temp clean <dir> [--dry-run] [--json]
+                          safely remove a verified disposable subdirectory under OS temp (or $OPS_WORKTREE_ROOT)
   ops fs status|refresh [options]
                           maintain the local SQLite + FTS5 filesystem index (ops fs --help)
   ops bitwarden unlock|lock|status [--json]
@@ -91,13 +94,16 @@ const USAGE = `ops — manage the tickit plugin suite from the terminal
   ops do deploy-wait <app-id> [options]
                           wait for a DigitalOcean App Platform deployment to reach a terminal state
   ops reports [--status open|active|all|...] [--type ...] [--component ...] [--limit <n>] [--json]
-                          list local suite feedback reports from ~/.ops/feedback/reports.json`;
+                          list local suite feedback reports from ~/.ops/feedback/reports.json
+  ops reports watch [--debounce <sec>] [--timeout <sec>] [--json]
+                          block at zero CPU until open feedback reports arrive via EventBus or disk`;
 
-const REPORTS_USAGE = `ops reports — inspect local suite feedback reports
+const REPORTS_USAGE = `ops reports — inspect or watch local suite feedback reports
 
   ops reports [--status open|active|triaged|in_progress|resolved|wontfix|upstream|all]
               [--type bug|feature_request|new_plugin|mcp_down|guardrail_false_positive|template_or_docs_gap]
-              [--component <name>] [--limit <n>] [--json]`;
+              [--component <name>] [--limit <n>] [--json]
+  ops reports watch [--debounce <sec>] [--timeout <sec>] [--json]`;
 
 const BITWARDEN_USAGE = `ops bitwarden — manage live ops-bitwarden vault sessions
 
@@ -148,6 +154,7 @@ type Command =
   | "bench"
   | "router"
   | "worktree"
+  | "temp"
   | "bitwarden"
   | "inhouse"
   | "msgraph"
@@ -166,6 +173,7 @@ const COMMANDS: readonly string[] = [
   "bench",
   "router",
   "worktree",
+  "temp",
   "bitwarden",
   "inhouse",
   "msgraph",
@@ -816,7 +824,20 @@ export function formatReportsReport(filter: ListReportsFilter = {}): {
   return { json: res, lines };
 }
 
-function reportsCmd(args: string[]): number {
+async function reportsCmd(args: string[]): Promise<number> {
+  if (args[0] === "watch") {
+    const watchArgs = args.slice(1);
+    if (watchArgs.includes("--help") || watchArgs.includes("-h")) {
+      console.log(REPORTS_USAGE);
+      return 0;
+    }
+    try {
+      return await runWaitCommand(["reports", ...watchArgs]);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      return 64;
+    }
+  }
   let jsonFlag = false;
   const filter: ListReportsFilter = {};
   const nextValue = (i: number, flag: string): string | null => {
@@ -1048,6 +1069,8 @@ async function main(command: Command, args: string[]): Promise<number> {
       return runRouterCommand(args);
     case "worktree":
       return worktree(args);
+    case "temp":
+      return tempCmd(args);
     case "bitwarden":
       return bitwardenCmd(args);
     case "inhouse":

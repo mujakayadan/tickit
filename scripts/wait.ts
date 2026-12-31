@@ -4,14 +4,24 @@
  * instead of chaining polling timers.
  */
 import { spawnSync } from "node:child_process";
+import { type FSWatcher, mkdirSync, watch } from "node:fs";
+import { dirname } from "node:path";
 import { resolveBinary } from "../packages/core/cli.ts";
 import { SERVE_ORIGIN, serveToken } from "../packages/core/suite.ts";
+import {
+  type ListReportsResult,
+  listReports,
+  REPORT_SUBMITTED_TOPIC,
+  reportsPath,
+} from "../plugins/ops-control/reports.ts";
 import { formatHubUnavailableError, isHubConnectionRefused } from "./serve-client.ts";
 
 export const DEFAULT_WAIT_TIMEOUT_SEC = 900;
 export const DEFAULT_WAIT_INTERVAL_SEC = 10;
 export const DEFAULT_PASS_SETTLE_SEC = 10;
 export const MAX_BACKOFF_INTERVAL_SEC = 30;
+export const DEFAULT_REPORT_DEBOUNCE_SEC = 15;
+export const MAX_REPORT_COALESCE_SEC = 60;
 const PR_REF_RE = /^([A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100})#([1-9][0-9]*)$/;
 
 export const WAIT_USAGE = `ops wait — event-driven waiters for CI checks, deployments, and hub events
@@ -20,6 +30,7 @@ export const WAIT_USAGE = `ops wait — event-driven waiters for CI checks, depl
   ops wait run <owner/repo> <run-id> [--settle <sec>] [--timeout <sec>] [--interval <sec>] [--no-fail-fast] [--json]
   ops wait vercel <deployment-id-or-url> [--timeout <sec>] [--interval <sec>] [--json]
   ops wait do <app-id> [--deployment <id>] [--timeout <sec>] [--interval <sec>] [--json]
+  ops wait reports [--debounce <sec>] [--timeout <sec>] [--json]
   ops wait event --topic <pattern> [--after-seq <n>] [--timeout <sec>] [--json]
   ops wait publish --topic <topic> [--source <src>] [--payload <json>]
 
@@ -27,6 +38,7 @@ Aliases:
   ops github pr-wait <owner/repo>#<n> [options]
   ops vercel deploy-wait <deployment-id-or-url> [options]
   ops do deploy-wait <app-id> [options]
+  ops reports watch [--debounce <sec>] [--timeout <sec>] [--json]
 
 Exit codes:
   0    completed / passed / ready
@@ -881,6 +893,223 @@ export async function waitForHubEvent(
   }
 }
 
+export interface ReportWatchDeps extends WaitDeps {
+  listOpenReports?: (() => ListReportsResult) | undefined;
+  watchDir?: string | undefined;
+  disableFsWatch?: boolean | undefined;
+}
+
+function openReportSignature(res: ListReportsResult): string {
+  return res.reports.map((r) => `${r.id}:${r.occurrences}:${r.updatedAt}`).join("|");
+}
+
+function newestReportTimestampMs(res: ListReportsResult): number {
+  let newest = 0;
+  for (const r of res.reports) {
+    const ts = Date.parse(r.updatedAt);
+    if (!Number.isNaN(ts) && ts > newest) newest = ts;
+  }
+  return newest;
+}
+
+/**
+ * Event-driven queue consumer for `ops reports watch` / `ops wait reports`.
+ * - Drains existing open reports immediately (coalescing only if the newest item arrived within debounceSec).
+ * - When open count is 0, blocks at 0% CPU on both local hub `/events/wait` (`control.report.submitted`)
+ *   and `fs.watch` on `~/.ops/feedback/` with no polling loop or empty-queue LLM wakeups.
+ * - Coalesces bursty multi-report submissions across `debounceSec` (up to `MAX_REPORT_COALESCE_SEC`)
+ *   so simultaneous reports from one turn batch into a single triage wakeup.
+ */
+export async function waitForOpenReports(
+  options: {
+    debounceSec?: number | undefined;
+    timeoutSec?: number | undefined;
+    json?: boolean | undefined;
+  } = {},
+  deps: ReportWatchDeps = {},
+): Promise<number> {
+  const origin = deps.hubOrigin ?? SERVE_ORIGIN;
+  const token = deps.token ?? serveToken();
+  const fetchFn = deps.fetchImpl ?? fetch;
+  const nowMs = deps.nowMs ?? (() => Date.now());
+  const sleepFn = deps.sleepMs ?? abortableSleep;
+  const stdout = deps.stdout ?? ((line: string) => console.log(line));
+  const readOpen = deps.listOpenReports ?? (() => listReports({ status: "open", limit: 100 }));
+
+  const debounceMs = Math.max(0, (options.debounceSec ?? DEFAULT_REPORT_DEBOUNCE_SEC) * 1000);
+  const maxCoalesceMs = Math.max(debounceMs, MAX_REPORT_COALESCE_SEC * 1000);
+  const startedAt = nowMs();
+  const deadline =
+    options.timeoutSec !== undefined && options.timeoutSec > 0
+      ? startedAt + options.timeoutSec * 1000
+      : Number.POSITIVE_INFINITY;
+
+  let wakeAc: AbortController | undefined;
+  let fsTriggered = false;
+  let watcher: FSWatcher | undefined;
+  let afterSeq: number | undefined;
+
+  const signalFsWake = (): void => {
+    fsTriggered = true;
+    wakeAc?.abort();
+  };
+
+  if (!deps.disableFsWatch) {
+    const dir = deps.watchDir ?? dirname(reportsPath());
+    try {
+      mkdirSync(dir, { recursive: true });
+      watcher = watch(dir, (_eventType, filename) => {
+        if (!filename || filename.startsWith("reports.json")) {
+          signalFsWake();
+        }
+      });
+      watcher.on("error", () => {
+        // Ignore transient directory watch errors; hub /events/wait remains active.
+      });
+    } catch {
+      // Directory watch unavailable in restricted sandbox; rely on hub /events/wait.
+    }
+  }
+
+  const waitNextSignal = async (maxWaitMs: number): Promise<void> => {
+    if (maxWaitMs <= 0) return;
+    if (fsTriggered) {
+      fsTriggered = false;
+      return;
+    }
+    const ac = new AbortController();
+    wakeAc = ac;
+    try {
+      if (token) {
+        const chunkMs = Math.min(60_000, Math.max(50, maxWaitMs));
+        const url = new URL(`${origin}/events/wait`);
+        url.searchParams.set("topic", REPORT_SUBMITTED_TOPIC);
+        url.searchParams.set("timeoutMs", String(chunkMs));
+        if (afterSeq !== undefined) url.searchParams.set("afterSeq", String(afterSeq));
+        const timeoutSignal = AbortSignal.timeout(chunkMs + 5_000);
+        const combinedSignal = AbortSignal.any([ac.signal, timeoutSignal]);
+        try {
+          const res = await fetchFn(url.toString(), {
+            headers: authHeaders(token),
+            signal: combinedSignal,
+          });
+          if (res.ok) {
+            const body = (await res.json()) as {
+              matched?: boolean;
+              lastSeq?: number;
+              event?: { seq?: number };
+            };
+            if (typeof body.event?.seq === "number") {
+              afterSeq = body.event.seq;
+            } else if (typeof body.lastSeq === "number" && afterSeq === undefined) {
+              afterSeq = body.lastSeq;
+            }
+            fsTriggered = false;
+            return;
+          }
+        } catch {
+          if (ac.signal.aborted) {
+            fsTriggered = false;
+            return;
+          }
+          // Hub unreachable or restarting; fall back to passive abortable sleep woken by fs.watch.
+        }
+      }
+      await sleepFn(Math.min(15_000, maxWaitMs), ac.signal);
+      fsTriggered = false;
+    } finally {
+      if (wakeAc === ac) wakeAc = undefined;
+    }
+  };
+
+  const coalesceBatch = async (
+    initial: ListReportsResult,
+    initialQuietMs: number,
+  ): Promise<ListReportsResult> => {
+    if (initialQuietMs <= 0) return readOpen();
+    const coalesceStart = nowMs();
+    let latest = initial;
+    let sig = openReportSignature(latest);
+    let quietRemainingMs = initialQuietMs;
+
+    while (quietRemainingMs > 0) {
+      const capRemainingMs = coalesceStart + maxCoalesceMs - nowMs();
+      const deadlineRemainingMs = deadline - nowMs();
+      const waitMs = Math.min(quietRemainingMs, capRemainingMs, deadlineRemainingMs);
+      if (waitMs <= 0) break;
+
+      const beforeWait = nowMs();
+      await waitNextSignal(waitMs);
+      latest = readOpen();
+      if (latest.count === 0) return latest;
+
+      const nextSig = openReportSignature(latest);
+      if (nextSig !== sig) {
+        sig = nextSig;
+        quietRemainingMs = debounceMs;
+      } else {
+        quietRemainingMs -= Math.max(1, nowMs() - beforeWait);
+      }
+    }
+    return readOpen();
+  };
+
+  const emitFound = (res: ListReportsResult): number => {
+    if (options.json) {
+      stdout(JSON.stringify(res, null, 2));
+    } else {
+      const lines = [
+        `OPEN_REPORTS ${res.count} (${res.path})`,
+        ...res.reports.map(
+          (r) =>
+            `  ${r.id}  ${r.type.padEnd(24)} ${(r.component ?? "-").padEnd(16)} x${String(r.occurrences).padEnd(3)} ${r.title}`,
+        ),
+      ];
+      stdout(lines.join("\n"));
+    }
+    return 0;
+  };
+
+  try {
+    // Check backlog immediately after arming fs.watch so zero events are missed.
+    let current = readOpen();
+    if (current.count > 0) {
+      const newestMs = newestReportTimestampMs(current);
+      const ageMs = newestMs > 0 ? Math.max(0, nowMs() - newestMs) : debounceMs;
+      const remainingQuietMs = ageMs < debounceMs ? debounceMs - ageMs : 0;
+      const settled = await coalesceBatch(current, remainingQuietMs);
+      if (settled.count > 0) {
+        return emitFound(settled);
+      }
+    }
+
+    while (true) {
+      const remainingMs = deadline - nowMs();
+      if (remainingMs <= 0) {
+        if (options.json) {
+          stdout(
+            JSON.stringify({ matched: false, count: 0, topic: REPORT_SUBMITTED_TOPIC }, null, 2),
+          );
+        } else {
+          stdout("TIMEOUT waiting for open feedback reports");
+        }
+        return 124;
+      }
+      await waitNextSignal(remainingMs);
+      current = readOpen();
+      if (current.count > 0) {
+        const settled = await coalesceBatch(current, debounceMs);
+        if (settled.count > 0) {
+          return emitFound(settled);
+        }
+      }
+    }
+  } finally {
+    watcher?.close();
+    wakeAc?.abort();
+  }
+}
+
 function takeFlag(args: string[], i: number, flag: string): { value: string; nextIndex: number } {
   const value = args[i + 1];
   if (value === undefined || value.startsWith("--")) {
@@ -907,6 +1136,7 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
 
   let timeoutSec: number | undefined;
   let intervalSec: number | undefined;
+  let debounceSec: number | undefined;
   let failFast = true;
   let json = false;
   let topic: string | undefined;
@@ -936,7 +1166,20 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
       failFast = false;
     } else if (arg === "--timeout") {
       const taken = takeFlag(rest, i, "--timeout");
-      timeoutSec = parsePositiveInt(taken.value, "--timeout");
+      const parsed = Number(taken.value);
+      if ((sub === "reports" || sub === "report") && Number.isInteger(parsed) && parsed === 0) {
+        timeoutSec = 0;
+      } else {
+        timeoutSec = parsePositiveInt(taken.value, "--timeout");
+      }
+      i = taken.nextIndex;
+    } else if (arg === "--debounce") {
+      const taken = takeFlag(rest, i, "--debounce");
+      const parsed = Number(taken.value);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 300) {
+        throw new Error(`--debounce must be an integer 0..300, got "${taken.value}"`);
+      }
+      debounceSec = parsed;
       i = taken.nextIndex;
     } else if (arg === "--interval") {
       const taken = takeFlag(rest, i, "--interval");
@@ -1070,6 +1313,10 @@ export async function runWaitCommand(argv: string[], deps: WaitDeps = {}): Promi
         { appId, deploymentId, timeoutSec, intervalSec, json },
         deps,
       );
+    }
+    case "reports":
+    case "report": {
+      return await waitForOpenReports({ debounceSec, timeoutSec, json }, deps);
     }
     case "event": {
       if (!topic) throw new Error(`--topic <pattern> is required.\n\n${WAIT_USAGE}`);

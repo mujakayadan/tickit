@@ -1,9 +1,19 @@
 import {
+  AI_GATEWAY_EXPIRATIONS,
+  AI_GATEWAY_REFRESH_PERIODS,
+  createAiGatewayKeyBlind,
+  runAiGatewayPreflight,
+} from "./ai-gateway.ts";
+import { assertBlindEnvFilePath } from "./lib/core/blind-secrets.ts";
+import { absPath } from "./lib/core/paths.ts";
+import {
   bool,
   dict,
   int,
+  list,
   obj,
   oneOf,
+  PATTERNS,
   pick,
   str,
   ToolError,
@@ -25,7 +35,7 @@ const limit = (def = 20) => int("Maximum results.", { minimum: 1, maximum: 100, 
 
 // Endpoints that return decrypted secret values or credential material.
 const SECRET_PATHS =
-  /\/env\/[^/]+$|decrypt|\/secrets?\b|\/tokens?\/[^/]+$|\/integrations\/.*\/token/i;
+  /\/env\/[^/]+$|decrypt|\/secrets?\b|\/tokens?\/[^/]+$|\/api-keys(?:\b|\/)|\/integrations\/.*\/token/i;
 
 type Query = Record<string, string | number | undefined>;
 
@@ -284,6 +294,42 @@ const tools = [
       return apiGet(ctx, a.path, query);
     },
   }),
+  tool({
+    name: "vercel_ai_gateway_preflight",
+    title: "AI Gateway eligibility and ZDR preflight",
+    tier: "read",
+    description:
+      "Read-only Vercel AI Gateway preflight: inspects team billing plan and free-tier constraints (`403 customer_verification_required` payment verification and free-tier model limits), active API key metadata (zero key material), spend budgets, team routing/deny rules, optional target `model` Zero Data Retention (`zdr`, `audited_zdr`, `no_training`) provider endpoint eligibility, and recent 4xx gateway failures.",
+    input: obj({
+      model: str(
+        "Optional model slug (`creator/model`, e.g. 'openai/gpt-4o-mini', or 'vmc/<slug>') to check eligibility and provider endpoints.",
+        {
+          pattern: "^[a-z0-9][a-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._:-]{0,120}$",
+        },
+      ),
+      query: str(
+        "Optional search filter when browsing eligible models without an exact model slug.",
+        {
+          minLength: 1,
+          maxLength: 100,
+        },
+      ),
+      requireZdr: bool("Require Zero Data Retention (ZDR) provider endpoint support.", false),
+      requireAuditedZdr: bool("Require third-party Audited ZDR provider endpoint support.", false),
+      requireNoTraining: bool("Require no-prompt-training provider guarantees.", false),
+      includeRecentErrors: bool(
+        "Inspect recent 401/402/403/429 AI Gateway request failures from the last 24h.",
+        true,
+      ),
+      limit: int("Maximum matching catalog models when browsing without `model`.", {
+        minimum: 1,
+        maximum: 50,
+        default: 15,
+      }),
+    }),
+    scope: teamScope,
+    run: (a, ctx) => runAiGatewayPreflight(a, ctx, apiGet),
+  }),
 
   tool({
     name: "vercel_redeploy_preview",
@@ -296,6 +342,101 @@ const tools = [
     summarize: (a) => `redeploy ${a.deployment} → preview`,
     run: (a, { cli }) =>
       cli(["redeploy", a.deployment, "--target", "preview", "--no-wait"], { parse: "text" }),
+  }),
+  tool({
+    name: "vercel_ai_gateway_key_create",
+    title: "Create AI Gateway API key with blind delivery",
+    tier: "write",
+    description:
+      'Blindly mint a Vercel AI Gateway API key (`vercel ai-gateway api-keys create`) and deliver the one-time secret straight into a `0o600` `.env` file (`envFile`) and/or an unlocked Bitwarden login item (`bitwardenSave`). Never returns raw key material or key length. Requires explicit user approval, at least one blind delivery destination, and typed confirm matching "ai-gateway-key:<name>".',
+    input: obj(
+      {
+        name: str("Human-readable name for the new AI Gateway API key.", {
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$",
+        }),
+        expiration: oneOf(
+          AI_GATEWAY_EXPIRATIONS,
+          "How long the key remains valid ('none' never expires; ask the user when unspecified).",
+        ),
+        amount: int("Optional spend budget limit in USD (minimum 1).", {
+          minimum: 1,
+          maximum: 1_000_000,
+        }),
+        refreshPeriod: oneOf(
+          AI_GATEWAY_REFRESH_PERIODS,
+          "Optional budget reset cadence (requires `amount`).",
+        ),
+        includeByok: bool("Also count BYOK provider usage toward `amount`.", false),
+        alertThresholds: list(
+          int("Spend alert percentage (50, 75, or 100).", { minimum: 50, maximum: 100 }),
+          "Optional spend alert thresholds (subset of 50, 75, 100; requires `amount`).",
+          { minItems: 1, maxItems: 3 },
+        ),
+        tokenPass: bool(
+          "Scope the key exclusively to Vercel Token Pass credits and models.",
+          false,
+        ),
+        zdrExempt: bool(
+          "Exempt the key from the team's ZDR-only model restriction (team owners only).",
+          false,
+        ),
+        envFile: obj(
+          {
+            path: absPath(
+              "Absolute path to target .env file (.env, .env.<suffix>, or <name>.env) written at 0o600.",
+            ),
+            envKey: str("Environment variable name to write (defaults to AI_GATEWAY_API_KEY).", {
+              pattern: "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
+              default: "AI_GATEWAY_API_KEY",
+            }),
+          },
+          ["path"],
+        ),
+        bitwardenSave: obj(
+          {
+            name: str("Display name for the new Bitwarden login item.", {
+              minLength: 1,
+              maxLength: 200,
+            }),
+            username: str("Optional username or label on the Bitwarden login item.", {
+              maxLength: 200,
+            }),
+            folderId: str("Optional Bitwarden folder UUID.", { pattern: PATTERNS.uuid }),
+            organizationId: str("Optional Bitwarden organization UUID.", {
+              pattern: PATTERNS.uuid,
+            }),
+          },
+          ["name"],
+        ),
+        confirm: str(
+          'Typed confirmation. Must equal "ai-gateway-key:<name>" after explicit user approval.',
+          { minLength: 16, maxLength: 160 },
+        ),
+      },
+      ["name", "expiration", "confirm"],
+    ),
+    scope: (a, pcfg) => {
+      const teamErr = teamScope(a, pcfg);
+      if (teamErr) return teamErr;
+      if (a.envFile) {
+        try {
+          assertBlindEnvFilePath(a.envFile.path, pcfg.scope.allowedRoots, "vercel");
+        } catch (err) {
+          return (err as Error).message;
+        }
+      }
+      return undefined;
+    },
+    summarize: (a) => {
+      const targets = [
+        a.envFile ? `${a.envFile.path} (${a.envFile.envKey ?? "AI_GATEWAY_API_KEY"})` : "",
+        a.bitwardenSave ? `Bitwarden "${a.bitwardenSave.name}"` : "",
+      ].filter(Boolean);
+      const budget =
+        a.amount !== undefined ? `, $${String(a.amount)}/${a.refreshPeriod ?? "none"}` : "";
+      return `create AI Gateway key "${a.name}" (expires: ${a.expiration}${budget}) → ${targets.join(" + ") || "(missing target)"}`;
+    },
+    run: (a, ctx) => createAiGatewayKeyBlind(a, ctx),
   }),
 
   tool({
@@ -382,6 +523,19 @@ const shellRules: ShellRule[] = [
     re: new RegExp(`${vc}api\\b.*(-X|--method)\\s*(POST|PUT|PATCH|DELETE)\\b`, "i"),
     reason: "Mutating Vercel API call.",
   },
+  {
+    id: "vercel-ai-gateway-key-create",
+    decision: "deny",
+    re: /\b(vercel|vc)(\.cmd|\.ps1|\.exe)?\b[^;&|]*\bai-gateway\s+api-keys\s+create\b/i,
+    reason:
+      "Creating an AI Gateway API key in the shell prints the plaintext secret key into agent context. Use vercel_ai_gateway_key_create for blind delivery into .env or Bitwarden.",
+  },
+  {
+    id: "vercel-ai-gateway-mutate",
+    decision: "ask",
+    re: /\b(vercel|vc)(\.cmd|\.ps1|\.exe)?\b[^;&|]*\bai-gateway\s+(?:api-keys\s+(?:revoke|remove|rm|delete)|budgets\s+(?:set|remove)|rules\s+(?:add|update|edit|remove)|virtual-models\s+(?:create|update|edit|delete|remove|restore)|private-inference\s+\S+\s+(?:create|update|delete)|setup)\b/i,
+    reason: "Mutating Vercel AI Gateway keys, budgets, routing rules, or local agent setup.",
+  },
 ];
 
 const provider: Provider = {
@@ -397,9 +551,9 @@ const provider: Provider = {
   baseArgs: ["--non-interactive"],
   baseEnv: { NO_COLOR: "1", FORCE_COLOR: "0" },
   instructions: {
-    read: "Read-only Vercel access (projects, deployments, build logs, env var names, domains).",
+    read: "Read-only Vercel access (projects, deployments, build logs, env var names, domains, and AI Gateway eligibility/ZDR/free-tier preflight).",
     write:
-      "Vercel write access. Preview redeploys need approval; production changes are privileged and need typed confirmation.",
+      "Vercel write access (preview redeploys and blind AI Gateway API key provisioning to .env or Bitwarden). Preview redeploys and blind key creation need approval; production changes are privileged and need typed confirmation.",
   },
   tools,
   shellRules,

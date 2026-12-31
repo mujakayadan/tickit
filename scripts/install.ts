@@ -15,9 +15,17 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveBinary } from "../packages/core/cli.ts";
 import { loadConfig, opsHome } from "../packages/core/config.ts";
-import { ALWAYS_ON, SERVE_TOKEN_ENV, serveTokenPath } from "../packages/core/suite.ts";
-import { REPO_ROOT } from "./lib.ts";
-import { ensureServer, hubListenerPid, stopServer } from "./serve-client.ts";
+import {
+  ALWAYS_ON,
+  SERVE_TOKEN_ENV,
+  type ServeHealth,
+  serveHealth,
+  serveTokenPath,
+  suitePlugins,
+} from "../packages/core/suite.ts";
+import { compiledBundles } from "../plugins/ops-control/reports.ts";
+import { PLUGINS_DIR, REPO_ROOT } from "./lib.ts";
+import { ensureServer, type HubListener, hubListenerPid, stopServer } from "./serve-client.ts";
 
 export type HarnessTarget =
   | "cursor"
@@ -752,6 +760,85 @@ function registerCodexPlugins(outDir: string): void {
   console.log(`installed ${names.length} Tickit plugins in Codex`);
 }
 
+export interface ReconcileHubDeps {
+  probeHealth?: (() => Promise<ServeHealth | undefined>) | undefined;
+  probeListener?: (() => Promise<HubListener>) | undefined;
+  stop?: (() => Promise<boolean>) | undefined;
+  ensure?: (() => Promise<ServeHealth | undefined>) | undefined;
+  installedTargets?: readonly string[] | undefined;
+  expectedServers?: readonly string[] | undefined;
+}
+
+/**
+ * Keep an already-healthy read hub running across `ops install` when all expected provider routes
+ * are mounted (preventing transient `mcp_down` failures for concurrent HTTP-hub sessions while
+ * `scripts/hub.ts` hot-reloads changed plugins), and always ensure the hub is up whenever it was
+ * already listening or any direct HTTP-hub harness (`codex`, `cursor`, etc.) is installed.
+ */
+export async function reconcileReadHubAfterInstall(
+  targets: readonly HarnessTarget[],
+  deps: ReconcileHubDeps = {},
+): Promise<{
+  action: "kept" | "restarted" | "started" | "stopped" | "noop";
+  health?: ServeHealth | undefined;
+  message?: string | undefined;
+}> {
+  const probeHealth = deps.probeHealth ?? (() => serveHealth(300));
+  const probeListener = deps.probeListener ?? (() => hubListenerPid(300));
+  const stop = deps.stop ?? (() => stopServer());
+  const ensure = deps.ensure ?? (() => ensureServer());
+  const installed = deps.installedTargets ?? compiledBundles().map((b) => b.target);
+  const expectedServers =
+    deps.expectedServers ??
+    suitePlugins(PLUGINS_DIR, loadConfig().suite.disabledPlugins)
+      .filter((p) => p.enabled && p.provider)
+      .map((p) => p.name.replace(/^ops-/, ""));
+
+  const health = await probeHealth();
+  if (health) {
+    const mounted = new Set(health.servers);
+    const hasAllExpected = expectedServers.every((s) => mounted.has(s));
+    if (hasAllExpected) {
+      return {
+        action: "kept",
+        health,
+        message: `read hub healthy (pid ${health.pid}, ${health.servers.length} servers; plugin changes hot-reload automatically)`,
+      };
+    }
+  }
+
+  const listener = health ? { listening: true, pid: health.pid } : await probeListener();
+  const hasHttpHubHarness = [...targets, ...installed].some((t) => t !== "antigravity");
+
+  if (listener.listening) {
+    const stopped = await stop();
+    if (!stopped) {
+      return { action: "noop" };
+    }
+    const restarted = await ensure();
+    return {
+      action: restarted ? "restarted" : "stopped",
+      health: restarted,
+      message: restarted
+        ? `restarted the read hub (pid ${restarted.pid}, ${restarted.servers.length} servers)`
+        : "stopped the running read hub; run `ops serve --background` to start an updated one",
+    };
+  }
+
+  if (hasHttpHubHarness) {
+    const started = await ensure();
+    if (started) {
+      return {
+        action: "started",
+        health: started,
+        message: `started the read hub (pid ${started.pid}, ${started.servers.length} servers)`,
+      };
+    }
+  }
+
+  return { action: "noop" };
+}
+
 const USAGE = `Usage: ops install [--uninstall] [--no-user-env] [--profile <starter|dev|full>] [--to <harness>] [--out <dir>]
 
 Sets up ~/.ops/ (bin launchers, serve.token, config.json) and optionally compiles
@@ -953,22 +1040,9 @@ if ([Environment]::GetEnvironmentVariable('${SERVE_TOKEN_ENV}', 'User') -ne $tok
       }
       if (target === "codex") registerCodexPlugins(targetOut);
     }
-    if ((await hubListenerPid(300)).listening && (await stopServer())) {
-      if (targets.includes("codex") || targets.includes("cursor")) {
-        const restarted = await ensureServer();
-        console.log(
-          restarted
-            ? `restarted the read hub (pid ${restarted.pid}, ${restarted.servers.length} servers)`
-            : "stopped the running read hub; run `ops serve --background` to start an updated one",
-        );
-      } else {
-        console.log("stopped the running read hub so the next MCP call starts an updated one");
-      }
-    } else if (targets.includes("codex") || targets.includes("cursor")) {
-      const started = await ensureServer();
-      if (started) {
-        console.log(`started the read hub (pid ${started.pid}, ${started.servers.length} servers)`);
-      }
+    const hubOutcome = await reconcileReadHubAfterInstall(targets);
+    if (hubOutcome.message) {
+      console.log(hubOutcome.message);
     }
   } else {
     console.log(

@@ -11,9 +11,11 @@ import github, {
   boundApiGetResponse,
   buildDiscussionSearchQuery,
   buildWorkflowDispatchArgs,
+  classifyStatusRollup,
   ensurePromotePr,
   filterAndFormatRepos,
   hasPromotionBranches,
+  inspectBranchPolicyBlock,
   mergeMethodFor,
   parseBitwardenFieldSelector,
   provisionSecretFromBitwarden,
@@ -1086,10 +1088,60 @@ describe("release PR lookup vs create race recovery", () => {
       url: "https://github.com/acme/app/pull/151",
       repo: "acme/app",
       number: 151,
+      draft: false,
       alreadyExists: true,
       updated: true,
       watchCommand: "ops github pr-wait acme/app#151",
     });
+
+    // Newly created PRs expose effective `draft` boolean (default true via callTool, or false when ready).
+    const writeTools = toolsForTier(github, "write", loadConfig());
+    const prCreateCalls: string[][] = [];
+    const directCli = (async (args: string[]) => {
+      prCreateCalls.push(args);
+      return "https://github.com/acme/app/pull/205\n";
+    }) as unknown as Cli;
+    const createdDraft = await createTool.run(
+      {
+        repo: "acme/app",
+        title: "feat: add draft visibility",
+        body: "Summary",
+        base: "dev",
+        head: "octocat/feat/draft-flag",
+        draft: true,
+      },
+      { cli: directCli } as unknown as ToolContext,
+    );
+    assert.deepEqual(createdDraft, {
+      url: "https://github.com/acme/app/pull/205",
+      repo: "acme/app",
+      number: 205,
+      draft: true,
+      watchCommand: "ops github pr-wait acme/app#205",
+    });
+    assert.ok(prCreateCalls[0]?.includes("--draft"));
+
+    prCreateCalls.length = 0;
+    const createdReady = await createTool.run(
+      {
+        repo: "acme/app",
+        title: "feat: ship ready PR",
+        body: "Summary",
+        base: "dev",
+        head: "octocat/feat/ready-flag",
+        draft: false,
+      },
+      { cli: directCli } as unknown as ToolContext,
+    );
+    assert.deepEqual(createdReady, {
+      url: "https://github.com/acme/app/pull/205",
+      repo: "acme/app",
+      number: 205,
+      draft: false,
+      watchCommand: "ops github pr-wait acme/app#205",
+    });
+    assert.ok(!prCreateCalls[0]?.includes("--draft"));
+    assert.ok(writeTools.some((t) => t.name === "github_pr_create"));
   });
 });
 
@@ -2158,6 +2210,251 @@ describe("GitHub Discussions tools and github_repo_fork", () => {
           cfg,
         ),
       /Scope policy: owner "other-org" is not in/,
+    );
+  });
+});
+
+describe("github_pr_create, github_pr_edit, and github_pr_merge branch-policy diagnostics", () => {
+  it("defaults draft to true in github_pr_create and returns watchCommand on ready transition with pending checks (RPT-0133, RPT-0139)", async () => {
+    const createTool = findTool("github_pr_create");
+    const createArgs: string[][] = [];
+    const createCli = (async (args: string[]) => {
+      createArgs.push(args);
+      return "https://github.com/acme/app/pull/55\n";
+    }) as unknown as Cli;
+
+    const created = await createTool.run(
+      { repo: "acme/app", title: "feat: test", body: "body", head: "alice/feat/test" },
+      { cli: createCli } as unknown as ToolContext,
+    );
+    assert.deepEqual(created, {
+      url: "https://github.com/acme/app/pull/55",
+      repo: "acme/app",
+      number: 55,
+      draft: true,
+      watchCommand: "ops github pr-wait acme/app#55",
+    });
+    assert.ok(createArgs[0]?.includes("--draft"));
+
+    const editTool = findTool("github_pr_edit");
+    const editCli = (async (args: string[]) => {
+      if (args[0] === "pr" && args[1] === "ready") return "";
+      if (args[0] === "pr" && args[1] === "view") {
+        return {
+          number: 55,
+          isDraft: false,
+          mergeable: "UNKNOWN",
+          mergeStateStatus: "BLOCKED",
+          statusCheckRollup: [{ name: "ready-gate", status: "IN_PROGRESS", conclusion: null }],
+        };
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const readied = await editTool.run({ repo: "acme/app", number: 55, draft: false }, {
+      cli: editCli,
+    } as unknown as ToolContext);
+    assert.deepEqual(readied, {
+      number: 55,
+      isDraft: false,
+      mergeable: "UNKNOWN",
+      mergeStateStatus: "BLOCKED",
+      statusCheckRollup: [{ name: "ready-gate", status: "IN_PROGRESS", conclusion: null }],
+      pendingChecks: ["ready-gate"],
+      watchCommand: "ops github pr-wait acme/app#55",
+    });
+  });
+
+  it("returns structured pending result with watchCommand when ready-for-review checks are pending in github_pr_merge (RPT-0139)", async () => {
+    const mergeTool = findTool("github_pr_merge");
+
+    // Case 1: checks list already includes a pending check right after ready transition.
+    const directPendingCli = (async (args: string[]) => {
+      if (args[0] === "pr" && args[1] === "view") {
+        return {
+          baseRefName: "dev",
+          headRefName: "alice/feat/ready",
+          headRefOid: "1234abcd",
+          isDraft: false,
+          state: "OPEN",
+          reviewDecision: "",
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "BLOCKED",
+        };
+      }
+      if (args[0] === "pr" && args[1] === "checks") {
+        return JSON.stringify([
+          { name: "unit", bucket: "pass" },
+          { name: "ready-e2e", bucket: "pending" },
+        ]);
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const directPending = await mergeTool.run(
+      { repo: "acme/app", number: 77, method: "auto", deleteBranch: true },
+      { cli: directPendingCli } as unknown as ToolContext,
+    );
+    assert.deepEqual(directPending, {
+      merged: false,
+      pending: true,
+      repo: "acme/app",
+      number: 77,
+      mergeable: "MERGEABLE",
+      mergeStateStatus: "BLOCKED",
+      reviewDecision: null,
+      pendingChecks: ["ready-e2e"],
+      watchCommand: "ops github pr-wait acme/app#77",
+      message:
+        "Checks are still pending on acme/app#77 (ready-e2e). Run `ops github pr-wait acme/app#77` and merge once green.",
+    });
+
+    // Case 2: initial pr checks showed 3 draft checks green, gh pr merge hit base branch policy, and re-inspection finds newly queued ready check.
+    let checksCallCount = 0;
+    const postReadyCli = (async (args: string[]) => {
+      if (args[0] === "pr" && args[1] === "view") {
+        return {
+          baseRefName: "dev",
+          headRefName: "alice/feat/ready",
+          headRefOid: "1234abcd",
+          isDraft: false,
+          state: "OPEN",
+          reviewDecision: "",
+          mergeable: "UNKNOWN",
+          mergeStateStatus: "BLOCKED",
+          statusCheckRollup: [{ name: "pr-policy", status: "QUEUED", conclusion: null }],
+        };
+      }
+      if (args[0] === "pr" && args[1] === "checks") {
+        checksCallCount += 1;
+        return checksCallCount === 1
+          ? JSON.stringify([{ name: "draft-lint", bucket: "pass" }])
+          : JSON.stringify([
+              { name: "draft-lint", bucket: "pass" },
+              { name: "pr-policy", bucket: "pending" },
+            ]);
+      }
+      if (args[0] === "pr" && args[1] === "merge") {
+        throw new Error(
+          "gh exited with code 1: X Pull request acme/app#77 is not mergeable: the base branch policy prohibits the merge.",
+        );
+      }
+      if (args[0] === "api") return [];
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const racedPending = await mergeTool.run(
+      { repo: "acme/app", number: 77, method: "auto", deleteBranch: true },
+      { cli: postReadyCli } as unknown as ToolContext,
+    );
+    assert.equal((racedPending as { pending?: boolean }).pending, true);
+    assert.deepEqual((racedPending as { pendingChecks?: string[] }).pendingChecks, ["pr-policy"]);
+    assert.equal(
+      (racedPending as { watchCommand?: string }).watchCommand,
+      "ops github pr-wait acme/app#77",
+    );
+  });
+
+  it("surfaces unmet required status checks, review approvals, and unresolved threads when branch policy blocks merge (RPT-0134)", async () => {
+    const rollup = classifyStatusRollup([
+      { name: "lint", status: "COMPLETED", conclusion: "SUCCESS" },
+      { __typename: "StatusContext", context: "cla/check", state: "PENDING" },
+      { name: "e2e", status: "COMPLETED", conclusion: "FAILURE" },
+    ]);
+    assert.deepEqual(rollup, {
+      passing: ["lint"],
+      pending: ["cla/check"],
+      failing: ["e2e"],
+    });
+
+    const blockedCli = (async (args: string[]) => {
+      if (args[0] === "pr" && args[1] === "view") {
+        return {
+          baseRefName: "dev",
+          headRefName: "alice/feat/policy",
+          headRefOid: "dead1234",
+          isDraft: false,
+          state: "OPEN",
+          reviewDecision: "REVIEW_REQUIRED",
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "BLOCKED",
+          statusCheckRollup: [{ name: "lint", status: "COMPLETED", conclusion: "SUCCESS" }],
+        };
+      }
+      if (args[0] === "pr" && args[1] === "checks") {
+        return JSON.stringify([{ name: "lint", bucket: "pass" }]);
+      }
+      if (args[0] === "pr" && args[1] === "merge") {
+        throw new Error(
+          "gh exited with code 1: X Pull request acme/app#88 is not mergeable: the base branch policy prohibits the merge.",
+        );
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/rules/branches/dev") {
+        return [
+          {
+            type: "required_status_checks",
+            parameters: {
+              strict_required_status_checks_policy: true,
+              required_status_checks: [{ context: "lint" }, { context: "security-scan" }],
+            },
+          },
+          {
+            type: "pull_request",
+            parameters: {
+              required_approving_review_count: 1,
+              require_code_owner_review: true,
+              required_review_thread_resolution: true,
+            },
+          },
+        ];
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/branches/dev/protection") {
+        throw new Error("HTTP 404");
+      }
+      if (args[0] === "api" && args[1] === "graphql") {
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  nodes: [{ isResolved: true }, { isResolved: false }],
+                },
+              },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const mergeTool = findTool("github_pr_merge");
+    await assert.rejects(
+      async () =>
+        mergeTool.run({ repo: "acme/app", number: 88, method: "auto", deleteBranch: true }, {
+          cli: blockedCli,
+        } as unknown as ToolContext),
+      (err: Error) => {
+        assert.match(err.message, /mergeStateStatus=BLOCKED/);
+        assert.match(err.message, /reviewDecision=REVIEW_REQUIRED/);
+        assert.match(err.message, /requires 1 approving review\(s\), including code owners/);
+        assert.match(err.message, /missing required status checks for "dev": security-scan/);
+        assert.match(err.message, /1 unresolved review thread\(s\)/);
+        return true;
+      },
+    );
+
+    // Direct helper verification for BEHIND state.
+    await assert.rejects(
+      () =>
+        inspectBranchPolicyBlock(
+          (async () => undefined) as unknown as Cli,
+          "acme/app",
+          99,
+          "dev",
+          { mergeable: "MERGEABLE", mergeStateStatus: "BEHIND", reviewDecision: "" },
+          new Error("base branch policy prohibits the merge"),
+        ),
+      /head branch is behind "dev"/,
     );
   });
 });
