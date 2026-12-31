@@ -4,13 +4,17 @@ import { loadConfig, providerConfig } from "../packages/core/config.ts";
 import { evaluateShell } from "../packages/core/policy.ts";
 import type { Cli, CliOptions, ToolContext } from "../packages/core/types.ts";
 import {
+  addDomain,
   assertValidDomainName,
+  buyDomain,
   checkDomainAvailability,
   createDnsRecord,
   deleteDnsRecord,
+  domainBuyConfirmFor,
   listDnsRecords,
   normalizeDnsRecordName,
   updateDnsRecord,
+  verifyDomain,
 } from "../plugins/ops-vercel/domains.ts";
 import vercel from "../plugins/ops-vercel/provider.ts";
 
@@ -312,13 +316,124 @@ describe("vercel DNS record tools (RPT-0151)", () => {
     );
   });
 
-  it("registers all 5 tools on ops-vercel and prompts on DNS/domain shell mutations", () => {
+  it("verifies domain DNS status, attaches domains to projects, and buys domains with registrant defaults (#384)", async () => {
+    const { ctx, calls } = makeFakeContext(() => ({ verified: false, reason: "missing TXT" }));
+    const verified = await verifyDomain(
+      { domain: "Example.com.", project: "web", strict: true },
+      ctx,
+    );
+    assert.deepEqual(verified, { verified: false, reason: "missing TXT" });
+    assert.deepEqual(calls[0]?.args, [
+      "domains",
+      "verify",
+      "example.com",
+      "--json",
+      "--scope",
+      "team_demo_123",
+      "--project",
+      "web",
+      "--strict",
+    ]);
+    assert.deepEqual(calls[0]?.options?.okCodes, [0, 1]);
+
+    await addDomain(
+      {
+        domain: "www.example.com",
+        project: "web",
+        redirect: "example.com",
+        redirectStatusCode: "308",
+      },
+      ctx,
+    );
+    assert.deepEqual(calls[1]?.args, [
+      "domains",
+      "add",
+      "www.example.com",
+      "web",
+      "--json",
+      "--scope",
+      "team_demo_123",
+      "--redirect",
+      "example.com",
+      "--redirect-status-code",
+      "308",
+    ]);
+    await assert.rejects(
+      () => addDomain({ domain: "www.example.com", redirect: "example.com" }, ctx),
+      /require `project`/,
+    );
+
+    ctx.provider.registrant = {
+      firstName: "Jane",
+      lastName: "Doe",
+      phone: "+15551234567",
+      country: "us",
+    };
+    await buyDomain(
+      { domain: "Example.dev.", amount: "11.90", autoRenew: true, noWait: true },
+      ctx,
+    );
+    assert.deepEqual(calls[2]?.args, [
+      "domains",
+      "buy",
+      "example.dev",
+      "--amount",
+      "11.90",
+      "--auto-renew",
+      "--first-name",
+      "Jane",
+      "--last-name",
+      "Doe",
+      "--phone",
+      "+15551234567",
+      "--json",
+      "--scope",
+      "team_demo_123",
+      "--use-billing-details",
+      "--country",
+      "US",
+      "--no-wait",
+    ]);
+    assert.equal(domainBuyConfirmFor("Example.dev.", "11.90"), "buy:example.dev:11.90");
+
+    ctx.provider.registrant = null;
+    await assert.rejects(
+      () => buyDomain({ domain: "example.dev", amount: "11.90", autoRenew: false }, ctx),
+      /Missing required registrant field/,
+    );
+    await assert.rejects(
+      () =>
+        buyDomain(
+          {
+            domain: "example.dev",
+            amount: "11.90",
+            autoRenew: false,
+            firstName: "Jane",
+            lastName: "Doe",
+            phone: "555-1234",
+          },
+          ctx,
+        ),
+      /leading country code/,
+    );
+  });
+
+  it("registers all 8 domain/DNS tools on ops-vercel and prompts on DNS/domain shell mutations", () => {
     const byName = new Map(vercel.tools.map((t) => [t.name, t]));
     assert.equal(byName.get("vercel_domain_availability")?.tier, "read");
+    assert.equal(byName.get("vercel_domain_verify")?.tier, "read");
     assert.equal(byName.get("vercel_dns_records")?.tier, "read");
+    assert.equal(byName.get("vercel_domain_add")?.tier, "write");
     assert.equal(byName.get("vercel_dns_record_create")?.tier, "write");
     assert.equal(byName.get("vercel_dns_record_update")?.tier, "write");
     assert.equal(byName.get("vercel_dns_record_delete")?.tier, "privileged");
+    assert.equal(byName.get("vercel_domain_buy")?.tier, "privileged");
+    assert.equal(
+      byName
+        .get("vercel_domain_buy")
+        ?.confirm?.({ domain: "Example.com.", amount: "11.90", autoRenew: true } as never),
+      "buy:example.com:11.90",
+    );
     assert.equal(
       byName
         .get("vercel_dns_record_delete")
