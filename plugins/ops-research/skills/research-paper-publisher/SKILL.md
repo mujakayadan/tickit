@@ -21,6 +21,7 @@ Never hardcode a personal name, handle, affiliation, ORCID, or local directory p
 - **Prose & structure:** Write crisp, publication-grade academic prose with clear thesis framing, explicit assumptions, reproducible methodology, and quantitative evaluation. Avoid filler, hand-waving, or unsupported superlatives.
 - **Section pacing:** Keep sections balanced (`Abstract`, `Introduction`, `Related Work` / `Background`, `Methodology` / `Theory`, `Experiments` / `Evaluation`, `Discussion` & `Limitations`, `Conclusion`, `References`). Use `\paragraph{}` or `\subsection{}` to break dense blocks every 2–3 paragraphs.
 - **LaTeX2e compatibility:**
+  - Call `latex_status` first to verify installed `.sty` packages (`cleveref`, `amsthm`, `booktabs`, `hyperref`, `microtype`, `siunitx`, `forest`); when an optional package is `false`, either ask the user to run the surfaced `install` command or use core LaTeX2e (`Section~\ref{...}`, core `\newtheorem` + `\newenvironment{proof}`).
   - Author standard LaTeX2e in `main.tex` with `\title{}`, `\author{}`, `\begin{abstract}...\end{abstract}`, `\section{}`, `\subsection{}`, `\subsubsection{}`.
   - Keep custom macros simple (`\newcommand{\foo}{...}` with zero arguments) so downstream LaTeX AST importers expand them cleanly.
   - Use standard environments: `figure`, `table` (`tabular`), `equation`/`align`, `itemize`/`enumerate`, and `forest` for trees.

@@ -237,12 +237,19 @@ describe("latex_status package probing and claim hygiene", () => {
         engines: Record<string, boolean>;
         packages: Record<string, boolean | null>;
         requestedPackages?: Record<string, boolean>;
+        install?: string;
       };
       assert.equal(baseline.distribution, "TeX Live");
       assert.equal(baseline.engines.pdflatex, true);
       assert.equal(baseline.requestedPackages, undefined);
       assert.equal(baseline.packages.tikz, true);
+      assert.equal(baseline.packages.booktabs, true);
       assert.equal(baseline.packages.pgfplots, false);
+      assert.equal(baseline.packages.cleveref, false);
+      assert.equal(baseline.packages.amsthm, false);
+      assert.equal(baseline.packages.siunitx, false);
+      assert.match(baseline.install ?? "", /\bcleveref\b/);
+      assert.match(baseline.install ?? "", /\bamsthm\b/);
 
       const withRequested = (await statusTool.run(
         { packages: ["booktabs.sty", "siunitx"] },
