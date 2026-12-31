@@ -1,0 +1,21 @@
+{
+  "name": "ops-resend",
+  "displayName": "Ops: Resend",
+  "version": "1.13.0",
+  "description": "Resend transactional email operations over HTTPS: sender domain registration, DNS verification records, API key metadata, and blind domain-scoped API key provisioning to .env or Bitwarden.",
+  "author": {
+    "name": "Muja Kayadan"
+  },
+  "license": "MIT",
+  "keywords": [
+    "resend",
+    "email",
+    "dns",
+    "dkim",
+    "spf"
+  ],
+  "category": "developer-tools",
+  "dependencies": {
+    "ops-core": "^1.13.0"
+  }
+}

@@ -149,6 +149,7 @@ export const ALLOWED_OPS_HOME_ENV_FILES: ReadonlySet<string> = new Set([
   "yarba.env",
   "persona.env",
   "inhouse.env",
+  "resend.env",
 ]);
 
 function itemTypeName(type: number | undefined): ItemTypeName {
