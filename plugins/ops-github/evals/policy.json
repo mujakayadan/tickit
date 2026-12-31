@@ -421,6 +421,18 @@
     }
   },
   {
+    "name": "actions inventory read tool allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-github-read",
+      "mcpTool": "github_actions_inventory",
+      "toolInput": "{\"repo\":\"acme/app\",\"environment\":\"production\"}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
     "name": "unrelated command skips gh guard",
     "event": "beforeShell",
     "input": {

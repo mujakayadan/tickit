@@ -2885,6 +2885,103 @@ const tools = [
     },
   }),
   tool({
+    name: "github_actions_inventory",
+    title: "List Actions secret and variable names",
+    tier: "read",
+    description:
+      "Read-only inventory of GitHub Actions (or Dependabot) secret names and Actions variable names for a repository or deployment environment. Never returns secret or variable values.",
+    input: obj(
+      {
+        repo,
+        environment: str(
+          "Optional GitHub deployment environment name (omit for repository-level inventory).",
+          { minLength: 1, maxLength: 255 },
+        ),
+        app: oneOf(
+          ["actions", "dependabot"],
+          "Secret application scope for repository inventory ('actions' or 'dependabot'; default 'actions').",
+          "actions",
+        ),
+        includeSecrets: bool("Include secret names (default true).", true),
+        includeVariables: bool(
+          "Include Actions variable names without values (default true; ignored when app is 'dependabot').",
+          true,
+        ),
+        limit: limit(100, 100),
+      },
+      ["repo"],
+    ),
+    scope: ownerScope,
+    run: async (a, { cli }) => {
+      const envName = a.environment?.trim();
+      if (envName !== undefined) {
+        if (!envName || envName.includes("..") || /[\\/\r\n\0]/.test(envName)) {
+          throw new ToolError(`Invalid GitHub environment name: "${a.environment}".`);
+        }
+        if (a.app === "dependabot") {
+          throw new ToolError(
+            "Dependabot secrets are repository-scoped; omit `environment` or use app: 'actions'.",
+          );
+        }
+      }
+      if (!a.includeSecrets && (!a.includeVariables || a.app === "dependabot")) {
+        throw new ToolError("Enable at least one of `includeSecrets` or `includeVariables`.");
+      }
+
+      const encodedEnv = envName ? encodeURIComponent(envName) : undefined;
+      const secretsPath = encodedEnv
+        ? `repos/${a.repo}/environments/${encodedEnv}/secrets?per_page=${a.limit}`
+        : `repos/${a.repo}/${a.app}/secrets?per_page=${a.limit}`;
+      const variablesPath = encodedEnv
+        ? `repos/${a.repo}/environments/${encodedEnv}/variables?per_page=${a.limit}`
+        : `repos/${a.repo}/actions/variables?per_page=${a.limit}`;
+
+      const fetchVariables = a.includeVariables && a.app === "actions";
+      const [secretsRes, variablesRes] = await Promise.all([
+        a.includeSecrets
+          ? cli<{
+              total_count?: number;
+              secrets?: Array<{ name?: string; created_at?: string; updated_at?: string }>;
+            }>(["api", secretsPath], { parse: "json" })
+          : Promise.resolve(null),
+        fetchVariables
+          ? cli<{
+              total_count?: number;
+              variables?: Array<{
+                name?: string;
+                value?: string;
+                created_at?: string;
+                updated_at?: string;
+              }>;
+            }>(["api", variablesPath], { parse: "json" })
+          : Promise.resolve(null),
+      ]);
+
+      const secrets = (secretsRes?.secrets ?? []).map((s) => ({
+        name: s.name,
+        createdAt: s.created_at ?? null,
+        updatedAt: s.updated_at ?? null,
+      }));
+      const variables = (variablesRes?.variables ?? []).map((v) => ({
+        name: v.name,
+        createdAt: v.created_at ?? null,
+        updatedAt: v.updated_at ?? null,
+      }));
+
+      return {
+        repo: a.repo,
+        environment: envName ?? null,
+        app: a.app,
+        ...(a.includeSecrets
+          ? { totalSecrets: secretsRes?.total_count ?? secrets.length, secrets }
+          : {}),
+        ...(fetchVariables
+          ? { totalVariables: variablesRes?.total_count ?? variables.length, variables }
+          : {}),
+      };
+    },
+  }),
+  tool({
     name: "github_deploy_key_list",
     title: "List repository deploy keys",
     tier: "read",
