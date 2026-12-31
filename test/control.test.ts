@@ -1250,5 +1250,19 @@ describe("ops-control feedback reports", () => {
       ),
       `expected GIT_CONFIG_COUNT driftHint, got: ${JSON.stringify(gitCheckAttr.driftHints)}`,
     );
+
+    const codexDesktopFixture = (await call("control_report", {
+      type: "guardrail_false_positive",
+      title: "Isolated desktop fixture launch denied by policy",
+      summary:
+        "Windows host policy rejected a hidden test app launch with temporary profile, loopback fixture, and disposable registry value. No ops-core rule id was displayed.",
+      harness: "codex",
+    })) as { driftHints: string[] };
+    assert.ok(
+      codexDesktopFixture.driftHints.some(
+        (h) => h.includes("ops-core [<rule-id>]") && h.includes("cargo test"),
+      ),
+      `expected Codex desktop fixture driftHint, got: ${JSON.stringify(codexDesktopFixture.driftHints)}`,
+    );
   });
 });

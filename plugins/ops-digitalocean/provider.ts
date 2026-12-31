@@ -1,5 +1,6 @@
 import {
   APP_COMPONENT_KINDS,
+  APP_LOG_TYPE_INPUTS,
   APP_SECRET_SCOPES,
   type App,
   compactApp,
@@ -13,6 +14,7 @@ import {
   type ImageInfo,
   type KubernetesCluster,
   listAllDroplets,
+  normalizeAppLogType,
   type RegionInfo,
   type SshKeyInfo,
   updateAppComponentSecrets,
@@ -277,7 +279,7 @@ const tools = [
     title: "App logs",
     tier: "read",
     description:
-      "Recent build, deploy or runtime logs for an app component (pass deploymentId to inspect failed or historical deployments such as PRE_DEPLOY jobs).",
+      "Recent build, deploy, runtime, or crashed-container (`run_restarted`) logs for an app component (accepts lowercase or uppercase type: 'build'/'BUILD', 'deploy'/'DEPLOY', 'run'/'RUN', 'run_restarted'/'RUN_RESTARTED'; pass deploymentId to inspect failed or historical deployments such as PRE_DEPLOY jobs).",
     input: obj(
       {
         appId,
@@ -285,7 +287,11 @@ const tools = [
           pattern: PATTERNS.uuid,
         }),
         component: slug("Component name (omit for all)."),
-        type: oneOf(["build", "deploy", "run"], "Log type.", "run"),
+        type: oneOf(
+          APP_LOG_TYPE_INPUTS,
+          "Log type to fetch. Allowed values: 'build', 'deploy', 'run', 'run_restarted' (uppercase 'BUILD', 'DEPLOY', 'RUN', 'RUN_RESTARTED' also accepted; default 'run').",
+          "run",
+        ),
         tail: int("Number of lines.", { minimum: 1, maximum: 2000, default: 200 }),
       },
       ["appId"],
@@ -294,7 +300,7 @@ const tools = [
       fetchAppLogsText(
         a.appId,
         {
-          type: a.type,
+          type: normalizeAppLogType(a.type),
           tail: a.tail,
           ...(a.deploymentId ? { deploymentId: a.deploymentId } : {}),
           ...(a.component ? { component: a.component } : {}),

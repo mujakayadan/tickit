@@ -11,6 +11,7 @@ import {
   youtubeCredentialsPath,
 } from "../plugins/ops-google/youtube-auth.ts";
 import {
+  codexWindowsHostPolicyRow,
   gitConfigEnvRow,
   gitWorktreeHookRow,
   googleYouTubeRow,
@@ -363,5 +364,44 @@ describe("doctor linked worktree pre-commit diagnostics (RPT-0126)", () => {
     assert.equal(exit128.status, "WARN");
     assert.match(exit128.detail, /exit 128.*unable to parse command-line config/);
     assert.match(exit128.fix ?? "", /Remove-Item Env:GIT_CONFIG_COUNT/);
+
+    // Non-worktree primary repo on Windows with pre-commit hooks strips empty GIT_CONFIG_VALUE_0="" when probing (RPT-0132).
+    writeFileSync(join(primaryRepo, ".pre-commit-config.yaml"), "repos: []\n", "utf8");
+    let seenVal0: string | undefined = "sentinel";
+    const nonWt = gitWorktreeHookRow({
+      cwd: primaryRepo,
+      env: {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "credential.helper",
+        GIT_CONFIG_VALUE_0: "",
+      },
+      platform: "win32",
+      probeCheckAttr: (_gitDir, _cwd, probeEnv) => {
+        seenVal0 = probeEnv.GIT_CONFIG_VALUE_0;
+        return {
+          ok: false,
+          status: 128,
+          stderr: "fatal: missing config value for 'credential.helper'",
+        };
+      },
+    });
+    assert.equal(seenVal0, undefined);
+    assert.ok(nonWt);
+    assert.equal(nonWt.check, "pre-commit git check-attr");
+    assert.equal(nonWt.status, "WARN");
+    assert.match(nonWt.detail, /exit 128.*missing config value/);
+  });
+
+  it("reports Codex Windows host command policy guidance only on win32 Codex sessions (RPT-0137, RPT-0141)", () => {
+    assert.equal(codexWindowsHostPolicyRow({}, "win32"), null);
+    assert.equal(codexWindowsHostPolicyRow({ CODEX_SANDBOX: "1" }, "linux"), null);
+
+    const row = codexWindowsHostPolicyRow({ CODEX_HOME: "C:\\temp\\codex" }, "win32");
+    assert.ok(row);
+    assert.equal(row.area, "sandbox");
+    assert.equal(row.status, "OK");
+    assert.match(row.detail, /ops-core \[<rule-id>\]/);
+    assert.match(row.detail, /cargo test/);
+    assert.match(row.detail, /disposable desktop profiles\/HKCU registry/);
   });
 });

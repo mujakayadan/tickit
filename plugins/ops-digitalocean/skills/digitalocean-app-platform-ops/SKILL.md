@@ -12,9 +12,9 @@ description: Operate DigitalOcean App Platform apps with ops-digitalocean tools 
 ## Diagnose a failed deployment
 | Phase failed at | Logs to read |
 |---|---|
-| BUILDING | `digitalocean_app_logs` with `type: "build"` |
-| DEPLOYING | `type: "deploy"` (health checks, crash loops) |
-| ACTIVE but erroring | `type: "run"`, optionally per `component` |
+| BUILDING | `digitalocean_app_logs` with `type: "build"` (or `"BUILD"`) |
+| DEPLOYING | `type: "deploy"` (or `"DEPLOY"` — health checks, crash loops) |
+| ACTIVE / crashed restarts | `type: "run"` or `type: "run_restarted"` (case-insensitive), optionally per `component` |
 
 Common causes: a missing env var (compare the spec from `digitalocean_app_get`; values are redacted, names are visible), a health-check port mismatch, or out-of-memory (OOM) on a small instance size.
 

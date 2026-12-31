@@ -378,15 +378,33 @@ export interface CheckAttrProbeResult {
   stderr: string;
 }
 
+function simulateHookSubprocessEnv(
+  env: NodeJS.ProcessEnv,
+  gitDir: string,
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...env, GIT_DIR: gitDir };
+  if (platform === "win32") {
+    // Win32 SetEnvironmentVariable(name, "") and Python/MSYS2 pre-commit wrappers drop empty GIT_CONFIG_* entries.
+    for (const [k, v] of Object.entries(next)) {
+      if (v === "" && /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(k)) {
+        delete next[k];
+      }
+    }
+  }
+  return next;
+}
+
 function defaultProbeCheckAttr(
   gitDir: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
 ): CheckAttrProbeResult {
   const res = spawnSync("git", ["check-attr", "filter", "-z", "--stdin"], {
     cwd,
     input: "README.md\0",
-    env: { ...env, GIT_DIR: gitDir },
+    env: simulateHookSubprocessEnv(env, gitDir, platform),
     encoding: "utf8",
     timeout: 3000,
     windowsHide: true,
@@ -399,9 +417,9 @@ function defaultProbeCheckAttr(
 }
 
 /**
- * Detect Windows linked-worktree `pre-commit` (`check-added-large-files` / `git check-attr`)
+ * Detect Windows linked-worktree or pre-commit (`check-added-large-files` / `git check-attr`)
  * exit-128 failures triggered when a host harness (such as Codex) exports `GIT_CONFIG_COUNT`
- * pairs into the commit process while `git commit` sets `GIT_DIR` to `.git/worktrees/<name>`.
+ * pairs into the commit process (including empty `GIT_CONFIG_VALUE_<i>` entries lost on Windows).
  */
 export function gitWorktreeHookRow(
   opts: {
@@ -409,7 +427,12 @@ export function gitWorktreeHookRow(
     env?: NodeJS.ProcessEnv | undefined;
     platform?: NodeJS.Platform | undefined;
     probeCheckAttr?:
-      | ((gitDir: string, cwd: string, env: NodeJS.ProcessEnv) => CheckAttrProbeResult)
+      | ((
+          gitDir: string,
+          cwd: string,
+          env: NodeJS.ProcessEnv,
+          platform?: NodeJS.Platform,
+        ) => CheckAttrProbeResult)
       | undefined;
   } = {},
 ): Row | null {
@@ -431,13 +454,22 @@ export function gitWorktreeHookRow(
   const scopedCommitFix =
     'run git commit in a subshell without GIT_CONFIG_COUNT overrides (PowerShell: `pwsh -NoProfile -Command "Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_*, Env:GIT_CONFIG_VALUE_*, Env:GIT_CONFIG_PARAMETERS -ErrorAction SilentlyContinue; git commit ..."`; POSIX: `env -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS git commit ...`) — never use `--no-verify`';
 
-  const probe = (opts.probeCheckAttr ?? defaultProbeCheckAttr)(dirs.gitDir, dirs.topDir, env);
+  const probeEnv = simulateHookSubprocessEnv(env, dirs.gitDir, platform);
+  const probe = (opts.probeCheckAttr ?? defaultProbeCheckAttr)(
+    dirs.gitDir,
+    dirs.topDir,
+    probeEnv,
+    platform,
+  );
+  const checkName = dirs.isLinkedWorktree
+    ? "worktree pre-commit git check-attr"
+    : "pre-commit git check-attr";
   if (!probe.ok) {
     const code = probe.status !== null ? `exit ${probe.status}` : "non-zero exit";
     const errSnippet = probe.stderr ? `: ${probe.stderr.split(/\r?\n/)[0]?.slice(0, 120)}` : "";
     return toRow(
       "git",
-      "worktree pre-commit git check-attr",
+      checkName,
       null,
       `git check-attr failed under hook GIT_DIR (${code}${errSnippet}) with GIT_CONFIG_COUNT=${rawCount ?? "unset"}`,
       scopedCommitFix,
@@ -466,6 +498,29 @@ export function gitWorktreeHookRow(
   }
 
   return null;
+}
+
+/**
+ * Informational diagnostic on Windows Codex sessions distinguishing Codex host command policy
+ * (`execpolicy` / desktop sandbox) rejections from audited `ops-core [<rule-id>]` hook denials.
+ */
+export function codexWindowsHostPolicyRow(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Row | null {
+  if (platform !== "win32") return null;
+  const harness = lookupEnvVar(env, "LITEMCP_HARNESS", platform)?.trim().toLowerCase();
+  const isCodex =
+    harness === "codex" ||
+    Boolean(lookupEnvVar(env, "CODEX_HOME", platform)?.trim()) ||
+    Boolean(lookupEnvVar(env, "CODEX_SANDBOX", platform)?.trim());
+  if (!isCodex) return null;
+  return toRow(
+    "sandbox",
+    "Codex Windows host command policy",
+    true,
+    "host policy restricts GUI/hidden desktop app launches, disposable desktop profiles/HKCU registry edits, and compound Stop-Process + Remove-Item; ops-core blocks always show `ops-core [<rule-id>]` in ~/.ops/audit — prefer headless test runners (`cargo test`, `pnpm test`, `pytest`) with env/temp-file fixtures and `ops temp clean <dir>`",
+  );
 }
 
 function privilegedRow(id: string, cfg: Config | undefined): Row {
@@ -649,6 +704,8 @@ async function main(): Promise<void> {
   if (gitEnvRow) rows.push(gitEnvRow);
   const wtHookRow = gitWorktreeHookRow();
   if (wtHookRow) rows.push(wtHookRow);
+  const hostPolicyRow = codexWindowsHostPolicyRow();
+  if (hostPolicyRow) rows.push(hostPolicyRow);
 
   let litemcpBin: ReturnType<typeof resolveBinary> | undefined;
   try {

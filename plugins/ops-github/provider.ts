@@ -589,6 +589,7 @@ export async function provisionSecretFromBitwarden(
 interface CheckRun {
   name: string;
   bucket: string;
+  state?: string | undefined;
 }
 
 /** Refuses to merge unless every check passed: the free-plan substitute for required checks. */
@@ -604,6 +605,372 @@ export function assertChecksGreen(checks: CheckRun[]): void {
       `Checks are not green: ${notGreen.map((c) => `${c.name} (${c.bucket})`).join(", ")}.`,
     );
   }
+}
+
+export interface StatusRollupNode {
+  __typename?: string | undefined;
+  name?: string | undefined;
+  context?: string | undefined;
+  status?: string | undefined;
+  state?: string | undefined;
+  conclusion?: string | null | undefined;
+}
+
+/** Extract pending, failing, and passing check names from a `statusCheckRollup` array. */
+export function classifyStatusRollup(rollup: unknown): {
+  passing: string[];
+  pending: string[];
+  failing: string[];
+} {
+  const passing = new Set<string>();
+  const pending = new Set<string>();
+  const failing = new Set<string>();
+  if (!Array.isArray(rollup)) return { passing: [], pending: [], failing: [] };
+
+  for (const raw of rollup) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as StatusRollupNode;
+    const label = (item.name ?? item.context ?? "").trim();
+    if (!label) continue;
+
+    if (item.__typename === "StatusContext" || (item.context && !item.status)) {
+      const st = (item.state ?? "").toUpperCase();
+      if (st === "SUCCESS") passing.add(label);
+      else if (st === "FAILURE" || st === "ERROR") failing.add(label);
+      else pending.add(label);
+      continue;
+    }
+
+    const status = (item.status ?? "").toUpperCase();
+    const conclusion = (item.conclusion ?? "").toUpperCase();
+    if (status && status !== "COMPLETED") {
+      pending.add(label);
+    } else if (conclusion === "SUCCESS" || conclusion === "SKIPPED" || conclusion === "NEUTRAL") {
+      passing.add(label);
+    } else if (conclusion) {
+      failing.add(label);
+    } else {
+      pending.add(label);
+    }
+  }
+
+  return {
+    passing: [...passing],
+    pending: [...pending],
+    failing: [...failing],
+  };
+}
+
+function isBranchPolicyMergeError(err: unknown): boolean {
+  return /base branch policy prohibits the merge|is not mergeable|protected branch hook declined|required status check|approving review/i.test(
+    errorMessage(err),
+  );
+}
+
+interface BranchRuleRecord {
+  type?: string | undefined;
+  parameters?: Record<string, unknown> | undefined;
+}
+
+interface ClassicBranchProtection {
+  required_status_checks?:
+    | {
+        strict?: boolean | undefined;
+        contexts?: string[] | undefined;
+        checks?: Array<{ context?: string | undefined }> | undefined;
+      }
+    | null
+    | undefined;
+  required_pull_request_reviews?:
+    | {
+        required_approving_review_count?: number | undefined;
+        require_code_owner_reviews?: boolean | undefined;
+      }
+    | null
+    | undefined;
+  required_conversation_resolution?: { enabled?: boolean | undefined } | null | undefined;
+}
+
+export interface PendingMergeResult {
+  merged: false;
+  pending: true;
+  repo: string;
+  number: number;
+  mergeable: string | null;
+  mergeStateStatus: string | null;
+  reviewDecision: string | null;
+  pendingChecks: string[];
+  missingRequiredChecks?: string[];
+  watchCommand: string;
+  message: string;
+}
+
+function extractBranchPolicyRequirements(
+  rules: unknown,
+  protection: ClassicBranchProtection | undefined,
+): {
+  requiredChecks: string[];
+  strictStatusChecks: boolean;
+  requiredApprovals: number;
+  requiresCodeOwners: boolean;
+  requiresThreadResolution: boolean;
+} {
+  const requiredChecks = new Set<string>();
+  let strictStatusChecks = Boolean(protection?.required_status_checks?.strict);
+  let requiredApprovals =
+    protection?.required_pull_request_reviews?.required_approving_review_count ?? 0;
+  let requiresCodeOwners = Boolean(
+    protection?.required_pull_request_reviews?.require_code_owner_reviews,
+  );
+  let requiresThreadResolution = Boolean(protection?.required_conversation_resolution?.enabled);
+
+  for (const ctx of protection?.required_status_checks?.contexts ?? []) {
+    if (typeof ctx === "string" && ctx.trim()) requiredChecks.add(ctx.trim());
+  }
+  for (const chk of protection?.required_status_checks?.checks ?? []) {
+    if (typeof chk?.context === "string" && chk.context.trim()) {
+      requiredChecks.add(chk.context.trim());
+    }
+  }
+
+  if (Array.isArray(rules)) {
+    for (const raw of rules) {
+      if (!raw || typeof raw !== "object") continue;
+      const rule = raw as BranchRuleRecord;
+      const params = rule.parameters ?? {};
+      if (rule.type === "required_status_checks") {
+        if (params.strict_required_status_checks_policy === true) {
+          strictStatusChecks = true;
+        }
+        const list = params.required_status_checks;
+        if (Array.isArray(list)) {
+          for (const entry of list) {
+            if (
+              entry &&
+              typeof entry === "object" &&
+              typeof (entry as { context?: unknown }).context === "string"
+            ) {
+              const c = ((entry as { context: string }).context ?? "").trim();
+              if (c) requiredChecks.add(c);
+            }
+          }
+        }
+      } else if (rule.type === "pull_request") {
+        const count = params.required_approving_review_count;
+        if (typeof count === "number" && count > requiredApprovals) {
+          requiredApprovals = count;
+        }
+        if (params.require_code_owner_review === true) requiresCodeOwners = true;
+        if (params.required_review_thread_resolution === true) {
+          requiresThreadResolution = true;
+        }
+      }
+    }
+  }
+
+  return {
+    requiredChecks: [...requiredChecks],
+    strictStatusChecks,
+    requiredApprovals,
+    requiresCodeOwners,
+    requiresThreadResolution,
+  };
+}
+
+/**
+ * Re-inspect PR merge state, check runs, branch rulesets/protection, and review threads after
+ * `gh pr merge` fails with a branch-policy error. Returns a structured pending object with
+ * `watchCommand` when ready-for-review checks or mergeability evaluation are still in flight,
+ * or throws an enriched `ToolError` naming every unmet branch policy requirement.
+ */
+export async function inspectBranchPolicyBlock(
+  cli: Cli,
+  repoSlug: string,
+  prNumber: number,
+  baseBranch: string,
+  fallbackState: {
+    reviewDecision?: string | undefined;
+    mergeable?: string | undefined;
+    mergeStateStatus?: string | undefined;
+  },
+  originalError: unknown,
+): Promise<PendingMergeResult> {
+  const n = String(prNumber);
+  const encodedBase = encodeBranchPath(baseBranch);
+  const [repoOwner, repoName] = splitRepo(repoSlug);
+
+  const threadsQuery = `
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          reviewThreads(first: 100) {
+            nodes { isResolved }
+          }
+        }
+      }
+    }
+  `;
+
+  const [freshPr, freshRawChecks, rulesRes, protectionRes, threadsRes] = await Promise.all([
+    cli<{
+      reviewDecision?: string;
+      mergeable?: string;
+      mergeStateStatus?: string;
+      statusCheckRollup?: unknown;
+    }>(
+      [
+        "pr",
+        "view",
+        n,
+        "-R",
+        repoSlug,
+        "--json",
+        "reviewDecision,mergeable,mergeStateStatus,statusCheckRollup",
+      ],
+      { parse: "json" },
+    ).catch(() => undefined),
+    cli(["pr", "checks", n, "-R", repoSlug, "--json", "name,state,bucket"], {
+      okCodes: [0, 1, 8],
+      parse: "text",
+    }).catch(() => "[]"),
+    cli<unknown>(["api", `repos/${repoSlug}/rules/branches/${encodedBase}`], {
+      parse: "json",
+    }).catch(() => undefined),
+    cli<ClassicBranchProtection>(["api", `repos/${repoSlug}/branches/${encodedBase}/protection`], {
+      parse: "json",
+    }).catch(() => undefined),
+    runGraphql<{
+      repository?: {
+        pullRequest?: {
+          reviewThreads?: { nodes?: Array<{ isResolved?: boolean } | null> };
+        } | null;
+      } | null;
+    }>(cli, threadsQuery, {
+      owner: repoOwner,
+      name: repoName,
+      number: prNumber,
+    }).catch(() => undefined),
+  ]);
+
+  const mergeable = (freshPr?.mergeable ?? fallbackState.mergeable ?? "").toUpperCase() || null;
+  const mergeStateStatus =
+    (freshPr?.mergeStateStatus ?? fallbackState.mergeStateStatus ?? "").toUpperCase() || null;
+  const reviewDecision =
+    (freshPr?.reviewDecision ?? fallbackState.reviewDecision ?? "").toUpperCase() || null;
+
+  const parsedChecks: CheckRun[] =
+    typeof freshRawChecks === "string" && freshRawChecks.trim().startsWith("[")
+      ? (JSON.parse(freshRawChecks) as CheckRun[])
+      : [];
+  const rollup = classifyStatusRollup(freshPr?.statusCheckRollup);
+
+  const passingSet = new Set<string>(rollup.passing);
+  const pendingSet = new Set<string>(rollup.pending);
+  const failingSet = new Set<string>(rollup.failing);
+
+  for (const chk of parsedChecks) {
+    const name = chk.name?.trim();
+    if (!name) continue;
+    if (chk.bucket === "pass" || chk.bucket === "skipping") {
+      passingSet.add(name);
+      pendingSet.delete(name);
+      failingSet.delete(name);
+    } else if (chk.bucket === "fail" || chk.bucket === "cancel") {
+      failingSet.add(name);
+      pendingSet.delete(name);
+    } else {
+      pendingSet.add(name);
+    }
+  }
+
+  const policy = extractBranchPolicyRequirements(rulesRes, protectionRes);
+  const missingRequiredChecks = policy.requiredChecks.filter(
+    (req) => !passingSet.has(req) && !pendingSet.has(req) && !failingSet.has(req),
+  );
+
+  const threadNodes = threadsRes?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
+  const unresolvedThreads = threadNodes.filter((t) => t && t.isResolved === false).length;
+  const pendingChecks = [...pendingSet];
+  const failingChecks = [...failingSet];
+  const watchCommand = `ops github pr-wait ${repoSlug}#${n}`;
+
+  const hasHardBlock =
+    failingChecks.length > 0 ||
+    reviewDecision === "REVIEW_REQUIRED" ||
+    reviewDecision === "CHANGES_REQUESTED" ||
+    mergeStateStatus === "DIRTY" ||
+    mergeable === "CONFLICTING" ||
+    mergeStateStatus === "BEHIND" ||
+    (unresolvedThreads > 0 && policy.requiresThreadResolution);
+
+  if (!hasHardBlock && (pendingChecks.length > 0 || mergeable === "UNKNOWN")) {
+    return {
+      merged: false,
+      pending: true,
+      repo: repoSlug,
+      number: prNumber,
+      mergeable,
+      mergeStateStatus,
+      reviewDecision,
+      pendingChecks,
+      ...(missingRequiredChecks.length > 0 ? { missingRequiredChecks } : {}),
+      watchCommand,
+      message:
+        pendingChecks.length > 0
+          ? `Checks are still pending on ${repoSlug}#${n} (${pendingChecks.join(", ")}). Run \`${watchCommand}\` and merge once green.`
+          : `GitHub is still computing mergeability or queuing ready-for-review checks on ${repoSlug}#${n} (mergeable=UNKNOWN, mergeStateStatus=${mergeStateStatus ?? "UNKNOWN"}). Run \`${watchCommand}\` and retry github_pr_merge.`,
+    };
+  }
+
+  const reasons: string[] = [];
+  if (reviewDecision === "REVIEW_REQUIRED") {
+    const countNote =
+      policy.requiredApprovals > 0
+        ? ` (requires ${policy.requiredApprovals} approving review(s)${policy.requiresCodeOwners ? ", including code owners" : ""})`
+        : policy.requiresCodeOwners
+          ? " (code owner review required)"
+          : "";
+    reasons.push(`approving review required${countNote}`);
+  } else if (reviewDecision === "CHANGES_REQUESTED") {
+    reasons.push("changes requested by reviewer");
+  }
+  if (failingChecks.length > 0) {
+    reasons.push(`failing status checks: ${failingChecks.join(", ")}`);
+  }
+  if (pendingChecks.length > 0) {
+    reasons.push(
+      `pending status checks: ${pendingChecks.join(", ")} (wait via \`${watchCommand}\`)`,
+    );
+  }
+  if (missingRequiredChecks.length > 0) {
+    reasons.push(
+      `missing required status checks for "${baseBranch}": ${missingRequiredChecks.join(", ")}`,
+    );
+  }
+  if (unresolvedThreads > 0) {
+    reasons.push(
+      `${unresolvedThreads} unresolved review thread(s)${policy.requiresThreadResolution ? " (conversation resolution required)" : ""}`,
+    );
+  }
+  if (mergeStateStatus === "BEHIND") {
+    reasons.push(
+      `head branch is behind "${baseBranch}"${policy.strictStatusChecks ? " (strict up-to-date status checks required)" : ""}`,
+    );
+  }
+  if (mergeStateStatus === "DIRTY" || mergeable === "CONFLICTING") {
+    reasons.push(`pull request has merge conflicts with "${baseBranch}"`);
+  }
+
+  const stateSummary = `mergeStateStatus=${mergeStateStatus ?? "UNKNOWN"}, mergeable=${mergeable ?? "UNKNOWN"}, reviewDecision=${reviewDecision ?? "NONE"}`;
+  if (reasons.length > 0) {
+    throw new ToolError(
+      `Pull request ${repoSlug}#${n} cannot be merged into "${baseBranch}" (${stateSummary}): ${reasons.join("; ")}.`,
+    );
+  }
+
+  throw new ToolError(
+    `Pull request ${repoSlug}#${n} is blocked by base branch policy on "${baseBranch}" (${stateSummary}). ${redact(errorMessage(originalError))}`,
+  );
 }
 
 export interface PromoteCommit {
@@ -2728,12 +3095,13 @@ const tools = [
     ),
     scope: ownerScope,
     summarize: (a) =>
-      `${a.repo}: ${a.head} → ${a.base ?? "(default)"} "${a.title}"${a.draft ? " [draft]" : ""}`,
+      `${a.repo}: ${a.head} → ${a.base ?? "(default)"} "${a.title}"${(a.draft ?? true) ? " [draft]" : ""}`,
     run: async (a, { cli }) => {
+      const draft = a.draft ?? true;
       const args = ["pr", "create", "-R", a.repo, `--title=${a.title}`, `--body=${a.body}`];
       args.push(`--head=${a.head}`);
       if (a.base) args.push(`--base=${a.base}`);
-      if (a.draft) args.push("--draft");
+      if (draft) args.push("--draft");
       let url: string;
       try {
         url = (await cli(args, { parse: "text" })).trim();
@@ -2773,14 +3141,13 @@ const tools = [
             url: parsedFromErr.url,
             repo: a.repo,
             number: parsedFromErr.number,
-            draft: Boolean(a.draft),
+            draft,
             alreadyExists: true,
             watchCommand: `ops github pr-wait ${a.repo}#${String(parsedFromErr.number)}`,
           };
         }
         throw err;
       }
-      const draft = Boolean(a.draft);
       const numMatch = /\/pull\/([0-9]+)$/.exec(url);
       if (!numMatch?.[1]) return { url, repo: a.repo, draft };
       const prNumber = Number(numMatch[1]);
@@ -2849,9 +3216,26 @@ const tools = [
         const args = ["pr", "ready", n, "-R", a.repo, ...(a.draft ? ["--undo"] : [])];
         await cli(args, { parse: "text" });
       }
-      return cli<JsonObject>(["pr", "view", n, "-R", a.repo, "--json", PR_FIELDS], {
+      const viewFields =
+        a.draft === false ? `${PR_FIELDS},mergeable,mergeStateStatus,statusCheckRollup` : PR_FIELDS;
+      const viewed = await cli<JsonObject>(["pr", "view", n, "-R", a.repo, "--json", viewFields], {
         parse: "json",
       });
+      if (a.draft === false && viewed && typeof viewed === "object") {
+        const rollup = classifyStatusRollup(viewed.statusCheckRollup);
+        const mergeable =
+          typeof viewed.mergeable === "string" ? viewed.mergeable.toUpperCase() : "";
+        const mergeState =
+          typeof viewed.mergeStateStatus === "string" ? viewed.mergeStateStatus.toUpperCase() : "";
+        if (rollup.pending.length > 0 || mergeable === "UNKNOWN" || mergeState === "BLOCKED") {
+          return {
+            ...viewed,
+            ...(rollup.pending.length > 0 ? { pendingChecks: rollup.pending } : {}),
+            watchCommand: `ops github pr-wait ${a.repo}#${n}`,
+          };
+        }
+      }
+      return viewed;
     },
   }),
   tool({
@@ -3286,6 +3670,8 @@ const tools = [
         isDraft: boolean;
         state: string;
         reviewDecision: string;
+        mergeable?: string;
+        mergeStateStatus?: string;
       }>(
         [
           "pr",
@@ -3294,7 +3680,7 @@ const tools = [
           "-R",
           a.repo,
           "--json",
-          "baseRefName,headRefName,headRefOid,isDraft,state,reviewDecision",
+          "baseRefName,headRefName,headRefOid,isDraft,state,reviewDecision,mergeable,mergeStateStatus",
         ],
         { parse: "json" },
       );
@@ -3321,11 +3707,62 @@ const tools = [
         okCodes: [0, 1, 8],
         parse: "text",
       });
-      assertChecksGreen(raw.trim().startsWith("[") ? (JSON.parse(raw) as CheckRun[]) : []);
+      const checks = raw.trim().startsWith("[") ? (JSON.parse(raw) as CheckRun[]) : [];
+      if (!checks.length) {
+        assertChecksGreen(checks);
+      }
+      const failingChecks = checks.filter((c) => c.bucket === "fail" || c.bucket === "cancel");
+      if (failingChecks.length > 0) {
+        assertChecksGreen(checks);
+      }
+      const pendingChecks = checks
+        .filter((c) => c.bucket !== "pass" && c.bucket !== "skipping")
+        .map((c) => c.name);
+      if (
+        pendingChecks.length > 0 &&
+        pr.reviewDecision !== "REVIEW_REQUIRED" &&
+        (pr.mergeStateStatus ?? "").toUpperCase() !== "DIRTY" &&
+        (pr.mergeable ?? "").toUpperCase() !== "CONFLICTING" &&
+        (pr.mergeStateStatus ?? "").toUpperCase() !== "BEHIND"
+      ) {
+        const watchCommand = `ops github pr-wait ${a.repo}#${n}`;
+        return {
+          merged: false,
+          pending: true,
+          repo: a.repo,
+          number: a.number,
+          mergeable: pr.mergeable ?? null,
+          mergeStateStatus: pr.mergeStateStatus ?? null,
+          reviewDecision: pr.reviewDecision || null,
+          pendingChecks,
+          watchCommand,
+          message: `Checks are still pending on ${a.repo}#${n} (${pendingChecks.join(", ")}). Run \`${watchCommand}\` and merge once green.`,
+        };
+      }
+      assertChecksGreen(checks);
       const args = ["pr", "merge", n, "-R", a.repo, `--${method}`];
       args.push("--match-head-commit", pr.headRefOid);
       if (a.deleteBranch && !isEnvBranch(pr.headRefName)) args.push("--delete-branch");
-      const merged = await cli(args, { parse: "text" });
+      let merged: string;
+      try {
+        merged = await cli(args, { parse: "text" });
+      } catch (err) {
+        if (isBranchPolicyMergeError(err)) {
+          return await inspectBranchPolicyBlock(
+            cli,
+            a.repo,
+            a.number,
+            pr.baseRefName,
+            {
+              reviewDecision: pr.reviewDecision,
+              mergeable: pr.mergeable,
+              mergeStateStatus: pr.mergeStateStatus,
+            },
+            err,
+          );
+        }
+        throw err;
+      }
       if (pr.baseRefName !== "dev") return merged;
       try {
         const promotePr = await ensurePromotePr(cli, a.repo);

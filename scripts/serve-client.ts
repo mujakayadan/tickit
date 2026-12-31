@@ -27,7 +27,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const serveLogPath = () => join(opsHome(), "serve.log");
 export const routerMetricsPath = () => join(opsHome(), "router-metrics.jsonl");
 
-const DEFAULT_HUB_IDLE_TIMEOUT_MS = "900000";
+export const DEFAULT_HUB_IDLE_TIMEOUT_MS = "14400000";
+export const DEFAULT_BACKEND_IDLE_MS = "900000";
 
 export function serveCommandArgs(
   configDir = REPO_ROOT,
@@ -35,7 +36,7 @@ export function serveCommandArgs(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const idleMs = env.OPS_HUB_IDLE_TIMEOUT_MS?.trim() || DEFAULT_HUB_IDLE_TIMEOUT_MS;
-  const backendIdleMs = env.OPS_BACKEND_IDLE_MS?.trim() || DEFAULT_HUB_IDLE_TIMEOUT_MS;
+  const backendIdleMs = env.OPS_BACKEND_IDLE_MS?.trim() || DEFAULT_BACKEND_IDLE_MS;
   const args = [
     "serve",
     "--config",

@@ -330,18 +330,45 @@ export async function doPaginate<T>(
   return items;
 }
 
+export const APP_LOG_TYPES = ["build", "deploy", "run", "run_restarted"] as const;
+export type AppLogType = (typeof APP_LOG_TYPES)[number];
+
+export const APP_LOG_TYPE_INPUTS = [
+  "build",
+  "deploy",
+  "run",
+  "run_restarted",
+  "BUILD",
+  "DEPLOY",
+  "RUN",
+  "RUN_RESTARTED",
+] as const;
+export type AppLogTypeInput = (typeof APP_LOG_TYPE_INPUTS)[number];
+
+/** Normalize a case-insensitive App Platform log phase name (`build`, `deploy`, `run`, `run_restarted`). */
+export function normalizeAppLogType(raw: string): AppLogType {
+  const normalized = raw.trim().toLowerCase();
+  if ((APP_LOG_TYPES as readonly string[]).includes(normalized)) {
+    return normalized as AppLogType;
+  }
+  throw new ToolError(
+    `Invalid App Platform log type "${raw}". Allowed values: ${APP_LOG_TYPES.join(", ")} (case-insensitive).`,
+  );
+}
+
 export async function fetchAppLogsText(
   appId: string,
   options: {
     component?: string;
     deploymentId?: string;
-    type: "build" | "deploy" | "run";
+    type: string;
     tail: number;
   },
   ctx?: Pick<ToolContext, "tier" | "cfg">,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
-  const qs = new URLSearchParams({ type: options.type.toUpperCase() });
+  const normalizedType = normalizeAppLogType(options.type);
+  const qs = new URLSearchParams({ type: normalizedType.toUpperCase() });
   const deploySeg = options.deploymentId
     ? `/deployments/${encodeURIComponent(options.deploymentId)}`
     : "";

@@ -5,8 +5,11 @@ import type { RpcReply } from "../packages/core/mcp-server.ts";
 import { SERVE_TOKEN_ENV, serveHealth, serveToken } from "../packages/core/suite.ts";
 import type { Provider } from "../packages/core/types.ts";
 import defaultHubBuilder, { buildHubHandlers } from "../scripts/hub.ts";
+import { reconcileReadHubAfterInstall } from "../scripts/install.ts";
 import { PLUGINS_DIR, providerPlugins, REPO_ROOT } from "../scripts/lib.ts";
 import {
+  DEFAULT_BACKEND_IDLE_MS,
+  DEFAULT_HUB_IDLE_TIMEOUT_MS,
   formatHubUnavailableError,
   hubListenerPid,
   isHubConnectionRefused,
@@ -137,9 +140,9 @@ describe("litemcp unified read hub", () => {
       "--token-file",
       "/ops/serve.token",
       "--idle-timeout-ms",
-      "900000",
+      DEFAULT_HUB_IDLE_TIMEOUT_MS,
       "--backend-idle-ms",
-      "900000",
+      DEFAULT_BACKEND_IDLE_MS,
       "--metrics-file",
       routerMetricsPath(),
     ]);
@@ -253,5 +256,67 @@ describe("litemcp unified read hub", () => {
     assert.match(msg, /ops serve --background/);
     assert.match(msg, /ops serve --restart/);
     assert.match(msg, /resumed session/i);
+  });
+
+  it("keeps healthy read hub alive across ops install and restarts or starts when routes or HTTP harnesses require it (RPT-0138, RPT-0140)", async () => {
+    assert.equal(DEFAULT_HUB_IDLE_TIMEOUT_MS, "14400000");
+    assert.equal(DEFAULT_BACKEND_IDLE_MS, "900000");
+
+    let stopCalls = 0;
+    let ensureCalls = 0;
+    const healthy = { pid: 1234, port: 47821, servers: ["control", "github", "persona"] };
+
+    // Case 1: healthy hub with all expected routes stays up with zero stopServer calls.
+    const kept = await reconcileReadHubAfterInstall(["antigravity"], {
+      probeHealth: async () => healthy,
+      probeListener: async () => ({ listening: true, pid: 1234 }),
+      stop: async () => {
+        stopCalls += 1;
+        return true;
+      },
+      ensure: async () => {
+        ensureCalls += 1;
+        return healthy;
+      },
+      installedTargets: ["antigravity", "codex"],
+      expectedServers: ["control", "github"],
+    });
+    assert.equal(kept.action, "kept");
+    assert.equal(stopCalls, 0);
+    assert.equal(ensureCalls, 0);
+
+    // Case 2: running hub missing a newly enabled provider route restarts cleanly even for `--to antigravity`.
+    const restarted = await reconcileReadHubAfterInstall(["antigravity"], {
+      probeHealth: async () => ({ pid: 1234, port: 47821, servers: ["control"] }),
+      probeListener: async () => ({ listening: true, pid: 1234 }),
+      stop: async () => {
+        stopCalls += 1;
+        return true;
+      },
+      ensure: async () => {
+        ensureCalls += 1;
+        return healthy;
+      },
+      installedTargets: ["antigravity", "codex"],
+      expectedServers: ["control", "github"],
+    });
+    assert.equal(restarted.action, "restarted");
+    assert.equal(stopCalls, 1);
+    assert.equal(ensureCalls, 1);
+
+    // Case 3: stopped hub starts automatically when an HTTP-hub harness bundle (e.g. codex) is installed.
+    const started = await reconcileReadHubAfterInstall(["antigravity"], {
+      probeHealth: async () => undefined,
+      probeListener: async () => ({ listening: false }),
+      stop: async () => true,
+      ensure: async () => {
+        ensureCalls += 1;
+        return healthy;
+      },
+      installedTargets: ["antigravity", "codex"],
+      expectedServers: ["control", "github"],
+    });
+    assert.equal(started.action, "started");
+    assert.equal(ensureCalls, 2);
   });
 });
