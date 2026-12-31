@@ -96,6 +96,18 @@
     }
   },
   {
+    "name": "import secure note from file asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-bitwarden-write",
+      "mcpTool": "bitwarden_import_secure_note_from_file",
+      "toolInput": "{\"name\":\"recovery-key\",\"sourcePath\":\"${TMP}/recovery.key\",\"confirm\":\"import-note:recovery.key\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
     "name": "bw get password denied",
     "event": "beforeShell",
     "input": {
