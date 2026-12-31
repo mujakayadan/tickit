@@ -332,6 +332,8 @@ export async function doPaginate<T>(
 
 export const APP_LOG_TYPES = ["build", "deploy", "run", "run_restarted"] as const;
 export type AppLogType = (typeof APP_LOG_TYPES)[number];
+export const MAX_APP_LOG_TAIL = 5_000;
+export const MAX_APP_LOG_CHARS = 55_000;
 
 export const APP_LOG_TYPE_INPUTS = [
   "build",
@@ -402,7 +404,31 @@ export async function fetchAppLogsText(
   const text = await logRes.text();
   const lines = text.split(/\r?\n/);
   if (lines.at(-1) === "") lines.pop();
-  return lines.slice(-options.tail).join("\n");
+  const selected = lines.slice(-options.tail);
+  const joined = selected.join("\n");
+  if (joined.length <= MAX_APP_LOG_CHARS) return joined;
+
+  // Trim oldest lines from the front so the newest crash/error lines at the bottom are preserved.
+  const headerBudget = 160;
+  const bodyBudget = MAX_APP_LOG_CHARS - headerBudget;
+  const kept: string[] = [];
+  let chars = 0;
+  for (let i = selected.length - 1; i >= 0; i -= 1) {
+    const line = selected[i] ?? "";
+    const added = kept.length === 0 ? line.length : line.length + 1;
+    if (chars + added > bodyBudget) {
+      if (kept.length === 0) {
+        kept.push(line.slice(-bodyBudget));
+      }
+      break;
+    }
+    kept.push(line);
+    chars += added;
+  }
+  kept.reverse();
+  const omitted = Math.max(0, selected.length - kept.length);
+  const header = `[truncated ${omitted} earlier line(s) to fit ${MAX_APP_LOG_CHARS}-char MCP budget; narrow component or tail]`;
+  return `${header}\n${kept.join("\n")}`;
 }
 
 export function compactDroplet(d: Droplet) {
