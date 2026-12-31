@@ -911,6 +911,79 @@ describe("github_run_failed_logs pre-start annotations fallback", () => {
     )) as string;
     assert.match(emptyOut, /spending limit needs to be increased/);
   });
+
+  it("fetches completed failed job logs or reports active status when sibling jobs keep the run in progress", async () => {
+    const tool = findTool("github_run_failed_logs");
+    let hasFailedJob = true;
+    const cli = (async (args: string[]) => {
+      if (args[0] === "run" && args[1] === "view") {
+        throw new Error(
+          "gh exited with code 1: run 52908241541 is still in progress; logs will be available when it is complete",
+        );
+      }
+      if (
+        args[0] === "api" &&
+        args[1] === "repos/acme/app/actions/runs/52908241541/jobs?per_page=100"
+      ) {
+        return {
+          jobs: hasFailedJob
+            ? [
+                {
+                  id: 901,
+                  name: "verify (ubuntu-latest)",
+                  status: "completed",
+                  conclusion: "failure",
+                },
+                {
+                  id: 902,
+                  name: "verify (windows-latest)",
+                  status: "in_progress",
+                  conclusion: null,
+                },
+              ]
+            : [
+                {
+                  id: 901,
+                  name: "verify (ubuntu-latest)",
+                  status: "completed",
+                  conclusion: "success",
+                },
+                {
+                  id: 902,
+                  name: "verify (windows-latest)",
+                  status: "in_progress",
+                  conclusion: null,
+                },
+              ],
+        };
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/actions/jobs/901/logs") {
+        return "cargo test --locked\nerror[E0308]: mismatched types\n  --> src/lib.rs:42:9\n";
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const partialFail = (await tool.run(
+      { repo: "acme/app", runId: "52908241541", tailLines: 100, maxChars: 4000 },
+      { cli } as unknown as ToolContext,
+    )) as string;
+    assert.match(partialFail, /Run 52908241541 still has 1 job\(s\) in progress/);
+    assert.match(
+      partialFail,
+      /Failed job: verify \(ubuntu-latest\) \(job 901, conclusion: failure\)/,
+    );
+    assert.match(partialFail, /error\[E0308\]: mismatched types/);
+
+    hasFailedJob = false;
+    const zeroFail = (await tool.run(
+      { repo: "acme/app", runId: "52908241541", tailLines: 100, maxChars: 4000 },
+      { cli } as unknown as ToolContext,
+    )) as string;
+    assert.match(
+      zeroFail,
+      /Workflow run 52908241541 is still in progress with 0 failed jobs so far \(active: verify \(windows-latest\); completed passing: 1\)\./,
+    );
+  });
 });
 
 describe("github_api_get jq filter and bounded JSON compaction", () => {
