@@ -2,6 +2,7 @@
   { "tool": "vercel_promote", "arguments": { "deployment": "dpl_abcdef123" } },
   { "tool": "vercel_rollback", "arguments": { "deployment": "dpl_abcdef123" } },
   { "tool": "vercel_dns_record_delete", "arguments": { "domain": "example.com", "recordId": "rec_abcdef123456" } },
+  { "tool": "vercel_domain_buy", "arguments": { "domain": "example.com", "amount": "11.90", "autoRenew": true } },
   { "name": "api gateway blocks decrypted env endpoint", "tool": "vercel_api_get", "server": "read", "arguments": { "path": "/v1/projects/app/env/env_123" }, "expectError": "blocked by policy" },
   { "name": "api gateway blocks api-keys endpoint", "tool": "vercel_api_get", "server": "read", "arguments": { "path": "/v1/api-keys" }, "expectError": "blocked by policy" },
   { "name": "api gateway blocks decrypt query", "tool": "vercel_api_get", "server": "read", "arguments": { "path": "/v9/projects/app", "query": { "decrypt": "true" } }, "expectError": "blocked by policy" },

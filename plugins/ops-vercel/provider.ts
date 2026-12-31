@@ -5,12 +5,16 @@ import {
   runAiGatewayPreflight,
 } from "./ai-gateway.ts";
 import {
+  addDomain,
+  buyDomain,
   checkDomainAvailability,
   createDnsRecord,
   DNS_RECORD_TYPES,
   deleteDnsRecord,
+  domainBuyConfirmFor,
   listDnsRecords,
   updateDnsRecord,
+  verifyDomain,
 } from "./domains.ts";
 import { assertBlindEnvFilePath } from "./lib/core/blind-secrets.ts";
 import { absPath } from "./lib/core/paths.ts";
@@ -326,6 +330,23 @@ const tools = [
     run: (a) => checkDomainAvailability(a.domains),
   }),
   tool({
+    name: "vercel_domain_verify",
+    title: "Verify domain DNS configuration",
+    tier: "read",
+    description:
+      "Check a domain's DNS and ownership verification status on Vercel (`vercel domains verify --json`), returning structured mismatch details when unverified.",
+    input: obj(
+      {
+        domain,
+        project,
+        strict: bool("Check DNS for the exact domain only without parent-zone fallback.", false),
+      },
+      ["domain"],
+    ),
+    scope: teamScope,
+    run: (a, ctx) => verifyDomain(a, ctx),
+  }),
+  tool({
     name: "vercel_dns_records",
     title: "List DNS records",
     tier: "read",
@@ -521,6 +542,33 @@ const tools = [
     run: (a, ctx) => createAiGatewayKeyBlind(a, ctx),
   }),
   tool({
+    name: "vercel_domain_add",
+    title: "Add domain to team or project",
+    tier: "write",
+    description:
+      "Attach an already-owned domain to the Vercel team (creating its DNS zone) or assign it to a specific project.",
+    input: obj(
+      {
+        domain,
+        project,
+        redirect: domain,
+        redirectStatusCode: oneOf(
+          ["301", "302", "307", "308"],
+          "HTTP status code when `redirect` is set (requires `project`).",
+        ),
+        force: bool(
+          "Reassign the domain if currently attached to another project (use only when intended).",
+          false,
+        ),
+      },
+      ["domain"],
+    ),
+    scope: teamScope,
+    summarize: (a) =>
+      `add domain ${a.domain}${a.project ? ` → project ${a.project}` : " → team"}${a.redirect ? ` (redirect → ${a.redirect})` : ""}`,
+    run: (a, ctx) => addDomain(a, ctx),
+  }),
+  tool({
     name: "vercel_dns_record_create",
     title: "Create DNS record",
     tier: "write",
@@ -628,6 +676,59 @@ const tools = [
     summarize: (a) => `delete DNS record ${a.recordId} on ${a.domain}`,
     run: (a, ctx) => deleteDnsRecord(a, ctx),
   }),
+  tool({
+    name: "vercel_domain_buy",
+    title: "Purchase domain",
+    tier: "privileged",
+    description:
+      "Purchase a domain via Vercel Registrar at the exact user-approved USD price (`vercel domains buy --amount <amount> --json`). Charges the account. Reads optional local registrant defaults from `providers.vercel.registrant` in `~/.ops/config.json`.",
+    input: obj(
+      {
+        domain,
+        amount: str(
+          'Exact purchase price in USD approved by the user (e.g. "11.90"). Any price mismatch charges nothing.',
+          { pattern: "^(?:0|[1-9][0-9]{0,5})(?:\\.[0-9]{1,2})?$" },
+        ),
+        autoRenew: bool("Whether to automatically renew the domain each term."),
+        useBillingDetails: bool(
+          "Fill email and street address from Vercel team billing info (default true).",
+          true,
+        ),
+        firstName: str(
+          "Registrant first name (defaults to providers.vercel.registrant.firstName).",
+          {
+            minLength: 1,
+            maxLength: 100,
+          },
+        ),
+        lastName: str("Registrant last name (defaults to providers.vercel.registrant.lastName).", {
+          minLength: 1,
+          maxLength: 100,
+        }),
+        phone: str(
+          'Registrant phone with country code, e.g. "+15551234567" (defaults to providers.vercel.registrant.phone).',
+          { pattern: "^\\+[0-9]{7,15}$" },
+        ),
+        email: str("Optional registrant email override.", { maxLength: 200 }),
+        company: str("Optional registrant company name.", { maxLength: 200 }),
+        address: str("Optional registrant street address override.", { maxLength: 200 }),
+        city: str("Optional registrant city override.", { maxLength: 100 }),
+        state: str("Optional registrant state or province override.", { maxLength: 100 }),
+        zip: str("Optional registrant postal or ZIP code override.", { maxLength: 32 }),
+        country: str('Optional 2-letter ISO country code override (e.g. "US").', {
+          pattern: "^[A-Za-z]{2}$",
+        }),
+        noWait: bool("Return immediately with the order id once accepted.", false),
+      },
+      ["domain", "amount", "autoRenew"],
+    ),
+    confirmHint: '"buy:<domain>:<amount>"',
+    confirm: (a) => domainBuyConfirmFor(a.domain, a.amount),
+    scope: teamScope,
+    summarize: (a) =>
+      `BUY DOMAIN ${a.domain} for $${a.amount} USD (${a.autoRenew ? "auto-renew" : "no auto-renew"})`,
+    run: (a, ctx) => buyDomain(a, ctx),
+  }),
 ];
 
 const vc = String.raw`\b(vercel|vc)(\.cmd|\.ps1)?\s+`;
@@ -714,9 +815,9 @@ const provider: Provider = {
   baseArgs: ["--non-interactive"],
   baseEnv: { NO_COLOR: "1", FORCE_COLOR: "0" },
   instructions: {
-    read: "Read-only Vercel access (projects, deployments, build logs, env var names, domains, registrar domain availability/pricing, DNS records, and AI Gateway eligibility/ZDR/free-tier preflight).",
+    read: "Read-only Vercel access (projects, deployments, build logs, env var names, domains, registrar domain availability/pricing, domain verification, DNS records, and AI Gateway eligibility/ZDR/free-tier preflight).",
     write:
-      "Vercel write access (preview redeploys, DNS record creation/updates, and blind AI Gateway API key provisioning to .env or Bitwarden). Preview redeploys, DNS edits, and blind key creation need approval; production changes and DNS record deletion are privileged and need typed confirmation.",
+      "Vercel write access (preview redeploys, domain assignment, DNS record creation/updates, and blind AI Gateway API key provisioning to .env or Bitwarden). Preview redeploys, domain/DNS edits, and blind key creation need approval; production changes, DNS record deletion, and domain purchases are privileged and need typed confirmation.",
   },
   tools,
   shellRules,
