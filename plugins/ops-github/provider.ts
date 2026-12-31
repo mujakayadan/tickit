@@ -2187,26 +2187,70 @@ function splitRepo(repoSlug: string): [string, string] {
   return [repoOwner, repoName];
 }
 
+const IS_GRAPHQL_MUTATION_RE = /^\s*mutation\b/i;
+export const GRAPHQL_MUTATION_SPACING_MS = 350;
+
+let graphqlMutationChain: Promise<void> = Promise.resolve();
+let graphqlNextMutationAtMs = 0;
+let graphqlSpacingMs = GRAPHQL_MUTATION_SPACING_MS;
+let graphqlNow: () => number = Date.now;
+let graphqlSleep: (ms: number) => Promise<void> = (ms) =>
+  ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
+
+export function resetGraphqlMutationState(options?: {
+  spacingMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}): void {
+  graphqlMutationChain = Promise.resolve();
+  graphqlNextMutationAtMs = 0;
+  graphqlSpacingMs = options?.spacingMs ?? GRAPHQL_MUTATION_SPACING_MS;
+  graphqlNow = options?.now ?? Date.now;
+  graphqlSleep =
+    options?.sleep ??
+    ((ms) => (ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms))));
+}
+
+async function withGraphqlMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = graphqlMutationChain;
+  let release!: () => void;
+  graphqlMutationChain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    const waitMs = graphqlNextMutationAtMs - graphqlNow();
+    if (waitMs > 0) await graphqlSleep(waitMs);
+    return await fn();
+  } finally {
+    graphqlNextMutationAtMs = graphqlNow() + graphqlSpacingMs;
+    release();
+  }
+}
+
 async function runGraphql<T>(
   cli: Cli,
   query: string,
   variables: Record<string, unknown>,
 ): Promise<T> {
-  const res = await cli<GraphqlResponse<T>>(["api", "graphql", "--input", "-"], {
-    input: JSON.stringify({ query, variables }),
-    parse: "json",
-  });
-  if (res?.errors?.length) {
-    const msg = res.errors
-      .map((e) => e.message?.trim())
-      .filter(Boolean)
-      .join("; ");
-    throw new ToolError(msg || "GitHub GraphQL request failed.");
-  }
-  if (!res?.data) {
-    throw new ToolError("GitHub GraphQL response did not include data.");
-  }
-  return res.data;
+  const execute = async (): Promise<T> => {
+    const res = await cli<GraphqlResponse<T>>(["api", "graphql", "--input", "-"], {
+      input: JSON.stringify({ query, variables }),
+      parse: "json",
+    });
+    if (res?.errors?.length) {
+      const msg = res.errors
+        .map((e) => e.message?.trim())
+        .filter(Boolean)
+        .join("; ");
+      throw new ToolError(msg || "GitHub GraphQL request failed.");
+    }
+    if (!res?.data) {
+      throw new ToolError("GitHub GraphQL response did not include data.");
+    }
+    return res.data;
+  };
+  return IS_GRAPHQL_MUTATION_RE.test(query) ? withGraphqlMutationLock(execute) : execute();
 }
 
 /** Resolves a discussion category by slug first, then case-insensitive name. */
@@ -3375,7 +3419,7 @@ const tools = [
     title: "Create discussion",
     tier: "write",
     description:
-      "Create a GitHub Discussion on a repository, resolving `category` (slug or name) to its GraphQL categoryId.",
+      "Create a GitHub Discussion on a repository, resolving `category` (slug or name) to its GraphQL categoryId (GraphQL mutations serialize automatically across parallel calls).",
     input: obj(
       {
         repo,
@@ -3461,7 +3505,7 @@ const tools = [
     title: "Comment on discussion",
     tier: "write",
     description:
-      "Add a comment (or threaded reply when `replyToId` is provided) to a GitHub Discussion.",
+      "Add a comment (or threaded reply when `replyToId` is provided) to a GitHub Discussion (GraphQL mutations serialize automatically across parallel calls).",
     input: obj(
       {
         repo,
