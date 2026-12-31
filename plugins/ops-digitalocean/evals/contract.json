@@ -7,5 +7,6 @@
   { "name": "droplet create rejects bad hostname", "tool": "digitalocean_droplet_create", "server": "write", "arguments": { "name": "bad host!", "region": "nyc2", "size": "gpu-h100x1-80gb", "image": "ubuntu-24-04-x64" }, "expectError": "has an invalid format" },
   { "name": "write tool rejects unknown arguments", "tool": "digitalocean_app_redeploy", "server": "write", "arguments": { "appId": "12345678-1234-1234-1234-123456789012", "extra": true }, "expectError": "is not allowed" },
   { "name": "app secret set rejects plaintext value field", "tool": "digitalocean_app_secret_set", "server": "write", "arguments": { "appId": "12345678-1234-1234-1234-123456789012", "component": "api", "value": "plaintext", "confirm": "secret:12345678-1234-1234-1234-123456789012:api" }, "expectError": "is not allowed" },
+  { "name": "app logs rejects unsupported log type", "tool": "digitalocean_app_logs", "server": "read", "arguments": { "appId": "12345678-1234-1234-1234-123456789012", "type": "SYSTEM" }, "expectError": "must be one of" },
   { "name": "dns record rejects unsupported type", "tool": "digitalocean_domain_record_create", "server": "write", "arguments": { "domain": "example.com", "type": "ANY", "name": "@", "data": "1.2.3.4" }, "expectError": "must be one of" }
 ]

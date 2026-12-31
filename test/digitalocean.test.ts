@@ -11,6 +11,7 @@ import {
   doPaginate,
   fetchAppLogsText,
   listAllDroplets,
+  normalizeAppLogType,
   parseDoctlToken,
   resolveToken,
   updateAppComponentSecrets,
@@ -224,6 +225,67 @@ describe("ops-digitalocean REST client", () => {
           assert.equal(authHeaders[1], null);
         },
       );
+    });
+  });
+
+  it("accepts case-insensitive App Platform log types (including RUN and RUN_RESTARTED) and documents allowed values (RPT-0135)", async () => {
+    assert.equal(normalizeAppLogType("RUN"), "run");
+    assert.equal(normalizeAppLogType("build"), "build");
+    assert.equal(normalizeAppLogType("DEPLOY"), "deploy");
+    assert.equal(normalizeAppLogType("RUN_RESTARTED"), "run_restarted");
+    assert.throws(() => normalizeAppLogType("UNKNOWN"), /Allowed values/);
+
+    const logsTool = digitalocean.tools.find((t) => t.name === "digitalocean_app_logs");
+    assert.ok(logsTool);
+    const typeProp = (logsTool.input?.properties as Record<string, { description?: string }>)?.type;
+    assert.match(
+      typeProp?.description ?? "",
+      /Allowed values: 'build', 'deploy', 'run', 'run_restarted'/,
+    );
+    assert.match(typeProp?.description ?? "", /'RUN'/);
+
+    await withTempDir(async (dir) => {
+      const origTok = process.env.DIGITALOCEAN_ACCESS_TOKEN;
+      const origOpsHome = process.env.OPS_HOME;
+      process.env.DIGITALOCEAN_ACCESS_TOKEN = "dop_v1_test_logs_token";
+      process.env.OPS_HOME = dir;
+      const requestedUrls: string[] = [];
+      try {
+        await withMockFetch(
+          (url) => {
+            requestedUrls.push(url);
+            if (url.startsWith("https://api.digitalocean.com/v2/apps/")) {
+              return new Response(
+                JSON.stringify({ url: "https://logs.example.com/run.txt?sig=ok" }),
+                { status: 200 },
+              );
+            }
+            return new Response("booting\nready\n", { status: 200 });
+          },
+          async () => {
+            const cfg = loadConfig();
+            const readTools = toolsForTier(digitalocean, "read", cfg);
+            const res = await callTool(
+              digitalocean,
+              readTools,
+              "digitalocean_app_logs",
+              {
+                appId: "11111111-2222-3333-4444-555555555555",
+                type: "RUN",
+                tail: 10,
+              },
+              cfg,
+            );
+            assert.equal(res, "booting\nready");
+            assert.ok(requestedUrls[0]?.includes("type=RUN"));
+          },
+        );
+      } finally {
+        if (origTok === undefined) delete process.env.DIGITALOCEAN_ACCESS_TOKEN;
+        else process.env.DIGITALOCEAN_ACCESS_TOKEN = origTok;
+        if (origOpsHome === undefined) delete process.env.OPS_HOME;
+        else process.env.OPS_HOME = origOpsHome;
+      }
     });
   });
 });

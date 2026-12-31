@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "vitest";
 import {
   applyPortfolioQuery,
+  boundPortfolioContent,
   callYarbaMcpTool,
   createCoverLetter,
   createResume,
@@ -15,6 +16,8 @@ import {
   listApplications,
   listResumes,
   listResumeTemplates,
+  MAX_PORTFOLIO_OUTPUT_CHARS,
+  type PortfolioContent,
   type PortfolioSummaryContent,
   parsePortfolio,
   readTokenFromEnvFile,
@@ -1229,6 +1232,95 @@ describe("yarba provider catalog", () => {
       assert.equal(combined.sections.length, 1);
       assert.equal(combined.sections[0]?.id, "work_experience");
       assert.equal(combined.sections[0]?.itemCount, 2);
+
+      // Unfiltered large portfolio automatically bounds under 55,000 chars of valid JSON with continuation metadata (RPT-0131).
+      const page1 = (await getPortfolio({
+        env,
+        fetchImpl: async () => rpcToolResult(rawLargePortfolio),
+      })) as PortfolioContent;
+      const renderedPage1 = render(page1, 60_000);
+      assert.ok(renderedPage1.length <= MAX_PORTFOLIO_OUTPUT_CHARS);
+      assert.equal(renderedPage1.includes("[truncated"), false);
+      const parsedPage1 = JSON.parse(renderedPage1) as PortfolioContent;
+      assert.equal(parsedPage1.truncated, true);
+      assert.equal(parsedPage1.totalSections, 33);
+      assert.equal(parsedPage1.totalMatchedSections, 33);
+      assert.equal(parsedPage1.offset, 0);
+      assert.ok((parsedPage1.includedSections?.length ?? 0) > 0);
+      assert.ok((parsedPage1.remainingSections?.length ?? 0) > 0);
+      assert.equal(parsedPage1.nextOffset, parsedPage1.includedSections?.length);
+      assert.match(parsedPage1.nextCallHint ?? "", /offset:/);
+
+      // Follow-up page using nextOffset packs complete archive section(s) that fit under 55,000 chars without repeating lifeStory.
+      const page2 = (await getPortfolio({
+        env,
+        offset: parsedPage1.nextOffset ?? 1,
+        maxSections: 2,
+        fetchImpl: async () => rpcToolResult(rawLargePortfolio),
+      })) as PortfolioContent;
+      assert.equal(page2.lifeStory, null);
+      assert.ok(page2.sections.length >= 1 && page2.sections.length <= 2);
+      assert.equal(page2.offset, parsedPage1.nextOffset);
+      assert.equal(page2.includedSections?.[0], parsedPage1.remainingSections?.[0]);
+      assert.ok(render(page2, 60_000).length <= MAX_PORTFOLIO_OUTPUT_CHARS);
+
+      // Explicit maxSections: 2 on smaller sections returns exact 2 sections with nextOffset: 2.
+      const firstTwo = (await getPortfolio({
+        env,
+        offset: 0,
+        maxSections: 2,
+        fetchImpl: async () => rpcToolResult(rawLargePortfolio),
+      })) as PortfolioContent;
+      assert.equal(firstTwo.sections.length, 2);
+      assert.equal(firstTwo.nextOffset, 2);
     });
+
+    // Single oversized section exceeding maxChars trims entries cleanly and records truncatedSections.
+    const singleGiantSection = boundPortfolioContent(
+      {
+        personalInformation: { fullName: "Ada Lovelace" },
+        lifeStory: null,
+        truncated: false,
+      },
+      [
+        {
+          id: "giant_timeline",
+          type: "timeline",
+          title: "Giant Timeline",
+          entries: Array.from({ length: 35 }, (_, idx) => ({
+            id: `item-${idx}`,
+            title: `Large Entry ${idx}`,
+            description: "Q".repeat(2_000),
+          })),
+        },
+      ],
+      1,
+      { maxChars: 12_000 },
+    );
+    const giantSerialized = JSON.stringify(singleGiantSection, null, 2);
+    assert.ok(giantSerialized.length <= 12_000);
+    assert.ok(JSON.parse(giantSerialized));
+    assert.equal(singleGiantSection.truncated, true);
+    assert.deepEqual(singleGiantSection.truncatedSections, ["giant_timeline"]);
+    assert.equal(singleGiantSection.nextOffset, null);
+
+    // MCP-first resume generation and job reuse guidance is present in provider and SKILL.md (RPT-0136).
+    const resumeCreateTool = yarba.tools.find((t) => t.name === "yarba_resume_create");
+    assert.match(resumeCreateTool?.description ?? "", /browser UI form/i);
+    assert.match(resumeCreateTool?.description ?? "", /yarba_resume_list/);
+    const skillMd = readFileSync(
+      join(
+        import.meta.dirname,
+        "..",
+        "plugins",
+        "ops-yarba",
+        "skills",
+        "yarba-portfolio",
+        "SKILL.md",
+      ),
+      "utf8",
+    );
+    assert.match(skillMd, /MCP-first resume verification and job reuse/);
+    assert.match(skillMd, /idempotencyKey/);
   });
 });
