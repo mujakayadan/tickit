@@ -40,6 +40,7 @@ See [config.example.json](../config.example.json) for defaults.
 | `providers.<p>.allowPrivileged` | `false` | Register and permit privileged tools (`OPS_ALLOW_PRIVILEGED=1` for break-glass) |
 | `providers.github.scope.owners` | `[]` | Allowed repository owners |
 | `providers.vercel.scope.teamId` / `allowedTeams` / `allowedRoots` | `null` / `[]` / `[]` | Team scoping for Vercel API/CLI calls and allowed target directories for `vercel_ai_gateway_key_create` `.env` delivery |
+| `providers.vercel.registrant` | `null` | Optional local-only registrant defaults (`firstName`, `lastName`, `phone`, optional `email`/`company`/`address`/`city`/`state`/`zip`/`country`) used by `vercel_domain_buy` |
 | `providers.aws.scope.allowedAccounts` / `allowedRegions`, `defaultRegion` | `[]` | Account and region allowlists |
 | `providers.digitalocean.scope.protectedTags` / `allowedRoots` | `["production"]` / `[]` | Tags protected from privileged actions and allowed `.env` source roots for `digitalocean_app_secret_set` |
 | `providers.scaffold.source` / `ref` | repo GitHub URL / latest tag | Copier template source and ref |
@@ -47,6 +48,7 @@ See [config.example.json](../config.example.json) for defaults.
 | `providers.msgraph.scope.allowedRecipientDomains` / `account` / `timeZone` | `[]` / `null` / `null` | Allowed mail/calendar domains, preferred connection, and default time zone |
 | `providers.google.scope.allowedRecipientDomains` / `account` / `timeZone` | `[]` / `null` / `null` | Allowed Gmail/Drive/Calendar domains, default account, and time zone |
 | `providers.bitwarden.scope.allowedRoots` | `[]` (anywhere) | Allowed target directories for `bitwarden_inject_env` `.env` writes |
+| `providers.resend.scope.allowedRoots` | `[]` (anywhere) | Allowed target directories for `resend_api_key_create` `.env` delivery |
 | `providers.zenodo.scope.allowedRoots` | `[]` (anywhere) | Allowed source directories for `zenodo_file_upload` (`~/.ops/` always blocked) |
 | `providers.mermaid.browserPath` / `providers.latex.engine` | `null` | Browser executable for Mermaid and default TeX engine |
 | `providers.{mermaid,latex}.scope.allowedRoots` | `[]` (anywhere) | Allowed read/write roots for rendered assets |

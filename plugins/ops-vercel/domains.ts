@@ -476,3 +476,147 @@ export async function deleteDnsRecord(
   });
   return { deleted: true, domain, recordId };
 }
+
+const AMOUNT_RE = /^(?:0|[1-9][0-9]{0,5})(?:\.[0-9]{1,2})?$/;
+const PHONE_RE = /^\+[0-9]{7,15}$/;
+const COUNTRY_RE = /^[A-Z]{2}$/;
+
+export interface VerifyDomainInput {
+  domain: string;
+  project?: string | undefined;
+  strict?: boolean | undefined;
+}
+
+export async function verifyDomain(input: VerifyDomainInput, ctx: ToolContext) {
+  const domain = assertValidDomainName(input.domain);
+  const args = ["domains", "verify", domain, "--json", ...scopeCliArgs(ctx.provider)];
+  if (input.project) args.push("--project", input.project);
+  if (input.strict) args.push("--strict");
+  return ctx.cli(args, { parse: "auto", okCodes: [0, 1] });
+}
+
+export interface AddDomainInput {
+  domain: string;
+  project?: string | undefined;
+  redirect?: string | undefined;
+  redirectStatusCode?: string | undefined;
+  force?: boolean | undefined;
+}
+
+export async function addDomain(input: AddDomainInput, ctx: ToolContext) {
+  const domain = assertValidDomainName(input.domain);
+  if ((input.redirect || input.redirectStatusCode) && !input.project) {
+    throw new ToolError("`redirect` and `redirectStatusCode` require `project`.");
+  }
+  const args = ["domains", "add", domain];
+  if (input.project) args.push(input.project);
+  args.push("--json", ...scopeCliArgs(ctx.provider));
+  if (input.redirect) {
+    args.push("--redirect", assertValidDomainName(input.redirect, "redirect"));
+  }
+  if (input.redirectStatusCode) {
+    args.push("--redirect-status-code", input.redirectStatusCode);
+  }
+  if (input.force) args.push("--force");
+  return ctx.cli(args, { parse: "auto" });
+}
+
+export interface BuyDomainInput {
+  domain: string;
+  amount: string;
+  autoRenew: boolean;
+  useBillingDetails?: boolean | undefined;
+  firstName?: string | undefined;
+  lastName?: string | undefined;
+  phone?: string | undefined;
+  email?: string | undefined;
+  company?: string | undefined;
+  address?: string | undefined;
+  city?: string | undefined;
+  state?: string | undefined;
+  zip?: string | undefined;
+  country?: string | undefined;
+  noWait?: boolean | undefined;
+}
+
+export function domainBuyConfirmFor(domain: string, amount: string): string {
+  return `buy:${domain.trim().toLowerCase().replace(/\.$/, "")}:${amount.trim()}`;
+}
+
+function nonEmpty(value: string | null | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export async function buyDomain(input: BuyDomainInput, ctx: ToolContext) {
+  const domain = assertValidDomainName(input.domain);
+  const amount = input.amount.trim();
+  if (!AMOUNT_RE.test(amount) || Number(amount) <= 0) {
+    throw new ToolError(
+      `amount must be a positive USD price string (for example, "11.90"), got "${input.amount}".`,
+    );
+  }
+
+  const defaults = ctx.provider.registrant ?? undefined;
+  const firstName = nonEmpty(input.firstName) ?? nonEmpty(defaults?.firstName);
+  const lastName = nonEmpty(input.lastName) ?? nonEmpty(defaults?.lastName);
+  const phone = nonEmpty(input.phone) ?? nonEmpty(defaults?.phone);
+  if (!firstName || !lastName || !phone) {
+    const missing = [
+      !firstName ? "firstName" : "",
+      !lastName ? "lastName" : "",
+      !phone ? "phone" : "",
+    ].filter(Boolean);
+    throw new ToolError(
+      `Missing required registrant field(s): ${missing.join(", ")}. Pass them on the tool call or save local defaults under providers.vercel.registrant in ~/.ops/config.json.`,
+    );
+  }
+  if (!PHONE_RE.test(phone)) {
+    throw new ToolError(
+      'phone must include a leading country code with digits only (for example, "+15551234567").',
+    );
+  }
+
+  const country = (nonEmpty(input.country) ?? nonEmpty(defaults?.country))?.toUpperCase();
+  if (country && !COUNTRY_RE.test(country)) {
+    throw new ToolError(
+      `country must be a 2-letter ISO code (for example, "US"), got "${country}".`,
+    );
+  }
+
+  const args = [
+    "domains",
+    "buy",
+    domain,
+    "--amount",
+    amount,
+    input.autoRenew ? "--auto-renew" : "--no-auto-renew",
+    "--first-name",
+    firstName,
+    "--last-name",
+    lastName,
+    "--phone",
+    phone,
+    "--json",
+    ...scopeCliArgs(ctx.provider),
+  ];
+
+  if (input.useBillingDetails !== false) args.push("--use-billing-details");
+  const email = nonEmpty(input.email) ?? nonEmpty(defaults?.email);
+  const company = nonEmpty(input.company) ?? nonEmpty(defaults?.company);
+  const address = nonEmpty(input.address) ?? nonEmpty(defaults?.address);
+  const city = nonEmpty(input.city) ?? nonEmpty(defaults?.city);
+  const state = nonEmpty(input.state) ?? nonEmpty(defaults?.state);
+  const zip = nonEmpty(input.zip) ?? nonEmpty(defaults?.zip);
+
+  if (email) args.push("--email", email);
+  if (company) args.push("--company", company);
+  if (address) args.push("--address", address);
+  if (city) args.push("--city", city);
+  if (state) args.push("--state", state);
+  if (zip) args.push("--zip", zip);
+  if (country) args.push("--country", country);
+  if (input.noWait) args.push("--no-wait");
+
+  return ctx.cli(args, { parse: "auto", timeoutMs: 180000 });
+}

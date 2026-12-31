@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeMcp": [
+      {
+        "command": "node ./lib/core/run-guard.ts beforeMcp",
+        "timeoutSec": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}

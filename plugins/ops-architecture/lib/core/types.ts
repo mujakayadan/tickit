@@ -26,6 +26,19 @@ export interface ProviderScope {
   allowedRecipientDomains?: string[];
 }
 
+export interface DomainRegistrantConfig {
+  firstName?: string | null;
+  lastName?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  company?: string | null;
+  address?: string | null;
+  city?: string | null;
+  state?: string | null;
+  zip?: string | null;
+  country?: string | null;
+}
+
 export interface ProviderConfig {
   allowPrivileged: boolean;
   credentials: { read: Credentials; write: Credentials };
@@ -34,6 +47,8 @@ export interface ProviderConfig {
   timeZone?: string | null;
   /** Preferred account email when the provider has several stored identities. */
   account?: string | null;
+  /** Optional local-only domain registrant defaults (e.g. for vercel_domain_buy). */
+  registrant?: DomainRegistrantConfig | null;
   /** Chrome/Chromium/Edge executable for mermaid-cli. */
   browserPath?: string | null;
   /** TeX engine used when a LaTeX tool call doesn't pick one. */

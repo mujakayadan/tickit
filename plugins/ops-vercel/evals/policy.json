@@ -238,5 +238,56 @@
     "expect": {
       "decision": "ask"
     }
+  },
+  {
+    "name": "domain verify allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-read",
+      "mcpTool": "vercel_domain_verify",
+      "toolInput": "{\"domain\":\"example.com\"}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "domain add asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-write",
+      "mcpTool": "vercel_domain_add",
+      "toolInput": "{\"domain\":\"example.com\",\"project\":\"web\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "domain buy denied by default",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-write",
+      "mcpTool": "vercel_domain_buy",
+      "toolInput": "{\"domain\":\"example.com\",\"amount\":\"11.90\",\"autoRenew\":true}"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "domain buy asks when privileged enabled",
+    "event": "beforeMcp",
+    "env": {
+      "OPS_ALLOW_PRIVILEGED": "1"
+    },
+    "input": {
+      "mcpServer": "ops-vercel-write",
+      "mcpTool": "vercel_domain_buy",
+      "toolInput": "{\"domain\":\"example.com\",\"amount\":\"11.90\",\"autoRenew\":true,\"confirm\":\"buy:example.com:11.90\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
   }
 ]

@@ -2629,4 +2629,133 @@ describe("github_pr_create, github_pr_edit, and github_pr_merge branch-policy di
       /head branch is behind "dev"/,
     );
   });
+
+  it("lists repository and environment Actions secret and variable names without exposing values (RPT-0153)", async () => {
+    const calls: string[][] = [];
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      const path = args[1] ?? "";
+      if (path === "repos/acme/app/actions/secrets?per_page=100") {
+        return {
+          total_count: 1,
+          secrets: [
+            {
+              name: "TAURI_SIGNING_PRIVATE_KEY",
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-30T00:00:00Z",
+            },
+          ],
+        };
+      }
+      if (path === "repos/acme/app/actions/variables?per_page=100") {
+        return {
+          total_count: 1,
+          variables: [
+            {
+              name: "RELEASE_CHANNEL",
+              value: "should-never-be-returned",
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-30T00:00:00Z",
+            },
+          ],
+        };
+      }
+      if (path === "repos/acme/app/environments/prod%20release/secrets?per_page=50") {
+        return {
+          total_count: 1,
+          secrets: [{ name: "DEPLOY_TOKEN", created_at: "2026-12-10T00:00:00Z" }],
+        };
+      }
+      if (path === "repos/acme/app/environments/prod%20release/variables?per_page=50") {
+        return {
+          total_count: 1,
+          variables: [
+            { name: "API_HOST", value: "hidden-value", updated_at: "2026-12-11T00:00:00Z" },
+          ],
+        };
+      }
+      if (path === "repos/acme/app/dependabot/secrets?per_page=100") {
+        return {
+          total_count: 1,
+          secrets: [{ name: "NPM_TOKEN" }],
+        };
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const invTool = findTool("github_actions_inventory");
+    const repoInv = (await invTool.run(
+      {
+        repo: "acme/app",
+        app: "actions",
+        includeSecrets: true,
+        includeVariables: true,
+        limit: 100,
+      },
+      { cli } as unknown as ToolContext,
+    )) as Record<string, unknown>;
+
+    assert.equal(repoInv.totalSecrets, 1);
+    assert.equal(repoInv.totalVariables, 1);
+    assert.equal(JSON.stringify(repoInv).includes("should-never-be-returned"), false);
+
+    const envInv = (await invTool.run(
+      {
+        repo: "acme/app",
+        environment: "prod release",
+        app: "actions",
+        includeSecrets: true,
+        includeVariables: true,
+        limit: 50,
+      },
+      { cli } as unknown as ToolContext,
+    )) as Record<string, unknown>;
+    assert.equal(envInv.environment, "prod release");
+    assert.equal(JSON.stringify(envInv).includes("hidden-value"), false);
+
+    const depInv = (await invTool.run(
+      {
+        repo: "acme/app",
+        app: "dependabot",
+        includeSecrets: true,
+        includeVariables: true,
+        limit: 100,
+      },
+      { cli } as unknown as ToolContext,
+    )) as Record<string, unknown>;
+    assert.equal(depInv.totalSecrets, 1);
+    assert.equal("variables" in depInv, false);
+
+    await assert.rejects(
+      async () =>
+        invTool.run(
+          {
+            repo: "acme/app",
+            environment: "../secrets",
+            app: "actions",
+            includeSecrets: true,
+            includeVariables: true,
+            limit: 100,
+          },
+          { cli } as unknown as ToolContext,
+        ),
+      /Invalid GitHub environment name/,
+    );
+    await assert.rejects(
+      async () =>
+        invTool.run(
+          {
+            repo: "acme/app",
+            environment: "production",
+            app: "dependabot",
+            includeSecrets: true,
+            includeVariables: true,
+            limit: 100,
+          },
+          { cli } as unknown as ToolContext,
+        ),
+      /Dependabot secrets are repository-scoped/,
+    );
+    assert.equal(calls.length, 5);
+  });
 });
