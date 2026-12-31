@@ -22,6 +22,7 @@ import github, {
   repoArchiveConfirmFor,
   repoRenameConfirmFor,
   repoSecretConfirmFor,
+  resetGraphqlMutationState,
   resolveDiscussionCategory,
   sliceFailedRunLogs,
   validateApiGetPath,
@@ -2118,6 +2119,104 @@ describe("GitHub Discussions tools and github_repo_fork", () => {
         } as unknown as ToolContext),
       /Discussions are not enabled/,
     );
+  });
+
+  it("serializes concurrent Discussion GraphQL mutations with burst spacing while keeping queries parallel", async () => {
+    const createTool = findTool("github_discussion_create");
+    const commentTool = findTool("github_discussion_comment");
+    let clockMs = 1_000;
+    const sleeps: number[] = [];
+    resetGraphqlMutationState({
+      spacingMs: 350,
+      now: () => clockMs,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clockMs += ms;
+      },
+    });
+
+    let inFlightMutations = 0;
+    let maxInFlightMutations = 0;
+    const mutationOrder: string[] = [];
+
+    try {
+      const cli = (async (_args: string[], opts?: { input?: string }) => {
+        const payload = JSON.parse(opts?.input ?? "{}") as {
+          query: string;
+          variables: Record<string, unknown>;
+        };
+        if (payload.query.includes("discussionCategories")) {
+          await Promise.resolve();
+          return {
+            data: {
+              repository: {
+                id: "R_123",
+                hasDiscussionsEnabled: true,
+                discussionCategories: { nodes: categories },
+              },
+            },
+          };
+        }
+        if (payload.query.includes("discussion(number:")) {
+          await Promise.resolve();
+          return { data: { repository: { discussion: { id: "D_99" } } } };
+        }
+        // Mutation path: verify zero concurrent overlap even when 4 tools fire via Promise.all.
+        inFlightMutations += 1;
+        maxInFlightMutations = Math.max(maxInFlightMutations, inFlightMutations);
+        await new Promise((resolve) => setImmediate(resolve));
+        clockMs += 50;
+        inFlightMutations -= 1;
+
+        if (payload.query.includes("createDiscussion")) {
+          mutationOrder.push(`create:${String(payload.variables.title)}`);
+          return {
+            data: {
+              createDiscussion: {
+                discussion: {
+                  id: "D_100",
+                  number: 100,
+                  title: payload.variables.title,
+                  url: "https://github.com/acme/app/discussions/100",
+                  category: { id: "DIC_qa", name: "Q&A", slug: "q-a" },
+                },
+              },
+            },
+          };
+        }
+        if (payload.query.includes("addDiscussionComment")) {
+          const input = payload.variables.input as { body?: string };
+          mutationOrder.push(`comment:${String(input.body)}`);
+          return {
+            data: {
+              addDiscussionComment: {
+                comment: {
+                  id: `DC_${mutationOrder.length}`,
+                  url: "https://github.com/acme/app/discussions/99#discussioncomment-x",
+                  createdAt: "2026-12-31T00:00:00Z",
+                },
+              },
+            },
+          };
+        }
+        throw new Error("Unexpected GraphQL query");
+      }) as unknown as Cli;
+
+      const ctx = { cli } as unknown as ToolContext;
+      const results = await Promise.all([
+        commentTool.run({ repo: "acme/app", number: 99, body: "c1" }, ctx),
+        commentTool.run({ repo: "acme/app", number: 99, body: "c2" }, ctx),
+        commentTool.run({ repo: "acme/app", number: 99, body: "c3" }, ctx),
+        createTool.run({ repo: "acme/app", category: "q-a", title: "d1", body: "body" }, ctx),
+      ]);
+
+      assert.equal(results.length, 4);
+      assert.equal(maxInFlightMutations, 1);
+      assert.equal(mutationOrder.length, 4);
+      assert.deepEqual(sleeps, [350, 350, 350]);
+    } finally {
+      resetGraphqlMutationState();
+    }
   });
 
   it("forks upstream repositories and enforces org owner scope without blocking upstream owners", async () => {
