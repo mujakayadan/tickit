@@ -843,6 +843,40 @@ describe("YouTube least-privilege desktop OAuth loopback PKCE flow (RPT-0031)", 
     assert.equal(readiness.publicApiKeyConfigured, false);
     assert.match(readiness.setupCommand, /ops google youtube-login/);
 
+    // Expired/revoked stored refresh token (7-day Testing OAuth expiry) also returns structured readiness instead of throwing
+    const expiredHome = await mkdtemp(join(tmpdir(), "ops-yt-expired-readiness-"));
+    dirs.push(expiredHome);
+    const expiredCredDir = join(expiredHome, "google", "youtube");
+    await mkdir(expiredCredDir, { recursive: true });
+    await writeFile(
+      join(expiredCredDir, "credentials.json"),
+      JSON.stringify({
+        clientId: "123.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-secret-val",
+        refreshToken: "1//expired-rt-secret",
+        accessToken: "ya29.expired-at",
+        expiresAt: "2020-01-01T00:00:00.000Z",
+        scopes: ["https://www.googleapis.com/auth/youtube.force-ssl"],
+      }),
+      "utf8",
+    );
+    const expiredReadiness = await youtubeChannelReadiness({
+      env: { OPS_HOME: expiredHome },
+      fetchImpl: async () =>
+        Response.json(
+          {
+            error: "invalid_grant",
+            error_description: "Token 1//expired-rt-secret has been expired or revoked.",
+          },
+          { status: 400 },
+        ),
+    });
+    assert.equal(expiredReadiness.connected, false);
+    assert.equal("expired" in expiredReadiness && expiredReadiness.expired, true);
+    assert.equal(expiredReadiness.publicLookupAvailable, true);
+    assert.equal(JSON.stringify(expiredReadiness).includes("1//expired-rt-secret"), false);
+    assert.equal(JSON.stringify(expiredReadiness).includes("GOCSPX-secret-val"), false);
+
     // Public channel lookup via YOUTUBE_API_KEY works without OAuth and never leaks the key on error
     let capturedUrl = "";
     const apiResult = await lookupPublicYouTubeChannel(

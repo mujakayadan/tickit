@@ -651,10 +651,28 @@ export async function youtubeChannelReadiness(
       hint: 'YouTube OAuth is not connected. Pass `handle` (e.g. "@channel") or `channelId` ("UC...") to google_youtube_channel for public read-only channel discovery without upload authorization, or run `ops google youtube-login` (reuses gogcli\'s stored OAuth client, or pass `--client-file <path>`; add `--readonly` for read-only OAuth scope).',
     };
   }
-  const token = await ensureYouTubeAccessToken({
-    env,
-    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
-  });
+  let token: string;
+  try {
+    token = await ensureYouTubeAccessToken({
+      env,
+      ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/invalid_grant|expired or was revoked/i.test(msg)) {
+      return {
+        connected: false,
+        expired: true,
+        credentialsPath: status.credentialsPath,
+        publicApiKeyConfigured: status.publicApiKeyConfigured,
+        publicLookupAvailable: true,
+        setupCommand: "ops google youtube-login",
+        reason: msg,
+        hint: 'YouTube OAuth session expired or was revoked (Google Cloud "Testing" OAuth apps expire refresh tokens after 7 days). Run `ops google youtube-login` (or `ops google login <email> --with-youtube --force-consent`, and click "Publish app" under Google Cloud Console -> OAuth consent screen -> Audience), or pass `handle` (e.g. "@channel") / `channelId` ("UC...") to google_youtube_channel for zero-credential public lookup.',
+      };
+    }
+    throw err;
+  }
   const client = clientFor(
     (forceRefresh) =>
       forceRefresh
