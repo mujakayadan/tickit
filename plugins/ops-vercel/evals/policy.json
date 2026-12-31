@@ -153,5 +153,90 @@
     "expect": {
       "decision": "ask"
     }
+  },
+  {
+    "name": "domain availability allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-read",
+      "mcpTool": "vercel_domain_availability",
+      "toolInput": "{\"domains\":[\"example.com\",\"example.dev\"]}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "dns records list allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-read",
+      "mcpTool": "vercel_dns_records",
+      "toolInput": "{\"domain\":\"example.com\"}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "dns record create asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-write",
+      "mcpTool": "vercel_dns_record_create",
+      "toolInput": "{\"domain\":\"example.com\",\"type\":\"A\",\"name\":\"api\",\"value\":\"198.51.100.10\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "dns record update asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-write",
+      "mcpTool": "vercel_dns_record_update",
+      "toolInput": "{\"recordId\":\"rec_abcdef123456\",\"ttl\":300}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "dns record delete denied by default",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-vercel-write",
+      "mcpTool": "vercel_dns_record_delete",
+      "toolInput": "{\"domain\":\"example.com\",\"recordId\":\"rec_abcdef123456\"}"
+    },
+    "expect": {
+      "decision": "deny"
+    }
+  },
+  {
+    "name": "dns record delete asks when privileged enabled",
+    "event": "beforeMcp",
+    "env": {
+      "OPS_ALLOW_PRIVILEGED": "1"
+    },
+    "input": {
+      "mcpServer": "ops-vercel-write",
+      "mcpTool": "vercel_dns_record_delete",
+      "toolInput": "{\"domain\":\"example.com\",\"recordId\":\"rec_abcdef123456\",\"confirm\":\"example.com/rec_abcdef123456\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "shell vercel dns update asks",
+    "event": "beforeShell",
+    "input": {
+      "command": "vercel dns update rec_abcdef123456 --value 198.51.100.20"
+    },
+    "expect": {
+      "decision": "ask"
+    }
   }
 ]

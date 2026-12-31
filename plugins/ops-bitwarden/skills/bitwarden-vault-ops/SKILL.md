@@ -24,7 +24,7 @@ Every write tool prompts for user approval. Plaintext secret values are never re
   1. Look up exact item UUIDs first via `bitwarden_search_items` / `bitwarden_get_item_metadata`.
   2. Show the user the target `.env` path and each `envKey` mapping (`source`: `password`, `username`, `totp`, `notes`, or `field` with `fieldName`).
   3. After explicit user approval, pass `confirm: "inject:<basename>"` (for example `"inject:.env"` or `"inject:.env.local"`).
-  4. `bitwarden_inject_env` merges keys in Node, preserves comments and unrelated keys, writes with `0o600` permissions, rejects symlinks, `~/.ops/`, and `.git/`, respects `providers.bitwarden.scope.allowedRoots`, and returns only `{ path, keysWritten, updatedCount, createdCount }`.
+  4. `bitwarden_inject_env` merges keys in Node, preserves comments and unrelated keys, writes with `0o600` permissions, rejects symlinks, `.git/`, and non-allowlisted `~/.ops/` paths (only direct `~/.ops/{yarba,persona,inhouse}.env` provider credential files are permitted inside `~/.ops/`), respects `providers.bitwarden.scope.allowedRoots` for workspace targets, and returns only `{ path, keysWritten, updatedCount, createdCount }`.
 - **Create generated login (`bitwarden_create_login`):** generates a 20–128 character password in Node (default 32, `includeSymbols: true`) and returns only `{ id, name, folderId, organizationId, username, creationDate, revisionDate }`.
 - **Rotate login password (`bitwarden_rotate_password`):**
   1. Inspect the item with `bitwarden_get_item_metadata` and verify it is a login (`typeName: "login"`).

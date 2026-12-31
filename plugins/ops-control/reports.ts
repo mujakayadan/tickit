@@ -572,6 +572,8 @@ const HOST_POLICY_DESKTOP_FIXTURE_RE =
   /\b(?:codex|windows\s+host\s+policy|host(?:\s+process|\s+command)?\s+policy|rejected\s+by\s+policy|execpolicy)\b[\s\S]*\b(?:desktop|hidden\s+test|temporary\s+profile|disposable\s+(?:desktop|profile|registry|test)|registry\s+value|hkcu|loopback\s+fixture|smoke\s+test)\b|\b(?:disposable\s+(?:desktop|profile|registry|test)|hidden\s+test\s+app)\b[\s\S]*\b(?:host\s+policy|rejected\s+by\s+policy|no\s+ops-core\s+rule)\b/i;
 const GIT_WORKTREE_CHECK_ATTR_RE =
   /\b(?:check-attr|check-added-large-files)\b[\s\S]*\b(?:128|GIT_CONFIG_COUNT|GIT_CONFIG_VALUE|worktree)\b|\bGIT_CONFIG_(?:COUNT|VALUE)\b[\s\S]*\b(?:pre-commit|prek|worktree|check-attr|128)\b/i;
+const GOOGLE_OAUTH_EXPIRED_RE =
+  /\b(?:gog is not authorized|YouTube OAuth session expired|google_whoami|google_youtube_channel)\b[\s\S]*\b(?:invalid_grant|expired or (?:was )?revoked|exited with code 4)\b/i;
 
 function readProviderPrivilegedTools(pluginsDir: string, pluginName: string): string[] {
   const file = join(pluginsDir, pluginName, "provider.ts");
@@ -688,6 +690,11 @@ function computeDriftHints(params: {
   if (GIT_WORKTREE_CHECK_ATTR_RE.test(corpus)) {
     hints.push(
       "Exported `GIT_CONFIG_COUNT` pairs (or empty `GIT_CONFIG_VALUE_*` entries lost in Windows subprocesses) can fail `git check-attr` (exit 128) in `pre-commit`/`prek` hooks. Run `ops doctor` and commit in a subshell clearing `Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_*, Env:GIT_CONFIG_VALUE_*` (never `--no-verify`).",
+    );
+  }
+  if (GOOGLE_OAUTH_EXPIRED_RE.test(corpus)) {
+    hints.push(
+      "Google/YouTube OAuth refresh token expired (`invalid_grant`; Google Cloud 'Testing' OAuth apps expire refresh tokens after 7 days). Run `ops google login <email> --with-youtube --force-consent` and click 'Publish app' under Google Cloud Console -> OAuth consent screen -> Audience.",
     );
   }
   return hints.slice(0, MAX_DRIFT_HINTS).map((hint) => truncate(hint, MAX_DRIFT_HINT_CHARS));

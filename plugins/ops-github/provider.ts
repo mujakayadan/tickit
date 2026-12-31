@@ -1873,6 +1873,102 @@ async function fetchPreStartFailureFallback(
   );
 }
 
+interface WorkflowJobSummary {
+  id?: number | undefined;
+  name?: string | null | undefined;
+  status?: string | null | undefined;
+  conclusion?: string | null | undefined;
+}
+
+async function fetchInProgressRunFailedLogs(
+  cli: Cli,
+  repoSlug: string,
+  runId: string,
+  tailLines: number,
+  maxChars: number,
+): Promise<string | undefined> {
+  const jobsResp = await cli<{ jobs?: WorkflowJobSummary[] }>(
+    ["api", `repos/${repoSlug}/actions/runs/${runId}/jobs?per_page=100`],
+    { parse: "json" },
+  ).catch(() => undefined);
+  const jobs = Array.isArray(jobsResp?.jobs) ? jobsResp.jobs : undefined;
+  if (!jobs) {
+    return fetchPreStartFailureFallback(cli, repoSlug, runId, undefined, maxChars);
+  }
+
+  const failedJobs = jobs.filter(
+    (j) =>
+      j.id !== undefined &&
+      typeof j.conclusion === "string" &&
+      j.conclusion.length > 0 &&
+      !PASSING_CONCLUSIONS.has(j.conclusion),
+  );
+  const pendingJobs = jobs.filter((j) => j.status !== "completed");
+  const passedCount = jobs.filter(
+    (j) => j.status === "completed" && j.conclusion && PASSING_CONCLUSIONS.has(j.conclusion),
+  ).length;
+
+  if (failedJobs.length === 0) {
+    if (pendingJobs.length > 0) {
+      const activeNames = pendingJobs
+        .slice(0, 10)
+        .map((j) => j.name?.trim() || String(j.id ?? "job"))
+        .join(", ");
+      return `Workflow run ${runId} is still in progress with 0 failed jobs so far (active: ${activeNames}; completed passing: ${String(passedCount)}).`;
+    }
+    return fetchPreStartFailureFallback(cli, repoSlug, runId, undefined, maxChars);
+  }
+
+  const capped = failedJobs.slice(0, 10);
+  const fetched = await Promise.all(
+    capped.map(async (job) => {
+      const jobId = String(job.id);
+      let logText: string | undefined;
+      try {
+        logText = await cli(["api", `repos/${repoSlug}/actions/jobs/${jobId}/logs`], {
+          parse: "text",
+        });
+      } catch (jobErr) {
+        if (!isMissingJobApiLogError(jobErr)) throw jobErr;
+      }
+      return { job, jobId, logText: logText?.trim() ? logText : undefined };
+    }),
+  );
+
+  const pendingBanner =
+    pendingJobs.length > 0
+      ? `[Run ${runId} still has ${String(pendingJobs.length)} job(s) in progress; showing completed failed job output]\n\n`
+      : "";
+  const bodyBudget = Math.max(400, maxChars - pendingBanner.length);
+  const perJobLines = Math.max(10, Math.floor(tailLines / capped.length));
+  const perJobChars = Math.max(300, Math.floor(bodyBudget / capped.length) - 120);
+
+  const sections: string[] = [];
+  for (const item of fetched) {
+    const label = item.job.name?.trim() || item.jobId;
+    const header = `=== Failed job: ${label} (job ${item.jobId}, conclusion: ${item.job.conclusion ?? "failure"}) ===`;
+    if (item.logText) {
+      sections.push(`${header}\n${sliceTailLog(item.logText, perJobLines, perJobChars)}`);
+      continue;
+    }
+    const annFallback = await fetchPreStartFailureFallback(
+      cli,
+      repoSlug,
+      runId,
+      item.jobId,
+      perJobChars,
+    );
+    if (annFallback) {
+      sections.push(annFallback);
+    } else {
+      sections.push(`${header}\n(Step logs not yet uploaded for job ${item.jobId}.)`);
+    }
+  }
+
+  const combined = `${pendingBanner}${sections.join("\n\n")}`;
+  return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+}
+
 const MAX_API_GET_CHARS = 55_000;
 
 function isGitHubUserObject(value: Record<string, unknown>): boolean {
@@ -2187,26 +2283,70 @@ function splitRepo(repoSlug: string): [string, string] {
   return [repoOwner, repoName];
 }
 
+const IS_GRAPHQL_MUTATION_RE = /^\s*mutation\b/i;
+export const GRAPHQL_MUTATION_SPACING_MS = 350;
+
+let graphqlMutationChain: Promise<void> = Promise.resolve();
+let graphqlNextMutationAtMs = 0;
+let graphqlSpacingMs = GRAPHQL_MUTATION_SPACING_MS;
+let graphqlNow: () => number = Date.now;
+let graphqlSleep: (ms: number) => Promise<void> = (ms) =>
+  ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
+
+export function resetGraphqlMutationState(options?: {
+  spacingMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}): void {
+  graphqlMutationChain = Promise.resolve();
+  graphqlNextMutationAtMs = 0;
+  graphqlSpacingMs = options?.spacingMs ?? GRAPHQL_MUTATION_SPACING_MS;
+  graphqlNow = options?.now ?? Date.now;
+  graphqlSleep =
+    options?.sleep ??
+    ((ms) => (ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms))));
+}
+
+async function withGraphqlMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = graphqlMutationChain;
+  let release!: () => void;
+  graphqlMutationChain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    const waitMs = graphqlNextMutationAtMs - graphqlNow();
+    if (waitMs > 0) await graphqlSleep(waitMs);
+    return await fn();
+  } finally {
+    graphqlNextMutationAtMs = graphqlNow() + graphqlSpacingMs;
+    release();
+  }
+}
+
 async function runGraphql<T>(
   cli: Cli,
   query: string,
   variables: Record<string, unknown>,
 ): Promise<T> {
-  const res = await cli<GraphqlResponse<T>>(["api", "graphql", "--input", "-"], {
-    input: JSON.stringify({ query, variables }),
-    parse: "json",
-  });
-  if (res?.errors?.length) {
-    const msg = res.errors
-      .map((e) => e.message?.trim())
-      .filter(Boolean)
-      .join("; ");
-    throw new ToolError(msg || "GitHub GraphQL request failed.");
-  }
-  if (!res?.data) {
-    throw new ToolError("GitHub GraphQL response did not include data.");
-  }
-  return res.data;
+  const execute = async (): Promise<T> => {
+    const res = await cli<GraphqlResponse<T>>(["api", "graphql", "--input", "-"], {
+      input: JSON.stringify({ query, variables }),
+      parse: "json",
+    });
+    if (res?.errors?.length) {
+      const msg = res.errors
+        .map((e) => e.message?.trim())
+        .filter(Boolean)
+        .join("; ");
+      throw new ToolError(msg || "GitHub GraphQL request failed.");
+    }
+    if (!res?.data) {
+      throw new ToolError("GitHub GraphQL response did not include data.");
+    }
+    return res.data;
+  };
+  return IS_GRAPHQL_MUTATION_RE.test(query) ? withGraphqlMutationLock(execute) : execute();
 }
 
 /** Resolves a discussion category by slug first, then case-insensitive name. */
@@ -2567,7 +2707,7 @@ const tools = [
     title: "Failed job logs",
     tier: "read",
     description:
-      "Logs of failed steps in a workflow run or a single job (`jobId`). Splits the tail budget across failed jobs when multiple jobs fail so no verbose matrix job drowns out another.",
+      "Logs of failed steps in a workflow run or a single job (`jobId`). Splits the tail budget across failed jobs when multiple jobs fail, and fetches completed failed job logs or check annotations directly when sibling jobs in the same workflow run are still in progress.",
     input: obj(
       {
         repo,
@@ -2620,6 +2760,17 @@ const tools = [
             a.maxChars,
           );
           if (fallback) return fallback;
+          throw err;
+        }
+        if (a.runId && isRunStillInProgressError(err)) {
+          const inProgressLogs = await fetchInProgressRunFailedLogs(
+            cli,
+            a.repo,
+            a.runId,
+            a.tailLines,
+            a.maxChars,
+          );
+          if (inProgressLogs) return inProgressLogs;
           throw err;
         }
         if (!isMissingRunLogError(err)) throw err;
@@ -3375,7 +3526,7 @@ const tools = [
     title: "Create discussion",
     tier: "write",
     description:
-      "Create a GitHub Discussion on a repository, resolving `category` (slug or name) to its GraphQL categoryId.",
+      "Create a GitHub Discussion on a repository, resolving `category` (slug or name) to its GraphQL categoryId (GraphQL mutations serialize automatically across parallel calls).",
     input: obj(
       {
         repo,
@@ -3461,7 +3612,7 @@ const tools = [
     title: "Comment on discussion",
     tier: "write",
     description:
-      "Add a comment (or threaded reply when `replyToId` is provided) to a GitHub Discussion.",
+      "Add a comment (or threaded reply when `replyToId` is provided) to a GitHub Discussion (GraphQL mutations serialize automatically across parallel calls).",
     input: obj(
       {
         repo,

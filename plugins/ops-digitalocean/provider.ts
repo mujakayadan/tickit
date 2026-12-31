@@ -14,6 +14,7 @@ import {
   type ImageInfo,
   type KubernetesCluster,
   listAllDroplets,
+  MAX_APP_LOG_TAIL,
   normalizeAppLogType,
   type RegionInfo,
   type SshKeyInfo,
@@ -279,7 +280,7 @@ const tools = [
     title: "App logs",
     tier: "read",
     description:
-      "Recent build, deploy, runtime, or crashed-container (`run_restarted`) logs for an app component (accepts lowercase or uppercase type: 'build'/'BUILD', 'deploy'/'DEPLOY', 'run'/'RUN', 'run_restarted'/'RUN_RESTARTED'; pass deploymentId to inspect failed or historical deployments such as PRE_DEPLOY jobs).",
+      "Recent build, deploy, runtime, or crashed-container (`run_restarted`) logs for an app component (type: 'build'/'BUILD', 'deploy'/'DEPLOY', 'run'/'RUN', 'run_restarted'/'RUN_RESTARTED'; tail: 1..5000 lines, default 200; pass deploymentId to inspect failed or historical deployments such as PRE_DEPLOY jobs).",
     input: obj(
       {
         appId,
@@ -292,7 +293,10 @@ const tools = [
           "Log type to fetch. Allowed values: 'build', 'deploy', 'run', 'run_restarted' (uppercase 'BUILD', 'DEPLOY', 'RUN', 'RUN_RESTARTED' also accepted; default 'run').",
           "run",
         ),
-        tail: int("Number of lines.", { minimum: 1, maximum: 2000, default: 200 }),
+        tail: int(
+          `Number of trailing lines to return (1..${MAX_APP_LOG_TAIL}, default 200; oldest lines are trimmed first if output exceeds 55,000 chars).`,
+          { minimum: 1, maximum: MAX_APP_LOG_TAIL, default: 200 },
+        ),
       },
       ["appId"],
     ),

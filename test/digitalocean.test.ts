@@ -238,11 +238,14 @@ describe("ops-digitalocean REST client", () => {
     const logsTool = digitalocean.tools.find((t) => t.name === "digitalocean_app_logs");
     assert.ok(logsTool);
     const typeProp = (logsTool.input?.properties as Record<string, { description?: string }>)?.type;
+    const tailProp = (logsTool.input?.properties as Record<string, { description?: string }>)?.tail;
     assert.match(
       typeProp?.description ?? "",
       /Allowed values: 'build', 'deploy', 'run', 'run_restarted'/,
     );
     assert.match(typeProp?.description ?? "", /'RUN'/);
+    assert.match(logsTool.description, /tail: 1\.\.5000 lines, default 200/);
+    assert.match(tailProp?.description ?? "", /1\.\.5000, default 200/);
 
     await withTempDir(async (dir) => {
       const origTok = process.env.DIGITALOCEAN_ACCESS_TOKEN;
@@ -272,12 +275,38 @@ describe("ops-digitalocean REST client", () => {
               {
                 appId: "11111111-2222-3333-4444-555555555555",
                 type: "RUN",
-                tail: 10,
+                tail: 3000,
               },
               cfg,
             );
             assert.equal(res, "booting\nready");
             assert.ok(requestedUrls[0]?.includes("type=RUN"));
+          },
+        );
+
+        // Oversized multi-thousand-line archive trims oldest lines first so newest lines stay intact <= 55,000 chars.
+        const hugeArchive = Array.from(
+          { length: 3000 },
+          (_, idx) => `2026-12-31T04:35:00Z line-${idx} ${"x".repeat(30)}`,
+        ).join("\n");
+        await withMockFetch(
+          (url) => {
+            if (url.startsWith("https://api.digitalocean.com/v2/apps/")) {
+              return new Response(
+                JSON.stringify({ url: "https://logs.example.com/huge.txt?sig=ok" }),
+                { status: 200 },
+              );
+            }
+            return new Response(hugeArchive, { status: 200 });
+          },
+          async () => {
+            const out = await fetchAppLogsText("11111111-2222-3333-4444-555555555555", {
+              type: "run",
+              tail: 3000,
+            });
+            assert.ok(out.length <= 55_000);
+            assert.match(out, /^\[truncated \d+ earlier line\(s\)/);
+            assert.ok(out.endsWith(`2026-12-31T04:35:00Z line-2999 ${"x".repeat(30)}`));
           },
         );
       } finally {

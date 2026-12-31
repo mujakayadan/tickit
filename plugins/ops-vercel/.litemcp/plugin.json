@@ -2,7 +2,7 @@
   "name": "ops-vercel",
   "displayName": "Ops: Vercel",
   "version": "1.13.0",
-  "description": "Vercel operations (projects, deployments, build logs, promotion/rollback) with separate read and write MCP servers and vercel CLI guardrails.",
+  "description": "Vercel operations (projects, deployments, build logs, domains/DNS, registrar availability, AI Gateway, promotion/rollback) with separate read and write MCP servers and vercel CLI guardrails.",
   "author": {
     "name": "Muja Kayadan"
   },

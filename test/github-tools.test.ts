@@ -22,6 +22,7 @@ import github, {
   repoArchiveConfirmFor,
   repoRenameConfirmFor,
   repoSecretConfirmFor,
+  resetGraphqlMutationState,
   resolveDiscussionCategory,
   sliceFailedRunLogs,
   validateApiGetPath,
@@ -909,6 +910,79 @@ describe("github_run_failed_logs pre-start annotations fallback", () => {
       { cli } as unknown as ToolContext,
     )) as string;
     assert.match(emptyOut, /spending limit needs to be increased/);
+  });
+
+  it("fetches completed failed job logs or reports active status when sibling jobs keep the run in progress", async () => {
+    const tool = findTool("github_run_failed_logs");
+    let hasFailedJob = true;
+    const cli = (async (args: string[]) => {
+      if (args[0] === "run" && args[1] === "view") {
+        throw new Error(
+          "gh exited with code 1: run 52908241541 is still in progress; logs will be available when it is complete",
+        );
+      }
+      if (
+        args[0] === "api" &&
+        args[1] === "repos/acme/app/actions/runs/52908241541/jobs?per_page=100"
+      ) {
+        return {
+          jobs: hasFailedJob
+            ? [
+                {
+                  id: 901,
+                  name: "verify (ubuntu-latest)",
+                  status: "completed",
+                  conclusion: "failure",
+                },
+                {
+                  id: 902,
+                  name: "verify (windows-latest)",
+                  status: "in_progress",
+                  conclusion: null,
+                },
+              ]
+            : [
+                {
+                  id: 901,
+                  name: "verify (ubuntu-latest)",
+                  status: "completed",
+                  conclusion: "success",
+                },
+                {
+                  id: 902,
+                  name: "verify (windows-latest)",
+                  status: "in_progress",
+                  conclusion: null,
+                },
+              ],
+        };
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/actions/jobs/901/logs") {
+        return "cargo test --locked\nerror[E0308]: mismatched types\n  --> src/lib.rs:42:9\n";
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const partialFail = (await tool.run(
+      { repo: "acme/app", runId: "52908241541", tailLines: 100, maxChars: 4000 },
+      { cli } as unknown as ToolContext,
+    )) as string;
+    assert.match(partialFail, /Run 52908241541 still has 1 job\(s\) in progress/);
+    assert.match(
+      partialFail,
+      /Failed job: verify \(ubuntu-latest\) \(job 901, conclusion: failure\)/,
+    );
+    assert.match(partialFail, /error\[E0308\]: mismatched types/);
+
+    hasFailedJob = false;
+    const zeroFail = (await tool.run(
+      { repo: "acme/app", runId: "52908241541", tailLines: 100, maxChars: 4000 },
+      { cli } as unknown as ToolContext,
+    )) as string;
+    assert.match(
+      zeroFail,
+      /Workflow run 52908241541 is still in progress with 0 failed jobs so far \(active: verify \(windows-latest\); completed passing: 1\)\./,
+    );
   });
 });
 
@@ -2118,6 +2192,104 @@ describe("GitHub Discussions tools and github_repo_fork", () => {
         } as unknown as ToolContext),
       /Discussions are not enabled/,
     );
+  });
+
+  it("serializes concurrent Discussion GraphQL mutations with burst spacing while keeping queries parallel", async () => {
+    const createTool = findTool("github_discussion_create");
+    const commentTool = findTool("github_discussion_comment");
+    let clockMs = 1_000;
+    const sleeps: number[] = [];
+    resetGraphqlMutationState({
+      spacingMs: 350,
+      now: () => clockMs,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clockMs += ms;
+      },
+    });
+
+    let inFlightMutations = 0;
+    let maxInFlightMutations = 0;
+    const mutationOrder: string[] = [];
+
+    try {
+      const cli = (async (_args: string[], opts?: { input?: string }) => {
+        const payload = JSON.parse(opts?.input ?? "{}") as {
+          query: string;
+          variables: Record<string, unknown>;
+        };
+        if (payload.query.includes("discussionCategories")) {
+          await Promise.resolve();
+          return {
+            data: {
+              repository: {
+                id: "R_123",
+                hasDiscussionsEnabled: true,
+                discussionCategories: { nodes: categories },
+              },
+            },
+          };
+        }
+        if (payload.query.includes("discussion(number:")) {
+          await Promise.resolve();
+          return { data: { repository: { discussion: { id: "D_99" } } } };
+        }
+        // Mutation path: verify zero concurrent overlap even when 4 tools fire via Promise.all.
+        inFlightMutations += 1;
+        maxInFlightMutations = Math.max(maxInFlightMutations, inFlightMutations);
+        await new Promise((resolve) => setImmediate(resolve));
+        clockMs += 50;
+        inFlightMutations -= 1;
+
+        if (payload.query.includes("createDiscussion")) {
+          mutationOrder.push(`create:${String(payload.variables.title)}`);
+          return {
+            data: {
+              createDiscussion: {
+                discussion: {
+                  id: "D_100",
+                  number: 100,
+                  title: payload.variables.title,
+                  url: "https://github.com/acme/app/discussions/100",
+                  category: { id: "DIC_qa", name: "Q&A", slug: "q-a" },
+                },
+              },
+            },
+          };
+        }
+        if (payload.query.includes("addDiscussionComment")) {
+          const input = payload.variables.input as { body?: string };
+          mutationOrder.push(`comment:${String(input.body)}`);
+          return {
+            data: {
+              addDiscussionComment: {
+                comment: {
+                  id: `DC_${mutationOrder.length}`,
+                  url: "https://github.com/acme/app/discussions/99#discussioncomment-x",
+                  createdAt: "2026-12-31T00:00:00Z",
+                },
+              },
+            },
+          };
+        }
+        throw new Error("Unexpected GraphQL query");
+      }) as unknown as Cli;
+
+      const ctx = { cli } as unknown as ToolContext;
+      const results = await Promise.all([
+        commentTool.run({ repo: "acme/app", number: 99, body: "c1" }, ctx),
+        commentTool.run({ repo: "acme/app", number: 99, body: "c2" }, ctx),
+        commentTool.run({ repo: "acme/app", number: 99, body: "c3" }, ctx),
+        createTool.run({ repo: "acme/app", category: "q-a", title: "d1", body: "body" }, ctx),
+      ]);
+
+      assert.equal(results.length, 4);
+      assert.equal(maxInFlightMutations, 1);
+      assert.equal(mutationOrder.length, 4);
+      assert.deepEqual(sleeps, [350, 350, 350]);
+    } finally {
+      resetGraphqlMutationState();
+    }
   });
 
   it("forks upstream repositories and enforces org owner scope without blocking upstream owners", async () => {

@@ -12,7 +12,7 @@ description: Operate DigitalOcean App Platform apps with ops-digitalocean tools 
 ## Diagnose a failed deployment
 | Phase failed at | Logs to read |
 |---|---|
-| BUILDING | `digitalocean_app_logs` with `type: "build"` (or `"BUILD"`) |
+| BUILDING | `digitalocean_app_logs` with `type: "build"` (or `"BUILD"`, `tail`: `1..5000`, default `200`) |
 | DEPLOYING | `type: "deploy"` (or `"DEPLOY"` — health checks, crash loops) |
 | ACTIVE / crashed restarts | `type: "run"` or `type: "run_restarted"` (case-insensitive), optionally per `component` |
 
