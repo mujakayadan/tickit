@@ -134,11 +134,11 @@ const tools = [
     title: "Inject secrets into .env file",
     tier: "write",
     description:
-      "Blind secret broker: read mapped fields from Bitwarden in Node and merge into a target .env file with 0o600 permissions, preserving unrelated keys. Never returns secret values; requires user approval and typed confirm matching 'inject:<basename>'.",
+      "Blind secret broker: read mapped fields from Bitwarden in Node and merge into a target .env file (or an allowlisted Tickit provider credential file ~/.ops/{yarba,persona,inhouse}.env) with 0o600 permissions, preserving unrelated keys. Never returns secret values; requires user approval and typed confirm matching 'inject:<basename>'.",
     input: obj(
       {
         targetPath: absPath(
-          "Absolute path to the target .env file (named .env, .env.<suffix>, or <name>.env).",
+          "Absolute path to the target .env file (named .env, .env.<suffix>, or <name>.env, including ~/.ops/{yarba,persona,inhouse}.env).",
         ),
         mappings: list(envMapping, "Mappings from Bitwarden item fields to env variable names.", {
           minItems: 1,

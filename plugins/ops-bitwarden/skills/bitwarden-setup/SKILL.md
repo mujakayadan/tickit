@@ -59,7 +59,7 @@ Optionally restrict where `bitwarden_inject_env` may write `.env` files:
 }
 ```
 
-When `allowedRoots` is empty, `bitwarden_inject_env` accepts any valid `.env`, `.env.<suffix>`, or `<name>.env` target outside `~/.ops/` and `.git/`.
+When `allowedRoots` is empty, `bitwarden_inject_env` accepts any valid `.env`, `.env.<suffix>`, or `<name>.env` target outside `.git/` and `~/.ops/`, plus the allowlisted direct-child provider credential files `~/.ops/yarba.env`, `~/.ops/persona.env`, and `~/.ops/inhouse.env`.
 
 ## Troubleshooting
 
