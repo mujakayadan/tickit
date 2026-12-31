@@ -4,6 +4,14 @@ import {
   createAiGatewayKeyBlind,
   runAiGatewayPreflight,
 } from "./ai-gateway.ts";
+import {
+  checkDomainAvailability,
+  createDnsRecord,
+  DNS_RECORD_TYPES,
+  deleteDnsRecord,
+  listDnsRecords,
+  updateDnsRecord,
+} from "./domains.ts";
 import { assertBlindEnvFilePath } from "./lib/core/blind-secrets.ts";
 import { absPath } from "./lib/core/paths.ts";
 import {
@@ -31,6 +39,39 @@ const project = str("Project id or name.", { pattern: "^[A-Za-z0-9_.-]{1,100}$" 
 const deployment = str("Deployment id (dpl_…) or deployment hostname.", {
   pattern: "^(dpl_[A-Za-z0-9]{6,64}|[A-Za-z0-9][A-Za-z0-9.-]{0,252})$",
 });
+const domain = str("Domain name (e.g. example.com).", {
+  minLength: 3,
+  maxLength: 253,
+  pattern: PATTERNS.hostname,
+});
+const dnsRecordId = str("Vercel DNS record id (rec_…).", {
+  pattern: "^rec_[A-Za-z0-9]{6,64}$",
+});
+const dnsRecordName = str(
+  "Relative record name ('@' or '' for apex, or subdomain like 'api', '_dmarc', '*.preview').",
+  { maxLength: 253 },
+);
+const dnsTtl = int("TTL in seconds (60..2147483647).", {
+  minimum: 60,
+  maximum: 2147483647,
+});
+const dnsSrv = obj(
+  {
+    priority: int("SRV priority (0..65535).", { minimum: 0, maximum: 65535 }),
+    weight: int("SRV weight (0..65535).", { minimum: 0, maximum: 65535 }),
+    port: int("SRV port (0..65535).", { minimum: 0, maximum: 65535 }),
+    target: str("SRV target hostname.", { minLength: 1, maxLength: 253 }),
+  },
+  ["priority", "weight", "port", "target"],
+);
+const dnsHttps = obj(
+  {
+    priority: int("HTTPS service priority (0..65535).", { minimum: 0, maximum: 65535 }),
+    target: str("HTTPS target hostname ('.' for alias mode).", { minLength: 1, maxLength: 253 }),
+    params: str("Optional service parameters (e.g. 'alpn=h2,h3').", { maxLength: 500 }),
+  },
+  ["priority", "target"],
+);
 const limit = (def = 20) => int("Maximum results.", { minimum: 1, maximum: 100, default: def });
 
 // Endpoints that return decrypted secret values or credential material.
@@ -268,6 +309,47 @@ const tools = [
     },
   }),
   tool({
+    name: "vercel_domain_availability",
+    title: "Check domain availability and pricing",
+    tier: "read",
+    description:
+      "Check registrar availability and USD registration/renewal pricing for 1 to 50 exact domain names via Vercel's public Registrar Search API (no Vercel login required).",
+    input: obj(
+      {
+        domains: list(domain, "Exact domain names to check (1 to 50 items).", {
+          minItems: 1,
+          maxItems: 50,
+        }),
+      },
+      ["domains"],
+    ),
+    run: (a) => checkDomainAvailability(a.domains),
+  }),
+  tool({
+    name: "vercel_dns_records",
+    title: "List DNS records",
+    tier: "read",
+    description:
+      "DNS records for a Vercel-managed domain, optionally filtered by record type or name.",
+    input: obj(
+      {
+        domain,
+        type: oneOf(DNS_RECORD_TYPES, "Optional DNS record type filter."),
+        name: dnsRecordName,
+        limit: limit(100),
+        since: int("Optional pagination timestamp (records created after ms epoch).", {
+          minimum: 0,
+        }),
+        until: int("Optional pagination timestamp (records created before ms epoch).", {
+          minimum: 0,
+        }),
+      },
+      ["domain"],
+    ),
+    scope: teamScope,
+    run: (a, ctx) => listDnsRecords(a, ctx, apiGet),
+  }),
+  tool({
     name: "vercel_api_get",
     title: "Vercel REST GET",
     tier: "read",
@@ -438,6 +520,75 @@ const tools = [
     },
     run: (a, ctx) => createAiGatewayKeyBlind(a, ctx),
   }),
+  tool({
+    name: "vercel_dns_record_create",
+    title: "Create DNS record",
+    tier: "write",
+    description:
+      "Create a DNS record on a Vercel-managed domain. Pass '@' or '' as `name` for apex records.",
+    input: obj(
+      {
+        domain,
+        type: oneOf(DNS_RECORD_TYPES, "DNS record type."),
+        name: dnsRecordName,
+        value: str("Record value (required for A, AAAA, ALIAS, CAA, CNAME, MX, NS, and TXT).", {
+          minLength: 1,
+          maxLength: 4096,
+        }),
+        ttl: int("TTL in seconds (60..2147483647, default 60).", {
+          minimum: 60,
+          maximum: 2147483647,
+          default: 60,
+        }),
+        mxPriority: int("MX priority (0..65535; required when type is MX).", {
+          minimum: 0,
+          maximum: 65535,
+        }),
+        srv: dnsSrv,
+        https: dnsHttps,
+        comment: str("Optional record comment.", { maxLength: 500 }),
+      },
+      ["domain", "type", "name"],
+    ),
+    scope: teamScope,
+    summarize: (a) => {
+      const label = a.name === "" || a.name === "@" ? a.domain : `${a.name}.${a.domain}`;
+      const target =
+        a.value ??
+        (a.srv ? `${a.srv.priority} ${a.srv.weight} ${a.srv.port} ${a.srv.target}` : undefined) ??
+        (a.https ? `${a.https.priority} ${a.https.target}` : "(structured)");
+      return `${a.type} ${label} → ${target} (ttl ${a.ttl})`;
+    },
+    run: (a, ctx) => createDnsRecord(a, ctx),
+  }),
+  tool({
+    name: "vercel_dns_record_update",
+    title: "Update DNS record",
+    tier: "write",
+    description: "Update an existing Vercel DNS record by recordId.",
+    input: obj(
+      {
+        recordId: dnsRecordId,
+        name: dnsRecordName,
+        type: oneOf(DNS_RECORD_TYPES, "Updated DNS record type."),
+        value: str("Updated record value.", { minLength: 1, maxLength: 4096 }),
+        ttl: dnsTtl,
+        mxPriority: int("Updated MX priority (0..65535).", { minimum: 0, maximum: 65535 }),
+        srv: dnsSrv,
+        https: dnsHttps,
+        comment: str("Updated comment (empty string clears comment).", { maxLength: 500 }),
+      },
+      ["recordId"],
+    ),
+    scope: teamScope,
+    summarize: (a) => {
+      const fields = (
+        ["name", "type", "value", "ttl", "mxPriority", "srv", "https", "comment"] as const
+      ).filter((k) => a[k] !== undefined);
+      return `update DNS record ${a.recordId} (${fields.join(", ") || "no fields"})`;
+    },
+    run: (a, ctx) => updateDnsRecord(a, ctx),
+  }),
 
   tool({
     name: "vercel_promote",
@@ -464,6 +615,18 @@ const tools = [
     summarize: (a) => `PRODUCTION rollback → ${a.deployment}`,
     run: (a, { cli }) =>
       cli(["rollback", a.deployment, "--yes"], { parse: "text", timeoutMs: 240000 }),
+  }),
+  tool({
+    name: "vercel_dns_record_delete",
+    title: "Delete DNS record",
+    tier: "privileged",
+    description: "Delete a DNS record from a Vercel-managed domain by domain and recordId.",
+    input: obj({ domain, recordId: dnsRecordId }, ["domain", "recordId"]),
+    confirmHint: '"<domain>/<recordId>"',
+    confirm: (a) => `${a.domain.trim().toLowerCase().replace(/\.$/, "")}/${a.recordId}`,
+    scope: teamScope,
+    summarize: (a) => `delete DNS record ${a.recordId} on ${a.domain}`,
+    run: (a, ctx) => deleteDnsRecord(a, ctx),
   }),
 ];
 
@@ -512,7 +675,7 @@ const shellRules: ShellRule[] = [
     id: "vercel-domains",
     decision: "ask",
     re: new RegExp(
-      `${vc}(domains|dns|certs|alias)\\s+(add|rm|remove|set|move|transfer-in|buy)\\b`,
+      `${vc}(domains|dns|certs|alias)\\s+(add|rm|remove|set|move|transfer-in|buy|update|import|renew|auto-renew)\\b`,
       "i",
     ),
     reason: "Changing domains, DNS, certificates or aliases.",
@@ -551,9 +714,9 @@ const provider: Provider = {
   baseArgs: ["--non-interactive"],
   baseEnv: { NO_COLOR: "1", FORCE_COLOR: "0" },
   instructions: {
-    read: "Read-only Vercel access (projects, deployments, build logs, env var names, domains, and AI Gateway eligibility/ZDR/free-tier preflight).",
+    read: "Read-only Vercel access (projects, deployments, build logs, env var names, domains, registrar domain availability/pricing, DNS records, and AI Gateway eligibility/ZDR/free-tier preflight).",
     write:
-      "Vercel write access (preview redeploys and blind AI Gateway API key provisioning to .env or Bitwarden). Preview redeploys and blind key creation need approval; production changes are privileged and need typed confirmation.",
+      "Vercel write access (preview redeploys, DNS record creation/updates, and blind AI Gateway API key provisioning to .env or Bitwarden). Preview redeploys, DNS edits, and blind key creation need approval; production changes and DNS record deletion are privileged and need typed confirmation.",
   },
   tools,
   shellRules,

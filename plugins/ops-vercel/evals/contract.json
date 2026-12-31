@@ -1,10 +1,12 @@
 [
   { "tool": "vercel_promote", "arguments": { "deployment": "dpl_abcdef123" } },
   { "tool": "vercel_rollback", "arguments": { "deployment": "dpl_abcdef123" } },
+  { "tool": "vercel_dns_record_delete", "arguments": { "domain": "example.com", "recordId": "rec_abcdef123456" } },
   { "name": "api gateway blocks decrypted env endpoint", "tool": "vercel_api_get", "server": "read", "arguments": { "path": "/v1/projects/app/env/env_123" }, "expectError": "blocked by policy" },
   { "name": "api gateway blocks api-keys endpoint", "tool": "vercel_api_get", "server": "read", "arguments": { "path": "/v1/api-keys" }, "expectError": "blocked by policy" },
   { "name": "api gateway blocks decrypt query", "tool": "vercel_api_get", "server": "read", "arguments": { "path": "/v9/projects/app", "query": { "decrypt": "true" } }, "expectError": "blocked by policy" },
   { "name": "api gateway blocks path traversal", "tool": "vercel_api_get", "server": "read", "arguments": { "path": "/v9/projects/../env" }, "expectError": "must not contain" },
   { "name": "write tool rejects unknown arguments", "tool": "vercel_redeploy_preview", "server": "write", "arguments": { "deployment": "dpl_abcdef123", "extra": true }, "expectError": "is not allowed" },
+  { "name": "dns record create rejects missing MX priority", "tool": "vercel_dns_record_create", "server": "write", "arguments": { "domain": "example.com", "type": "MX", "name": "@", "value": "mail.example.com" }, "expectError": "mxPriority" },
   { "name": "ai gateway key create rejects unknown secret value argument", "tool": "vercel_ai_gateway_key_create", "server": "write", "arguments": { "name": "app-key", "expiration": "90d", "apiKeyString": "raw", "confirm": "ai-gateway-key:app-key" }, "expectError": "is not allowed" }
 ]
