@@ -2885,6 +2885,43 @@ const tools = [
     },
   }),
   tool({
+    name: "github_workflow_list",
+    title: "List repository workflows",
+    tier: "read",
+    description:
+      "List GitHub Actions workflows in a repository with their id, name, path, and active/disabled state.",
+    input: obj({ repo, limit: limit(50, 100) }, ["repo"]),
+    scope: ownerScope,
+    run: async (a, { cli }) => {
+      const res = await cli<{
+        total_count?: number;
+        workflows?: Array<{
+          id?: number;
+          name?: string;
+          path?: string;
+          state?: string;
+          created_at?: string;
+          updated_at?: string;
+          html_url?: string;
+        }>;
+      }>(["api", `repos/${a.repo}/actions/workflows?per_page=${a.limit}`], { parse: "json" });
+      const workflows = (res.workflows ?? []).map((w) => ({
+        id: w.id,
+        name: w.name,
+        path: w.path,
+        state: w.state,
+        createdAt: w.created_at ?? null,
+        updatedAt: w.updated_at ?? null,
+        htmlUrl: w.html_url ?? null,
+      }));
+      return {
+        repo: a.repo,
+        totalCount: res.total_count ?? workflows.length,
+        workflows,
+      };
+    },
+  }),
+  tool({
     name: "github_actions_inventory",
     title: "List Actions secret and variable names",
     tier: "read",
@@ -3856,6 +3893,55 @@ const tools = [
               watchCommand: `ops wait run ${a.repo} ${runMatch[1]} --settle 5`,
             }
           : {}),
+      };
+    },
+  }),
+  tool({
+    name: "github_workflow_set_state",
+    title: "Enable or disable workflow",
+    tier: "write",
+    description:
+      "Reversibly enable or disable a single named GitHub Actions workflow in a repository (filename e.g. 'ci.yml' or numeric workflow ID) without affecting unrelated workflows.",
+    input: obj(
+      {
+        repo,
+        workflow: str("Workflow filename (e.g. 'ci.yml') or numeric workflow ID.", {
+          minLength: 1,
+          maxLength: 128,
+          pattern: WORKFLOW_PATTERN,
+        }),
+        state: oneOf(["enable", "disable"], "Target workflow state ('enable' or 'disable')."),
+      },
+      ["repo", "workflow", "state"],
+    ),
+    scope: ownerScope,
+    summarize: (a) => `${a.repo}: ${a.state} workflow ${a.workflow}`,
+    run: async (a, { cli }) => {
+      const workflow = notFlag(a.workflow, "workflow");
+      if (workflow.includes("..")) {
+        throw new ToolError('Workflow identifier must not contain "..".');
+      }
+      const encodedWorkflow = encodeURIComponent(workflow);
+      await cli(
+        ["api", "-X", "PUT", `repos/${a.repo}/actions/workflows/${encodedWorkflow}/${a.state}`],
+        { parse: "text" },
+      );
+      const updated = await cli<{
+        id?: number;
+        name?: string;
+        path?: string;
+        state?: string;
+        updated_at?: string;
+      }>(["api", `repos/${a.repo}/actions/workflows/${encodedWorkflow}`], { parse: "json" });
+      return {
+        repo: a.repo,
+        workflow,
+        action: a.state,
+        id: updated?.id ?? null,
+        name: updated?.name ?? null,
+        path: updated?.path ?? null,
+        state: updated?.state ?? (a.state === "enable" ? "active" : "disabled_manually"),
+        updatedAt: updated?.updated_at ?? null,
       };
     },
   }),
