@@ -2758,4 +2758,87 @@ describe("github_pr_create, github_pr_edit, and github_pr_merge branch-policy di
     );
     assert.equal(calls.length, 5);
   });
+
+  it("lists repository workflows and reversibly disables/enables a single named workflow (RPT-0154)", async () => {
+    const calls: string[][] = [];
+    let currentState = "active";
+    const cli = (async (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "api" && args[1] === "repos/acme/app/actions/workflows?per_page=50") {
+        return {
+          total_count: 2,
+          workflows: [
+            {
+              id: 101,
+              name: "CI",
+              path: ".github/workflows/ci.yml",
+              state: currentState,
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-30T00:00:00Z",
+              html_url: "https://github.com/acme/app/blob/main/.github/workflows/ci.yml",
+            },
+            {
+              id: 102,
+              name: "Release",
+              path: ".github/workflows/release.yml",
+              state: "active",
+            },
+          ],
+        };
+      }
+      if (args[0] === "api" && args[1] === "-X" && args[2] === "PUT") {
+        if (args[3] === "repos/acme/app/actions/workflows/ci.yml/disable") {
+          currentState = "disabled_manually";
+          return "";
+        }
+        if (args[3] === "repos/acme/app/actions/workflows/ci.yml/enable") {
+          currentState = "active";
+          return "";
+        }
+      }
+      if (args[0] === "api" && args[1] === "repos/acme/app/actions/workflows/ci.yml") {
+        return {
+          id: 101,
+          name: "CI",
+          path: ".github/workflows/ci.yml",
+          state: currentState,
+          updated_at: "2026-12-31T21:00:00Z",
+        };
+      }
+      throw new Error(`Unexpected cli call: ${args.join(" ")}`);
+    }) as unknown as Cli;
+
+    const listTool = findTool("github_workflow_list");
+    const listed = (await listTool.run({ repo: "acme/app", limit: 50 }, {
+      cli,
+    } as unknown as ToolContext)) as {
+      totalCount: number;
+      workflows: Array<{ id: number; state: string }>;
+    };
+    assert.equal(listed.totalCount, 2);
+    assert.equal(listed.workflows[0]?.state, "active");
+
+    const setTool = findTool("github_workflow_set_state");
+    const disabled = (await setTool.run(
+      { repo: "acme/app", workflow: "ci.yml", state: "disable" },
+      { cli } as unknown as ToolContext,
+    )) as Record<string, unknown>;
+    assert.equal(disabled.state, "disabled_manually");
+    assert.equal(disabled.action, "disable");
+
+    const enabled = (await setTool.run({ repo: "acme/app", workflow: "ci.yml", state: "enable" }, {
+      cli,
+    } as unknown as ToolContext)) as Record<string, unknown>;
+    assert.equal(enabled.state, "active");
+    assert.equal(enabled.action, "enable");
+
+    await assert.rejects(
+      async () =>
+        setTool.run({ repo: "acme/app", workflow: "../ci.yml", state: "disable" }, {
+          cli,
+        } as unknown as ToolContext),
+      /must not contain "\.\."/,
+    );
+    assert.equal(calls.length, 5);
+  });
 });

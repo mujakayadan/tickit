@@ -1,10 +1,12 @@
 import {
   assertEnvTargetPath,
+  assertSecureNoteSourcePath,
   BITWARDEN_IN_FLOW_UNLOCK_REMEDIATION,
   createLoginItem,
   getItemMetadata,
   getVaultStatus,
   getWhoami,
+  importSecureNoteFromFile,
   injectEnv,
   listCollections,
   listFolders,
@@ -218,6 +220,47 @@ const tools = [
     ),
     summarize: (a) => `rotate Bitwarden login password for ${a.id} (${a.length} chars)`,
     run: (a, { cli }) => rotateLoginPassword(cli, a),
+  }),
+  tool({
+    name: "bitwarden_import_secure_note_from_file",
+    title: "Blindly import local file as Secure Note",
+    tier: "write",
+    description:
+      'Blindly read a protected local UTF-8 file (<= 64 KB, non-symlink, outside ~/.ops/) in Node and save it as a new Bitwarden Secure Note with duplicate prevention and read-back verification. Never returns or logs file contents. Requires typed confirm matching "import-note:<basename>".',
+    input: obj(
+      {
+        name: str("Display name for the new Bitwarden Secure Note.", {
+          minLength: 1,
+          maxLength: 200,
+        }),
+        sourcePath: absPath("Absolute path to the local UTF-8 file to import blindly."),
+        folderId: uuid("Optional folder UUID."),
+        organizationId: uuid("Optional organization UUID."),
+        collectionIds: list(uuid("Collection UUID."), "Optional collection UUIDs.", {
+          maxItems: 20,
+        }),
+        allowDuplicate: bool(
+          "Allow creating a second item with the same name if one already exists (default false).",
+          false,
+        ),
+        confirm: str(
+          'Typed confirmation string. Must equal "import-note:<source file basename>" after user approval.',
+          { minLength: 13, maxLength: 200 },
+        ),
+      },
+      ["name", "sourcePath", "confirm"],
+    ),
+    scope: (a, pcfg) => {
+      try {
+        assertSecureNoteSourcePath(a.sourcePath, pcfg.scope.allowedRoots);
+        return undefined;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    },
+    summarize: (a) =>
+      `blindly import "${a.sourcePath}" into Bitwarden Secure Note "${a.name}"${a.allowDuplicate ? " (allowDuplicate)" : ""}`,
+    run: (a, { cli, provider: pcfg }) => importSecureNoteFromFile(cli, a, pcfg),
   }),
 ];
 

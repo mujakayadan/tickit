@@ -943,3 +943,148 @@ export async function syncVault(
     serverUrl: st.serverUrl,
   };
 }
+
+const MAX_SECURE_NOTE_BYTES = 64 * 1024;
+
+/** Validate a local source file for blind Bitwarden Secure Note import. */
+export function assertSecureNoteSourcePath(
+  rawPath: string,
+  allowedRoots: string[] | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed || !isAbsolute(trimmed)) {
+    throw new ToolError("sourcePath must be an absolute path to a regular local file.");
+  }
+  const safePath = checkPath(trimmed, allowedRoots, "bitwarden");
+  const opsRoot = resolve(env.OPS_HOME?.trim() || opsHome());
+  if (isWithinRoot(safePath, opsRoot)) {
+    throw new ToolError(
+      `Refusing to import from "${safePath}" inside ~/.ops/; choose a file outside the ops config directory.`,
+    );
+  }
+  if (!existsSync(safePath)) {
+    throw new ToolError(`Source file does not exist: "${safePath}".`);
+  }
+  const lst = lstatSync(safePath);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new ToolError(`Source path must be a regular non-symlink file: "${safePath}".`);
+  }
+  const realPath = realpathSync(safePath);
+  if (isWithinRoot(realPath, opsRoot)) {
+    throw new ToolError(
+      `Refusing to import from "${safePath}" resolving inside ~/.ops/; choose a file outside the ops config directory.`,
+    );
+  }
+  if (lst.size < 1 || lst.size > MAX_SECURE_NOTE_BYTES) {
+    throw new ToolError(
+      `Source file size must be between 1 and ${MAX_SECURE_NOTE_BYTES} bytes (got ${lst.size}).`,
+    );
+  }
+  return safePath;
+}
+
+/** Blindly import a local UTF-8 file into a new Bitwarden Secure Note without exposing contents. */
+export async function importSecureNoteFromFile(
+  cli: Cli,
+  opts: {
+    name: string;
+    sourcePath: string;
+    folderId?: string;
+    organizationId?: string;
+    collectionIds?: string[];
+    allowDuplicate?: boolean;
+    confirm: string;
+  },
+  pcfg: ProviderConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{
+  id: string;
+  name: string;
+  type: "secure_note";
+  folderId: string | null;
+  organizationId: string | null;
+  sourcePath: string;
+  verified: true;
+  creationDate: string | null;
+  revisionDate: string | null;
+}> {
+  const cleanName = opts.name.trim();
+  if (!cleanName) throw new ToolError("name must not be empty.");
+  const safePath = assertSecureNoteSourcePath(opts.sourcePath, pcfg.scope.allowedRoots, env);
+  const expectedConfirm = `import-note:${basename(safePath)}`;
+  if (opts.confirm !== expectedConfirm) {
+    throw new ToolError(
+      `Confirmation mismatch. Re-run with confirm="${expectedConfirm}" only after the user explicitly approves importing "${basename(safePath)}".`,
+    );
+  }
+  assertSessionEnv(env);
+
+  const rawBuf = readFileSync(safePath);
+  if (rawBuf.includes(0)) {
+    throw new ToolError(
+      `Source file "${safePath}" appears to be binary (contains NUL bytes); only UTF-8 text files can be imported as Secure Notes.`,
+    );
+  }
+  const fileContent = rawBuf.toString("utf8");
+  if (!fileContent.trim()) {
+    throw new ToolError(`Source file "${safePath}" is empty or whitespace-only.`);
+  }
+
+  if (!opts.allowDuplicate) {
+    const existingItems = await runBwJson<BwItemRaw[]>(
+      cli,
+      ["list", "items", "--search", cleanName],
+      { env },
+    );
+    const duplicate = (Array.isArray(existingItems) ? existingItems : []).find(
+      (item) =>
+        !item.deletedDate && (item.name ?? "").trim().toLowerCase() === cleanName.toLowerCase(),
+    );
+    if (duplicate) {
+      throw new ToolError(
+        `A Bitwarden item named "${duplicate.name ?? cleanName}" already exists (id: ${duplicate.id ?? "unknown"}). Pass allowDuplicate: true only if you intentionally want a duplicate entry.`,
+      );
+    }
+  }
+
+  const payload = {
+    organizationId: opts.organizationId ?? null,
+    collectionIds: opts.collectionIds ?? null,
+    folderId: opts.folderId ?? null,
+    type: 2,
+    name: cleanName,
+    notes: fileContent,
+    favorite: false,
+    secureNote: { type: 0 },
+  };
+  const encoded = encodeBwPayload(payload);
+  const args = ["create", "item"];
+  if (opts.organizationId) {
+    args.push("--organizationid", notFlag(opts.organizationId, "organizationId"));
+  }
+  const created = await runBwJson<BwItemRaw>(cli, args, { input: encoded, env });
+  const createdId = created.id ?? "";
+  if (!createdId) {
+    throw new ToolError("Bitwarden CLI did not return an item id after creating the Secure Note.");
+  }
+
+  const verifiedItem = await runBwJson<BwItemRaw>(cli, ["get", "item", createdId], { env });
+  if (verifiedItem.type !== 2 || verifiedItem.notes !== fileContent) {
+    throw new ToolError(
+      `Verification failed for Bitwarden Secure Note "${createdId}": stored note content did not match the imported file.`,
+    );
+  }
+
+  return {
+    id: createdId,
+    name: verifiedItem.name ?? created.name ?? cleanName,
+    type: "secure_note",
+    folderId: verifiedItem.folderId ?? created.folderId ?? null,
+    organizationId: verifiedItem.organizationId ?? created.organizationId ?? null,
+    sourcePath: safePath,
+    verified: true,
+    creationDate: verifiedItem.creationDate ?? created.creationDate ?? null,
+    revisionDate: verifiedItem.revisionDate ?? created.revisionDate ?? null,
+  };
+}

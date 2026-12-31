@@ -825,6 +825,112 @@ describe("ops-bitwarden login creation and rotation never leak passwords", () =>
       assertNoSecretsInOutput(res);
     });
   });
+
+  it("bitwarden_import_secure_note_from_file imports blindly with duplicate prevention, verification, and zero leakage (RPT-0156)", async () => {
+    const writeTools = toolsForTier(bitwarden, "write", makeConfig());
+    const importTool = writeTools.find((t) => t.name === "bitwarden_import_secure_note_from_file");
+    assert.ok(importTool);
+
+    await withTempDir(async (dir) => {
+      const keyPath = join(dir, "signing.key");
+      const secretBody = "PRIVATE_RECOVERY_KEY_MATERIAL_987654321\nLINE_TWO_SECRET";
+      writeFileSync(keyPath, secretBody, "utf8");
+
+      const pcfg = makeProviderConfig([dir]);
+
+      let storedNote = "";
+      let existingItems: BwItemRaw[] = [];
+      const cli = (async (args: string[], opts?: { input?: string }) => {
+        if (args[0] === "list" && args[1] === "items") {
+          return existingItems;
+        }
+        if (args[0] === "create" && args[1] === "item") {
+          assert.ok(opts?.input);
+          const decoded = JSON.parse(
+            Buffer.from(opts.input, "base64").toString("utf8"),
+          ) as BwItemRaw;
+          assert.equal(decoded.type, 2);
+          assert.equal(decoded.name, "Adana Signing Key");
+          storedNote = decoded.notes ?? "";
+          return {
+            id: ITEM_ID,
+            type: 2,
+            name: decoded.name,
+            folderId: FOLDER_ID,
+            organizationId: null,
+            notes: storedNote,
+            creationDate: "2026-12-31T21:00:00.000Z",
+            revisionDate: "2026-12-31T21:00:00.000Z",
+          };
+        }
+        if (args[0] === "get" && args[1] === "item" && args[2] === ITEM_ID) {
+          return {
+            id: ITEM_ID,
+            type: 2,
+            name: "Adana Signing Key",
+            folderId: FOLDER_ID,
+            organizationId: null,
+            notes: storedNote,
+            creationDate: "2026-12-31T21:00:00.000Z",
+            revisionDate: "2026-12-31T21:00:00.000Z",
+          };
+        }
+        throw new Error(`Unexpected args: ${args.join(" ")}`);
+      }) as unknown as Cli;
+
+      await withEnv({ BW_SESSION: "BW_SESSION_SENTINEL_XYZ" }, async () => {
+        const ctx = { cli, provider: pcfg } as unknown as ToolContext;
+
+        await assert.rejects(
+          async () =>
+            importTool.run(
+              { name: "Adana Signing Key", sourcePath: keyPath, confirm: "import-note:wrong.key" },
+              ctx,
+            ),
+          /Confirmation mismatch/,
+        );
+
+        const created = await importTool.run(
+          {
+            name: "Adana Signing Key",
+            sourcePath: keyPath,
+            folderId: FOLDER_ID,
+            allowDuplicate: false,
+            confirm: "import-note:signing.key",
+          },
+          ctx,
+        );
+        assert.equal(storedNote, secretBody);
+        assert.deepEqual(created, {
+          id: ITEM_ID,
+          name: "Adana Signing Key",
+          type: "secure_note",
+          folderId: FOLDER_ID,
+          organizationId: null,
+          sourcePath: keyPath,
+          verified: true,
+          creationDate: "2026-12-31T21:00:00.000Z",
+          revisionDate: "2026-12-31T21:00:00.000Z",
+        });
+        assertNoSecretsInOutput(created, [secretBody, "PRIVATE_RECOVERY_KEY_MATERIAL_987654321"]);
+
+        existingItems = [{ id: ITEM_ID, type: 2, name: "Adana Signing Key", deletedDate: null }];
+        await assert.rejects(
+          async () =>
+            importTool.run(
+              {
+                name: "adana signing key",
+                sourcePath: keyPath,
+                allowDuplicate: false,
+                confirm: "import-note:signing.key",
+              },
+              ctx,
+            ),
+          /already exists/,
+        );
+      });
+    });
+  });
 });
 
 describe("ops-bitwarden vault lock, missing BW_SESSION, and auth hygiene", () => {
