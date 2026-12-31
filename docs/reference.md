@@ -48,6 +48,7 @@ See [config.example.json](../config.example.json) for defaults.
 | `providers.msgraph.scope.allowedRecipientDomains` / `account` / `timeZone` | `[]` / `null` / `null` | Allowed mail/calendar domains, preferred connection, and default time zone |
 | `providers.google.scope.allowedRecipientDomains` / `account` / `timeZone` | `[]` / `null` / `null` | Allowed Gmail/Drive/Calendar domains, default account, and time zone |
 | `providers.bitwarden.scope.allowedRoots` | `[]` (anywhere) | Allowed target directories for `bitwarden_inject_env` `.env` writes |
+| `providers.resend.scope.allowedRoots` | `[]` (anywhere) | Allowed target directories for `resend_api_key_create` `.env` delivery |
 | `providers.zenodo.scope.allowedRoots` | `[]` (anywhere) | Allowed source directories for `zenodo_file_upload` (`~/.ops/` always blocked) |
 | `providers.mermaid.browserPath` / `providers.latex.engine` | `null` | Browser executable for Mermaid and default TeX engine |
 | `providers.{mermaid,latex}.scope.allowedRoots` | `[]` (anywhere) | Allowed read/write roots for rendered assets |

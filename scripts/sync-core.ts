@@ -34,7 +34,12 @@ const MEMORY_ONLY = new Set(["memory-harvest.ts", "memory-digest.ts"]);
 const CONTROL_ONLY = new Set(["suite.ts"]);
 const PROFILE_PLUGINS = new Set(["ops-core", "ops-control"]);
 const ENRICH_PLUGINS = new Set(["ops-fs"]);
-const BLIND_SECRET_PLUGINS = new Set(["ops-github", "ops-digitalocean", "ops-vercel"]);
+const BLIND_SECRET_PLUGINS = new Set([
+  "ops-github",
+  "ops-digitalocean",
+  "ops-vercel",
+  "ops-resend",
+]);
 const check = process.argv.includes("--check");
 const sources = readdirSync(CORE_DIR).filter((f) => f.endsWith(".ts"));
 const header = (file: string) =>

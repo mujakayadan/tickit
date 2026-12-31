@@ -1,0 +1,24 @@
+[
+  {
+    "name": "resend api key create rejects unknown secret argument",
+    "tool": "resend_api_key_create",
+    "server": "write",
+    "arguments": {
+      "name": "app-send",
+      "permission": "sending_access",
+      "token": "re_raw",
+      "confirm": "resend-key:app-send"
+    },
+    "expectError": "is not allowed"
+  },
+  {
+    "name": "resend domain create rejects unknown argument",
+    "tool": "resend_domain_create",
+    "server": "write",
+    "arguments": {
+      "name": "mail.example.com",
+      "extra": true
+    },
+    "expectError": "is not allowed"
+  }
+]

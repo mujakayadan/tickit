@@ -60,6 +60,7 @@ import msgraph, {
 import oss from "../plugins/ops-oss/provider.ts";
 import persona from "../plugins/ops-persona/provider.ts";
 import research from "../plugins/ops-research/provider.ts";
+import resend from "../plugins/ops-resend/provider.ts";
 import scaffold from "../plugins/ops-scaffold/provider.ts";
 import vercel from "../plugins/ops-vercel/provider.ts";
 import yarba from "../plugins/ops-yarba/provider.ts";
@@ -81,6 +82,7 @@ const providers = [
   memory,
   oss,
   research,
+  resend,
   yarba,
   inhouse,
   fs,

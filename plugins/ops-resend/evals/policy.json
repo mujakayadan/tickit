@@ -1,0 +1,62 @@
+[
+  {
+    "name": "resend status allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-resend-read",
+      "mcpTool": "resend_status",
+      "toolInput": "{}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "resend domain list allowed",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-resend-read",
+      "mcpTool": "resend_domain_list",
+      "toolInput": "{}"
+    },
+    "expect": {
+      "decision": "allow"
+    }
+  },
+  {
+    "name": "resend domain create asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-resend-write",
+      "mcpTool": "resend_domain_create",
+      "toolInput": "{\"name\":\"mail.example.com\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "resend domain verify asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-resend-write",
+      "mcpTool": "resend_domain_verify",
+      "toolInput": "{\"domainId\":\"d91cd9bd-1176-4bb3-b8a3-7367007c645a\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  },
+  {
+    "name": "resend blind api key create asks",
+    "event": "beforeMcp",
+    "input": {
+      "mcpServer": "ops-resend-write",
+      "mcpTool": "resend_api_key_create",
+      "toolInput": "{\"name\":\"app-send\",\"permission\":\"sending_access\",\"confirm\":\"resend-key:app-send\"}"
+    },
+    "expect": {
+      "decision": "ask"
+    }
+  }
+]

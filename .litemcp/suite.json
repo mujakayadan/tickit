@@ -113,6 +113,10 @@
     {
       "name": "ops-mesh",
       "source": "./plugins/ops-mesh"
+    },
+    {
+      "name": "ops-resend",
+      "source": "./plugins/ops-resend"
     }
   ],
   "hub": {

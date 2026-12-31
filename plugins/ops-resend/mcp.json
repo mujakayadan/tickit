@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "ops-resend-read": {
+      "url": "http://127.0.0.1:47821/mcp/resend",
+      "headers": {
+        "Authorization": "Bearer ${env:OPS_MCP_TOKEN}"
+      }
+    },
+    "ops-resend-write": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/lib/core/run-mcp.ts",
+        "--tier",
+        "write"
+      ]
+    }
+  }
+}
