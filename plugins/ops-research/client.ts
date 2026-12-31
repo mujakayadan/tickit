@@ -6,9 +6,8 @@ const CACHE_HIT_TTL_MS = 10 * 60_000;
 const CACHE_MISS_TTL_MS = 60_000;
 const S2_HOST = "api.semanticscholar.org";
 const S2_UNAUTH_MIN_INTERVAL_MS = 1_100;
-const S2_DEFAULT_COOLDOWN_SECONDS = 30;
+const S2_DEFAULT_COOLDOWN_SECONDS = 300;
 const S2_SHORT_RETRY_MAX_SECONDS = 3;
-const S2_SHORT_RETRY_FALLBACK_MS = 1_200;
 
 export interface SourceErrorOptions {
   status?: number;
@@ -66,7 +65,6 @@ export interface LiveClientOptions {
   sleep?: (ms: number) => Promise<void>;
   minUnauthScholarIntervalMs?: number;
   defaultCooldownSeconds?: number;
-  shortRetryFallbackMs?: number;
 }
 
 interface CacheEntry {
@@ -229,13 +227,11 @@ async function fetchOnce(
       allowShortRetry &&
       isScholar &&
       !authenticated &&
-      (headerSeconds === undefined || headerSeconds <= S2_SHORT_RETRY_MAX_SECONDS)
+      headerSeconds !== undefined &&
+      headerSeconds > 0 &&
+      headerSeconds <= S2_SHORT_RETRY_MAX_SECONDS
     ) {
-      const waitMs =
-        headerSeconds !== undefined && headerSeconds > 0
-          ? headerSeconds * 1000
-          : opts.shortRetryFallbackMs;
-      await opts.sleep(waitMs);
+      await opts.sleep(headerSeconds * 1000);
       return fetchOnce(url, headers, opts, false);
     }
     const retryAfterSeconds =
@@ -294,7 +290,6 @@ export function liveClient(options?: LiveClientOptions): ResearchClient {
     sleep: options?.sleep ?? defaultSleep,
     minUnauthScholarIntervalMs: options?.minUnauthScholarIntervalMs ?? S2_UNAUTH_MIN_INTERVAL_MS,
     defaultCooldownSeconds: options?.defaultCooldownSeconds ?? S2_DEFAULT_COOLDOWN_SECONDS,
-    shortRetryFallbackMs: options?.shortRetryFallbackMs ?? S2_SHORT_RETRY_FALLBACK_MS,
   };
   return {
     async json<T>(url: string, headers?: Record<string, string>): Promise<T | undefined> {
