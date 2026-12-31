@@ -1,4 +1,5 @@
 import {
+  hasScholarApiKey,
   liveClient,
   openAlexUrl,
   type ResearchClient,
@@ -223,7 +224,9 @@ async function oneSource(
 export interface SourceHealth {
   ok: boolean;
   rateLimited?: boolean;
+  cooldown?: boolean;
   retryAfterSeconds?: number;
+  authenticated?: boolean;
   error?: string;
 }
 
@@ -262,14 +265,25 @@ export async function searchWorks(
     sources.map(async (source) => {
       try {
         const works = await oneSource(client, source, query, limit, yearFrom);
-        return { source, works, status: { ok: true } satisfies SourceHealth };
+        const status: SourceHealth = {
+          ok: true,
+          ...(source === "semanticscholar" ? { authenticated: hasScholarApiKey() } : {}),
+        };
+        return { source, works, status };
       } catch (err) {
         const rawMessage = err instanceof Error ? err.message : String(err);
         const rateLimited =
           err instanceof SourceError
             ? err.rateLimited
             : /\b429\b|rate[- ]limited/i.test(rawMessage);
+        const cooldown = err instanceof SourceError ? err.cooldown : false;
         const retryAfterSeconds = err instanceof SourceError ? err.retryAfterSeconds : undefined;
+        const authenticated =
+          err instanceof SourceError && err.authenticated !== undefined
+            ? err.authenticated
+            : source === "semanticscholar"
+              ? hasScholarApiKey()
+              : undefined;
         const message =
           retryAfterSeconds !== undefined && !rawMessage.includes("retryAfterSeconds")
             ? `${rawMessage} (retryAfterSeconds: ${retryAfterSeconds})`
@@ -277,7 +291,9 @@ export async function searchWorks(
         const status: SourceHealth = {
           ok: false,
           ...(rateLimited ? { rateLimited: true } : {}),
+          ...(cooldown ? { cooldown: true } : {}),
           ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+          ...(authenticated !== undefined ? { authenticated } : {}),
           error: message,
         };
         return { source, works: [] as Work[], warning: `${source}: ${message}`, status };

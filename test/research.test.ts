@@ -8,6 +8,7 @@ import {
   liveClient,
   parseRetryAfter,
   type ResearchClient,
+  resetResearchClientState,
   SourceError,
 } from "../plugins/ops-research/client.ts";
 import provider, { appendBib } from "../plugins/ops-research/provider.ts";
@@ -194,6 +195,7 @@ describe("records from each index", () => {
         ok: false,
         rateLimited: true,
         retryAfterSeconds: 45,
+        authenticated: Boolean(process.env.SEMANTIC_SCHOLAR_API_KEY?.trim()),
         error: "api.semanticscholar.org rate-limited. (retryAfterSeconds: 45)",
       },
     });
@@ -225,6 +227,132 @@ describe("records from each index", () => {
       );
     } finally {
       globalThis.fetch = prevFetch;
+      resetResearchClientState();
+    }
+  });
+
+  it("caches repeated responses, retries transient unauthenticated 429 once, and short-circuits during cooldown", async () => {
+    const prevFetch = globalThis.fetch;
+    const prevKey = process.env.SEMANTIC_SCHOLAR_API_KEY;
+    delete process.env.SEMANTIC_SCHOLAR_API_KEY;
+    let clockMs = 10_000;
+    const sleeps: number[] = [];
+    const client = liveClient({
+      now: () => clockMs,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clockMs += ms;
+      },
+      minUnauthScholarIntervalMs: 1_100,
+      defaultCooldownSeconds: 30,
+      shortRetryFallbackMs: 1_200,
+    });
+
+    let s2Calls = 0;
+    let openAlexCalls = 0;
+    try {
+      // 1. Transient 429 on first unauthenticated S2 request recovers on single short retry, then serves cached response.
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("semanticscholar")) {
+          s2Calls += 1;
+          if (s2Calls === 1) {
+            return new Response("Too Many Requests", { status: 429 });
+          }
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  title: "Attention Is All You Need",
+                  year: 2017,
+                  authors: [{ name: "Ashish Vaswani" }],
+                  externalIds: { DOI: "10.5555/3295222.3295349" },
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        openAlexCalls += 1;
+        return new Response(JSON.stringify({ results: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+      resetResearchClientState();
+
+      const first = await searchWorks("attention", ["semanticscholar"], 5, undefined, client);
+      assert.equal(first.works.length, 1);
+      assert.equal(s2Calls, 2);
+      assert.deepEqual(first.sourceStatus.semanticScholar, { ok: true, authenticated: false });
+      assert.ok(sleeps.includes(1_200));
+
+      // Repeat identical query -> served from shared TTL cache with zero extra fetch calls.
+      const cached = await searchWorks("attention", ["semanticscholar"], 5, undefined, client);
+      assert.equal(cached.works.length, 1);
+      assert.equal(s2Calls, 2);
+
+      // 2. Persistent 429 without Retry-After sets 30s host cooldown; next 3-index search skips S2 immediately.
+      s2Calls = 0;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("semanticscholar")) {
+          s2Calls += 1;
+          return new Response("Too Many Requests", { status: 429 });
+        }
+        if (url.includes("arxiv.org")) {
+          return new Response(ARXIV, {
+            status: 200,
+            headers: { "content-type": "application/atom+xml" },
+          });
+        }
+        openAlexCalls += 1;
+        return new Response(JSON.stringify({ results: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof fetch;
+      resetResearchClientState();
+
+      const limited = await searchWorks(
+        "chess weights",
+        ["openalex", "arxiv", "semanticscholar"],
+        5,
+        undefined,
+        client,
+      );
+      assert.equal(s2Calls, 2); // initial attempt + 1 short retry
+      assert.equal(limited.works.length, 2);
+      assert.equal(limited.sourceStatus.semanticScholar?.rateLimited, true);
+      assert.equal(limited.sourceStatus.semanticScholar?.cooldown, undefined);
+      assert.equal(limited.sourceStatus.semanticScholar?.retryAfterSeconds, 30);
+      assert.equal(limited.sourceStatus.semanticScholar?.authenticated, false);
+
+      clockMs += 5_000;
+      const duringCooldown = await searchWorks(
+        "neural evaluation",
+        ["openalex", "arxiv", "semanticscholar"],
+        5,
+        undefined,
+        client,
+      );
+      assert.equal(s2Calls, 2); // zero additional S2 network hits during active cooldown
+      assert.equal(openAlexCalls, 2); // OpenAlex still queried on both three-index searches
+      assert.equal(duringCooldown.works.length, 2);
+      assert.deepEqual(duringCooldown.sourceStatus.semanticScholar, {
+        ok: false,
+        rateLimited: true,
+        cooldown: true,
+        retryAfterSeconds: 25,
+        authenticated: false,
+        error:
+          "api.semanticscholar.org rate-limit cooldown active (retryAfterSeconds: 25). Set SEMANTIC_SCHOLAR_API_KEY for a higher quota.",
+      });
+    } finally {
+      if (prevKey === undefined) delete process.env.SEMANTIC_SCHOLAR_API_KEY;
+      else process.env.SEMANTIC_SCHOLAR_API_KEY = prevKey;
+      globalThis.fetch = prevFetch;
+      resetResearchClientState();
     }
   });
 
