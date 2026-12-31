@@ -371,6 +371,25 @@ describe("ops-bitwarden blind .env injection", () => {
         assert.throws(() => assertEnvTargetPath(`${workDir}/../project/.env`, [workDir]), /\.\./);
         assert.throws(() => assertEnvTargetPath(join(otherDir, ".env"), [workDir]), /allowedRoots/);
         assert.throws(() => assertEnvTargetPath(join(opsDir, ".env"), undefined), /ops home/);
+        assert.throws(() => assertEnvTargetPath(join(opsDir, "custom.env"), undefined), /ops home/);
+        mkdirSync(join(opsDir, "sub"), { recursive: true });
+        assert.throws(
+          () => assertEnvTargetPath(join(opsDir, "sub", "yarba.env"), undefined),
+          /ops home/,
+        );
+        // Direct allowlisted provider credential files inside ~/.ops are permitted even when allowedRoots restricts workspaces.
+        assert.equal(
+          assertEnvTargetPath(join(opsDir, "yarba.env"), [workDir]),
+          join(opsDir, "yarba.env"),
+        );
+        assert.equal(
+          assertEnvTargetPath(join(opsDir, "persona.env"), [workDir]),
+          join(opsDir, "persona.env"),
+        );
+        assert.equal(
+          assertEnvTargetPath(join(opsDir, "inhouse.env"), [workDir]),
+          join(opsDir, "inhouse.env"),
+        );
         assert.throws(() => assertEnvTargetPath(join(gitDir, ".env"), [workDir]), /\.git/);
         assert.throws(
           () => assertEnvTargetPath(join(workDir, "secrets.txt"), [workDir]),
@@ -582,6 +601,34 @@ describe("ops-bitwarden blind .env injection", () => {
           ),
         /Confirmation mismatch/,
       );
+
+      // End-to-end provisioning into ~/.ops/yarba.env succeeds with 0o600 permissions even when allowedRoots restricts workspace dirs.
+      const fakeOpsDir = join(dir, "isolated-ops-home");
+      mkdirSync(fakeOpsDir, { recursive: true });
+      const yarbaEnvPath = join(fakeOpsDir, "yarba.env");
+      const opsEnv = { OPS_HOME: fakeOpsDir, BW_SESSION: env.BW_SESSION };
+      await withEnv(opsEnv, async () => {
+        const injected = await injectEnv(
+          cli,
+          {
+            targetPath: yarbaEnvPath,
+            mappings: [{ envKey: "YARBA_AGENT_TOKEN", itemId: ITEM_ID, source: "password" }],
+            confirm: "inject:yarba.env",
+          },
+          { ...pcfg, scope: { allowedRoots: [dir] } },
+          opsEnv,
+        );
+        assert.deepEqual(injected, {
+          path: yarbaEnvPath,
+          keysWritten: ["YARBA_AGENT_TOKEN"],
+          updatedCount: 0,
+          createdCount: 1,
+        });
+        assert.match(
+          readFileSync(yarbaEnvPath, "utf8"),
+          /^YARBA_AGENT_TOKEN="SUPER_SECRET_PASSWORD_123!"$/m,
+        );
+      });
     });
   });
 });

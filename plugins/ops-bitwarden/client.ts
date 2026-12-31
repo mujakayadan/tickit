@@ -5,12 +5,13 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import { opsHome } from "./lib/core/config.ts";
 import { checkPath, isWithinRoot } from "./lib/core/paths.ts";
 import { redact } from "./lib/core/redact.ts";
@@ -144,6 +145,11 @@ const SYMBOLS = "!@#$%^&*()-_=+[]{}:,.?";
 const ENV_FILE_NAME_RE = /^(?:\.env(?:\.[A-Za-z0-9._-]+)?|[A-Za-z0-9._-]+\.env)$/;
 const ENV_LINE_RE = /^([ \t]*(?:export[ \t]+)?)([A-Za-z_][A-Za-z0-9_]*)([ \t]*=.*)$/;
 const SAFE_UNQUOTED_ENV_VALUE_RE = /^[A-Za-z0-9_./:@+~-]+$/;
+export const ALLOWED_OPS_HOME_ENV_FILES: ReadonlySet<string> = new Set([
+  "yarba.env",
+  "persona.env",
+  "inhouse.env",
+]);
 
 function itemTypeName(type: number | undefined): ItemTypeName {
   switch (type) {
@@ -597,11 +603,81 @@ export function extractSecretField(item: BwItemRaw, mapping: EnvMapping): string
   return raw;
 }
 
-/** Validate that a target .env path is absolute, inside scope, non-symlink, and an env filename. */
-export function assertEnvTargetPath(rawPath: string, allowedRoots?: string[]): string {
+function assertNonSymlinkFileSlot(candidate: string): void {
+  try {
+    const stat = lstatSync(candidate);
+    if (stat.isSymbolicLink()) {
+      throw new ToolError(`Refusing to write through symlink "${candidate}".`);
+    }
+    if (stat.isDirectory()) {
+      throw new ToolError(`Target path "${candidate}" is a directory.`);
+    }
+  } catch (err) {
+    if (err instanceof ToolError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new ToolError(
+        `Cannot inspect target path "${candidate}": ${redact(err instanceof Error ? err.message : String(err))}`,
+      );
+    }
+  }
+}
+
+/** Validate that a target .env path is absolute, inside scope (or an allowlisted ~/.ops/<provider>.env slot), non-symlink, and an env filename. */
+export function assertEnvTargetPath(
+  rawPath: string,
+  allowedRoots?: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const normalized = normalize(rawPath);
+  if (!isAbsolute(normalized) || rawPath.split(/[\\/]/).includes("..")) {
+    throw new ToolError("path must be absolute and must not contain '..'");
+  }
+  const opsDir = resolve(resolveOpsHomeForEnv(env) ?? opsHome());
+  const rawName = basename(normalized);
+  const lowerName = rawName.toLowerCase();
+  const parent = dirname(normalized);
+  const isDirectOpsChild =
+    relative(opsDir, resolve(parent)) === "" ||
+    (process.platform === "win32" && resolve(parent).toLowerCase() === opsDir.toLowerCase());
+
+  if (isDirectOpsChild && ALLOWED_OPS_HOME_ENV_FILES.has(lowerName)) {
+    let parentIsDir = false;
+    try {
+      const parentStat = lstatSync(parent);
+      if (parentStat.isSymbolicLink()) {
+        throw new ToolError(`Refusing to write through symlink "${parent}".`);
+      }
+      parentIsDir = parentStat.isDirectory();
+    } catch (err) {
+      if (err instanceof ToolError) throw err;
+      parentIsDir = false;
+    }
+    if (!parentIsDir) {
+      throw new ToolError(`Target directory "${parent}" does not exist.`);
+    }
+    const realParent = realpathSync(parent);
+    const realOpsDir = existsSync(opsDir) ? realpathSync(opsDir) : opsDir;
+    if (
+      relative(realOpsDir, realParent) !== "" &&
+      !(process.platform === "win32" && realParent.toLowerCase() === realOpsDir.toLowerCase())
+    ) {
+      throw new ToolError(`Refusing to write through symlink "${parent}".`);
+    }
+    const canonicalTarget = join(parent, lowerName);
+    assertNonSymlinkFileSlot(canonicalTarget);
+    return canonicalTarget;
+  }
+
   const safe = checkPath(rawPath, allowedRoots, "bitwarden");
-  if (isWithinRoot(safe, opsHome())) {
-    throw new ToolError(`Refusing to write .env file inside ops home (${opsHome()}).`);
+  const safeParent = dirname(safe);
+  const realOpsDir = existsSync(opsDir) ? realpathSync(opsDir) : opsDir;
+  const realSafeCandidate = existsSync(safeParent)
+    ? join(realpathSync(safeParent), basename(safe))
+    : safe;
+  if (isWithinRoot(safe, opsDir) || isWithinRoot(realSafeCandidate, realOpsDir)) {
+    throw new ToolError(
+      `Refusing to write .env file inside ops home (${opsDir}); only direct provider env files (${[...ALLOWED_OPS_HOME_ENV_FILES].join(", ")}) are permitted.`,
+    );
   }
   if (safe.split(/[\\/]/).includes(".git")) {
     throw new ToolError("Refusing to write .env file inside a .git directory.");
@@ -610,32 +686,16 @@ export function assertEnvTargetPath(rawPath: string, allowedRoots?: string[]): s
   if (!ENV_FILE_NAME_RE.test(name)) {
     throw new ToolError(`Target file "${name}" must be named .env, .env.<suffix>, or <name>.env.`);
   }
-  const parent = dirname(safe);
   let parentIsDir = false;
   try {
-    parentIsDir = statSync(parent).isDirectory();
+    parentIsDir = statSync(safeParent).isDirectory();
   } catch {
     parentIsDir = false;
   }
   if (!parentIsDir) {
-    throw new ToolError(`Target directory "${parent}" does not exist.`);
+    throw new ToolError(`Target directory "${safeParent}" does not exist.`);
   }
-  try {
-    const stat = lstatSync(safe);
-    if (stat.isSymbolicLink()) {
-      throw new ToolError(`Refusing to write through symlink "${safe}".`);
-    }
-    if (stat.isDirectory()) {
-      throw new ToolError(`Target path "${safe}" is a directory.`);
-    }
-  } catch (err) {
-    if (err instanceof ToolError) throw err;
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw new ToolError(
-        `Cannot inspect target path "${safe}": ${redact(err instanceof Error ? err.message : String(err))}`,
-      );
-    }
-  }
+  assertNonSymlinkFileSlot(safe);
   return safe;
 }
 
@@ -701,7 +761,7 @@ export async function injectEnv(
   updatedCount: number;
   createdCount: number;
 }> {
-  const safePath = assertEnvTargetPath(opts.targetPath, pcfg.scope.allowedRoots);
+  const safePath = assertEnvTargetPath(opts.targetPath, pcfg.scope.allowedRoots, env);
   const expectedConfirm = `inject:${basename(safePath)}`;
   if (opts.confirm !== expectedConfirm) {
     throw new ToolError(
