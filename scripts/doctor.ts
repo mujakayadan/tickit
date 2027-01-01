@@ -297,25 +297,57 @@ export function prekHookRow(repoRoot = REPO_ROOT): Row | null {
 }
 
 const VALID_GIT_CONFIG_KEY_RE = /^[A-Za-z0-9-]+(?:\..+)*\.[A-Za-z][A-Za-z0-9-]*$/;
+const INDEXED_GIT_CONFIG_VAR_RE = /^GIT_CONFIG_(?:KEY|VALUE)_(\d+)$/i;
+const EMPTY_GIT_CONFIG_PARAM_RE = /'[^'=]+='(?:\s|$)/;
 
 /**
- * Detect broken `GIT_CONFIG_COUNT` environment state (e.g. Windows Python/PowerShell hooks
- * dropping empty `GIT_CONFIG_VALUE_<i>` entries or malformed keys so `git` fails inside pre-commit/prek with exit 128).
+ * Detect broken `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<i>`, `GIT_CONFIG_VALUE_<i>`, or
+ * `GIT_CONFIG_PARAMETERS` environment state (e.g. Windows Python/PowerShell hooks dropping empty
+ * `GIT_CONFIG_VALUE_<i>` entries so nested `git check-attr` fails with exit 128).
+ * Reports only environment variable names, never values.
  */
 export function gitConfigEnvRow(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): Row | null {
   const rawCount = lookupEnvVar(env, "GIT_CONFIG_COUNT", platform)?.trim();
-  if (!rawCount || rawCount === "0") return null;
+  const rawParams = lookupEnvVar(env, "GIT_CONFIG_PARAMETERS", platform)?.trim();
+  const hasWinEmptyParams =
+    platform === "win32" && Boolean(rawParams && EMPTY_GIT_CONFIG_PARAM_RE.test(rawParams));
+  const orphanIndexed = Object.keys(env)
+    .filter((k) => INDEXED_GIT_CONFIG_VAR_RE.test(k))
+    .map((k) => k.toUpperCase())
+    .sort();
   const clearFix =
-    "clear GIT_CONFIG_COUNT (PowerShell: `Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_*, Env:GIT_CONFIG_VALUE_* -ErrorAction SilentlyContinue`; POSIX: `unset GIT_CONFIG_COUNT`) or define every GIT_CONFIG_KEY_<i>/GIT_CONFIG_VALUE_<i> pair";
+    "clear GIT_CONFIG_COUNT and GIT_CONFIG_PARAMETERS (PowerShell: `Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_*, Env:GIT_CONFIG_VALUE_*, Env:GIT_CONFIG_PARAMETERS -ErrorAction SilentlyContinue`; POSIX: `unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS`) or define every GIT_CONFIG_KEY_<i>/GIT_CONFIG_VALUE_<i> pair";
+
+  if (!rawCount || rawCount === "0") {
+    const parts: string[] = [];
+    if (hasWinEmptyParams) {
+      parts.push(
+        "GIT_CONFIG_PARAMETERS contains empty-value entries that disappear when Windows hooks spawn git",
+      );
+    }
+    if (orphanIndexed.length > 0) {
+      parts.push(
+        `orphaned indexed variable(s) ${orphanIndexed.join(", ")} without GIT_CONFIG_COUNT`,
+      );
+    }
+    if (parts.length === 0) return null;
+    return toRow(
+      "git",
+      "GIT_CONFIG_COUNT environment",
+      null,
+      `${parts.join("; ")} (causes pre-commit/prek git hooks to fail with exit 128)`,
+      clearFix,
+    );
+  }
   if (!/^\d+$/.test(rawCount)) {
     return toRow(
       "git",
       "GIT_CONFIG_COUNT environment",
       null,
-      `invalid GIT_CONFIG_COUNT="${rawCount}" (causes git commands and hooks to fail with exit 128)`,
+      "invalid GIT_CONFIG_COUNT (causes git commands and hooks to fail with exit 128)",
       clearFix,
     );
   }
@@ -332,19 +364,20 @@ export function gitConfigEnvRow(
     if (keyVal === undefined) {
       missingKeys.push(keyName);
     } else if (!VALID_GIT_CONFIG_KEY_RE.test(keyVal.trim())) {
-      invalidKeys.push(`${keyName}="${keyVal}"`);
+      invalidKeys.push(keyName);
     }
     if (cfgVal === undefined) {
-      missingValues.push(keyVal ? `${valName} (for ${keyName}=${keyVal})` : valName);
+      missingValues.push(valName);
     } else if (cfgVal === "" && platform === "win32") {
-      emptyWinValues.push(keyVal ? `${valName} (empty for ${keyName}=${keyVal})` : valName);
+      emptyWinValues.push(valName);
     }
   }
   if (
     missingValues.length === 0 &&
     emptyWinValues.length === 0 &&
     missingKeys.length === 0 &&
-    invalidKeys.length === 0
+    invalidKeys.length === 0 &&
+    !hasWinEmptyParams
   ) {
     return null;
   }
@@ -361,7 +394,12 @@ export function gitConfigEnvRow(
     parts.push(`missing ${missingKeys.join(", ")}`);
   }
   if (invalidKeys.length > 0) {
-    parts.push(`invalid config key ${invalidKeys.join(", ")}`);
+    parts.push(`invalid config key in ${invalidKeys.join(", ")}`);
+  }
+  if (hasWinEmptyParams) {
+    parts.push(
+      "GIT_CONFIG_PARAMETERS contains empty-value entries that disappear when Windows hooks spawn git",
+    );
   }
   return toRow(
     "git",
