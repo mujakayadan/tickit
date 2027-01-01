@@ -82,7 +82,7 @@ async function callAsync(
 const config = () => JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
 const node = (script: string, ...args: string[]) =>
   execFileSync(process.execPath, [join(REPO_ROOT, "scripts", script), ...args], {
-    env: { ...process.env },
+    env: { ...process.env, HOME: dir, USERPROFILE: dir },
     encoding: "utf8",
   });
 
