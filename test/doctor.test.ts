@@ -273,12 +273,35 @@ describe("doctor gitConfigEnvRow", () => {
       {
         GIT_CONFIG_COUNT: "1",
         GIT_CONFIG_KEY_0: "invalid_key_without_dot",
-        GIT_CONFIG_VALUE_0: "1",
+        GIT_CONFIG_VALUE_0: "secret-val-123",
       },
       "win32",
     );
     assert.ok(badKey);
-    assert.match(badKey.detail, /invalid config key/);
+    assert.match(badKey.detail, /invalid config key in GIT_CONFIG_KEY_0/);
+    // Never echo environment variable values (RPT-0158).
+    assert.equal(badKey.detail.includes("invalid_key_without_dot"), false);
+    assert.equal(badKey.detail.includes("secret-val-123"), false);
+    assert.equal(missingVal.detail.includes("http.extraHeader"), false);
+    assert.equal(emptyWin.detail.includes("credential.helper"), false);
+
+    // Detects Windows GIT_CONFIG_PARAMETERS with empty-value entries without echoing values (RPT-0158).
+    const emptyParamsWin = gitConfigEnvRow(
+      { GIT_CONFIG_PARAMETERS: "'credential.helper=' 'http.extraHeader=secret-token'" },
+      "win32",
+    );
+    assert.ok(emptyParamsWin);
+    assert.equal(emptyParamsWin.status, "WARN");
+    assert.match(emptyParamsWin.detail, /GIT_CONFIG_PARAMETERS/);
+    assert.equal(emptyParamsWin.detail.includes("credential.helper"), false);
+    assert.equal(emptyParamsWin.detail.includes("secret-token"), false);
+    assert.equal(gitConfigEnvRow({ GIT_CONFIG_PARAMETERS: "'credential.helper='" }, "linux"), null);
+
+    // Detects orphaned indexed GIT_CONFIG_KEY_0 when GIT_CONFIG_COUNT is unset.
+    const orphan = gitConfigEnvRow({ GIT_CONFIG_KEY_0: "core.autocrlf" }, "win32");
+    assert.ok(orphan);
+    assert.match(orphan.detail, /GIT_CONFIG_KEY_0/);
+    assert.equal(orphan.detail.includes("core.autocrlf"), false);
   });
 });
 
