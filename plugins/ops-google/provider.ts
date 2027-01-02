@@ -1,5 +1,5 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, extname, join } from "node:path";
 import {
   type GogRunContext,
   normalizeGogRemediation,
@@ -50,6 +50,77 @@ const listed = (xs: string[] | undefined) => (xs?.length ? xs.join(", ") : "nobo
 
 export const GOOGLE_ATTACHMENT_MAX_COUNT = 10;
 export const GOOGLE_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
+const SIGNATURE_MAX_BYTES = 256 * 1024;
+
+const signatureOpt = bool(
+  "Append the configured email signature (default true; set false to omit).",
+  true,
+);
+
+export interface ResolvedSignatureFile {
+  path: string;
+  format: "html" | "text";
+}
+
+function signatureFormat(filePath: string): "html" | "text" {
+  const ext = extname(filePath).toLowerCase();
+  return ext === ".html" || ext === ".htm" ? "html" : "text";
+}
+
+function inspectSignatureCandidate(
+  candidate: string,
+  mustStayWithin?: string,
+): ResolvedSignatureFile | undefined {
+  if (!existsSync(candidate)) return undefined;
+  const real = realpathSync(candidate);
+  if (mustStayWithin && !isWithinRoot(real, mustStayWithin)) return undefined;
+  const st = statSync(real);
+  if (!st.isFile() || st.size === 0 || st.size > SIGNATURE_MAX_BYTES) return undefined;
+  return { path: real, format: signatureFormat(real) };
+}
+
+/**
+ * Resolve a deterministic local signature file for Gmail:
+ * 1. `providers.google.signatureFile` (when configured)
+ * 2. `~/.ops/persona/signatures/<account>.{html,htm,txt}`
+ * 3. `~/.ops/persona/signatures/default.{html,htm,txt}`
+ */
+export function resolveGoogleSignatureFile(
+  account: string | undefined,
+  provider: ProviderConfig,
+): ResolvedSignatureFile | undefined {
+  const rawConfigured = (provider as { signatureFile?: unknown }).signatureFile;
+  const configured = typeof rawConfigured === "string" ? rawConfigured.trim() : "";
+  if (configured) {
+    const found = inspectSignatureCandidate(configured);
+    if (found) return found;
+  }
+  const sigDir = join(opsHome(), "persona", "signatures");
+  if (!existsSync(sigDir)) return undefined;
+  const bases: string[] = [];
+  if (account && isEmail(account)) bases.push(account.toLowerCase());
+  bases.push("default");
+  for (const base of bases) {
+    for (const ext of [".html", ".htm", ".txt"]) {
+      const found = inspectSignatureCandidate(join(sigDir, `${base}${ext}`), sigDir);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function googleSignatureArgs(
+  account: string | undefined,
+  provider: ProviderConfig,
+  enabled: boolean | undefined,
+): string[] {
+  if (enabled === false) return [];
+  const file = resolveGoogleSignatureFile(account, provider);
+  if (file) {
+    return ["--signature-file", file.path, ...(file.format === "html" ? ["--html-from-text"] : [])];
+  }
+  return ["--signature"];
+}
 
 const googleMailAttachments = list(
   str("Absolute path to a local file to attach.", { minLength: 1, maxLength: 4096 }),
@@ -654,6 +725,7 @@ const tools = [
         bcc: emails("Bcc recipients."),
         subject: str("Subject.", { minLength: 1, maxLength: 255 }),
         body: content("Plain-text body."),
+        signature: signatureOpt,
         account: accountOpt,
       },
       ["to", "subject", "body"],
@@ -674,6 +746,13 @@ const tools = [
       ];
       if (a.cc?.length) args.push("--cc", a.cc.join(","));
       if (a.bcc?.length) args.push("--bcc", a.bcc.join(","));
+      args.push(
+        ...googleSignatureArgs(
+          a.account ?? preferredAccount(ctx.provider) ?? undefined,
+          ctx.provider,
+          a.signature,
+        ),
+      );
       return withAccount(a.account, ctx, args);
     },
   }),
@@ -682,7 +761,7 @@ const tools = [
     title: "Create a Gmail draft",
     tier: "write",
     description:
-      "Create a draft for the user to review in Gmail before sending. Supports optional recipients, threaded reply headers (`replyToMessageId` / `threadId`), and local file attachments (at most 10 files, 25 MB each; not under the ops home directory). Edit later with google_mail_draft_update or send with google_mail_draft_send.",
+      "Create a draft for the user to review in Gmail before sending. Supports optional recipients, threaded reply headers (`replyToMessageId` / `threadId`), local file attachments (at most 10 files, 25 MB each; not under the ops home directory), and automatic signature injection (from `~/.ops/persona/signatures/` or Gmail send-as settings; set `signature: false` to omit). Edit later with google_mail_draft_update or send with google_mail_draft_send.",
     input: obj(
       {
         to: emails("Recipients."),
@@ -693,6 +772,7 @@ const tools = [
         replyToMessageId: googleId("Message to reply to as a threaded draft"),
         threadId: googleId("Gmail thread"),
         attachments: googleMailAttachments,
+        signature: signatureOpt,
         account: accountOpt,
       },
       ["body"],
@@ -716,6 +796,13 @@ const tools = [
       }
       if (a.threadId) args.push("--thread-id", notFlag(a.threadId, "threadId"));
       for (const file of files) args.push("--attach", file);
+      args.push(
+        ...googleSignatureArgs(
+          a.account ?? preferredAccount(ctx.provider) ?? undefined,
+          ctx.provider,
+          a.signature,
+        ),
+      );
       return withAccount(a.account, ctx, args);
     },
   }),
@@ -724,7 +811,7 @@ const tools = [
     title: "Update a Gmail draft",
     tier: "write",
     description:
-      "Update an existing Gmail draft's subject, body, recipients, or attachments. Omitting `to`/`cc`/`bcc` preserves existing recipients; omitting `attachments` preserves existing attachments, passing `attachments` replaces them, and `clearAttachments: true` removes all attachments.",
+      "Update an existing Gmail draft's subject, body, recipients, or attachments. Omitting `to`/`cc`/`bcc` preserves existing recipients; omitting `attachments` preserves existing attachments, passing `attachments` replaces them, and `clearAttachments: true` removes all attachments. Appends the configured signature by default (`signature: false` to omit).",
     input: obj(
       {
         id: googleId("Draft"),
@@ -735,6 +822,7 @@ const tools = [
         body: content("Updated plain-text body."),
         attachments: googleMailAttachments,
         clearAttachments: bool("Remove all existing attachments from the draft.", false),
+        signature: signatureOpt,
         account: accountOpt,
       },
       ["id", "subject", "body"],
@@ -769,6 +857,13 @@ const tools = [
       } else {
         for (const file of files) args.push("--attach", file);
       }
+      args.push(
+        ...googleSignatureArgs(
+          a.account ?? preferredAccount(ctx.provider) ?? undefined,
+          ctx.provider,
+          a.signature,
+        ),
+      );
       return withAccount(a.account, ctx, args);
     },
   }),

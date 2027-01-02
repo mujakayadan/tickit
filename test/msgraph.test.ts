@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2314,6 +2314,36 @@ describe("ops msgraph login and status CLI helpers", () => {
             ),
           /not a draft/i,
         );
+
+        // Deterministic HTML signature injection from ~/.ops/persona/signatures/default.html
+        const sigDir = join(home, "persona", "signatures");
+        mkdirSync(sigDir, { recursive: true });
+        writeFileSync(join(sigDir, "default.html"), "<div><b>Example User</b></div>");
+        await callTool(
+          msgraph,
+          writeTools,
+          "msgraph_mail_draft_update",
+          { id: "draft-123", body: "Line 1\nLine 2" },
+          cfg,
+        );
+        const sigPatch = requests.at(-1);
+        assert.deepEqual(sigPatch?.body?.body, {
+          contentType: "html",
+          content: "Line 1<br>\nLine 2\n<br><br>\n<div><b>Example User</b></div>",
+        });
+
+        await callTool(
+          msgraph,
+          writeTools,
+          "msgraph_mail_draft_update",
+          { id: "draft-123", body: "No sig", signature: false },
+          cfg,
+        );
+        const noSigPatch = requests.at(-1);
+        assert.deepEqual(noSigPatch?.body?.body, {
+          contentType: "text",
+          content: "No sig",
+        });
       } finally {
         globalThis.fetch = prevFetch;
       }
