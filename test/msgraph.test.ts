@@ -2192,4 +2192,131 @@ describe("ops msgraph login and status CLI helpers", () => {
     assert.equal(parsedReady.activeConnection, "e2e@contoso.com");
     assert.equal(parsedReady.hasRefreshToken, true);
   });
+
+  it("updates an existing Outlook draft in place with subject, body, recipients, and attachments", async () => {
+    const home = makeTempDir();
+    const attachDir = makeTempDir();
+    const pdfPath = join(attachDir, "note.pdf");
+    writeFileSync(pdfPath, "%PDF-1.4\n%test\n");
+
+    const requests: { method: string; url: string; body?: Record<string, unknown> }[] = [];
+    const fetchMock = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      requests.push({ method, url, ...(body ? { body } : {}) });
+
+      if (method === "GET" && url.includes("/me/messages/draft-123")) {
+        return new Response(
+          JSON.stringify({
+            id: "draft-123",
+            isDraft: true,
+            toRecipients: [{ emailAddress: { address: "old@contoso.com" } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "GET" && url.includes("/me/messages/sent-999")) {
+        return new Response(
+          JSON.stringify({
+            id: "sent-999",
+            isDraft: false,
+            toRecipients: [{ emailAddress: { address: "old@contoso.com" } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "PATCH" && url.endsWith("/me/messages/draft-123")) {
+        return new Response(
+          JSON.stringify({
+            id: "draft-123",
+            subject: "Updated Subject",
+            webLink: "https://outlook.office.com/mail/drafts/id/draft-123",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "POST" && url.endsWith("/me/messages/draft-123/attachments")) {
+        return new Response(JSON.stringify({ id: "att-1" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: `unexpected ${method} ${url}` } }), {
+        status: 500,
+      });
+    }) as typeof fetch;
+
+    await withEnvOpsHome(home, async () => {
+      seedStore(process.env, [
+        makeConnection({
+          name: "alice@contoso.com",
+          active: true,
+          accessToken: "at-draft-update",
+        }),
+      ]);
+      const cfg = loadConfig({ reload: true });
+      cfg.providers.msgraph = {
+        ...(cfg.providers.msgraph ?? {}),
+        scope: { allowedRecipientDomains: ["contoso.com"], allowedRoots: [attachDir] },
+      };
+
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = fetchMock;
+      try {
+        const writeTools = toolsForTier(msgraph, "write", cfg);
+        const updated = (await callTool(
+          msgraph,
+          writeTools,
+          "msgraph_mail_draft_update",
+          {
+            id: "draft-123",
+            to: ["prof@contoso.com"],
+            subject: "Updated Subject",
+            body: "Updated draft body.",
+            attachments: [{ path: pdfPath }],
+          },
+          cfg,
+        )) as { id: string; subject: string; webLink: string; attachments: string[] };
+
+        assert.deepEqual(updated, {
+          id: "draft-123",
+          subject: "Updated Subject",
+          webLink: "https://outlook.office.com/mail/drafts/id/draft-123",
+          attachments: ["note.pdf"],
+        });
+
+        const patchReq = requests.find(
+          (r) => r.method === "PATCH" && r.url.endsWith("/me/messages/draft-123"),
+        );
+        assert.equal(patchReq?.body?.subject, "Updated Subject");
+        assert.deepEqual(patchReq?.body?.toRecipients, [
+          { emailAddress: { address: "prof@contoso.com" } },
+        ]);
+
+        await assert.rejects(
+          () =>
+            callTool(msgraph, writeTools, "msgraph_mail_draft_update", { id: "draft-123" }, cfg),
+          /at least one field or attachment/,
+        );
+
+        await assert.rejects(
+          () =>
+            callTool(
+              msgraph,
+              writeTools,
+              "msgraph_mail_draft_update",
+              { id: "sent-999", subject: "Nope" },
+              cfg,
+            ),
+          /not a draft/i,
+        );
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
+    });
+  });
 });

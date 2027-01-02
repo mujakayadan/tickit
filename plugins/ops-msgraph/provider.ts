@@ -1052,6 +1052,87 @@ const tools = [
     },
   }),
   tool({
+    name: "msgraph_mail_draft_update",
+    title: "Update a draft",
+    tier: "write",
+    description:
+      "Update an existing Outlook draft's subject, body, bodyType, recipients, and/or add local file attachments (at most 10 files, 25 MB each; not under the ops home directory). Only modifies messages in Drafts.",
+    input: obj(
+      {
+        id: graphId("Draft message"),
+        to: emails("Replace To recipients."),
+        cc: emails("Replace Cc recipients."),
+        bcc: emails("Replace Bcc recipients."),
+        subject: str("Updated subject.", { minLength: 1, maxLength: 255 }),
+        body: content("Updated message body."),
+        bodyType,
+        attachments: mailAttachments(),
+        account: accountOpt,
+      },
+      ["id"],
+    ),
+    summarize: (a) =>
+      `update draft ${a.id.slice(-12)}${a.subject ? ` "${a.subject}"` : ""}${
+        a.to?.length ? ` to ${listed(a.to)}` : ""
+      }${attachmentSummary(a.attachments)}`,
+    scope: async (a, pcfg, ctx) => {
+      const explicit = recipientScope([...(a.to ?? []), ...(a.cc ?? []), ...(a.bcc ?? [])], pcfg);
+      if (explicit) return explicit;
+      return existingMessageScope(a.id, pcfg, withAccount(ctx, a.account), "draft");
+    },
+    run: async (a, ctx) => {
+      const acctCtx = withAccount(ctx, a.account);
+      const patch: JsonObject = {};
+      if (a.subject !== undefined) {
+        const subject = a.subject.trim();
+        if (!subject) throw new ToolError("subject must not be blank");
+        patch.subject = subject;
+      }
+      if (a.body !== undefined) {
+        patch.body = { contentType: a.bodyType, content: a.body };
+      }
+      if (a.to !== undefined) patch.toRecipients = recipients(a.to);
+      if (a.cc !== undefined) patch.ccRecipients = recipients(a.cc);
+      if (a.bcc !== undefined) patch.bccRecipients = recipients(a.bcc);
+
+      const files = a.attachments?.length
+        ? resolveMailAttachments(a.attachments, ctx.provider.scope.allowedRoots)
+        : [];
+      if (!Object.keys(patch).length && !files.length) {
+        throw new ToolError("provide at least one field or attachment to update");
+      }
+
+      const existing = await graph<Message>(
+        {
+          path: `/me/messages/${seg(a.id)}`,
+          query: { $select: "id,isDraft" },
+        },
+        acctCtx,
+      );
+      if (!existing.isDraft) {
+        throw new ToolError("message is not a draft");
+      }
+
+      const updated = Object.keys(patch).length
+        ? await graph<Message>(
+            {
+              method: "patch",
+              path: `/me/messages/${seg(a.id)}`,
+              body: patch,
+            },
+            acctCtx,
+          )
+        : undefined;
+      if (files.length) await attachFilesToMessage(a.id, files, acctCtx);
+      return {
+        id: updated?.id ?? a.id,
+        ...(updated?.subject ? { subject: updated.subject } : {}),
+        ...(updated?.webLink ? { webLink: updated.webLink } : {}),
+        attachments: files.map((file) => file.name),
+      };
+    },
+  }),
+  tool({
     name: "msgraph_mail_attach",
     title: "Attach files to a draft",
     tier: "write",
