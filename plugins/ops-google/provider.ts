@@ -1,9 +1,13 @@
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { basename } from "node:path";
 import {
   type GogRunContext,
   normalizeGogRemediation,
   resolveGogBinary,
   runGog,
 } from "./gog-cli.ts";
+import { opsHome } from "./lib/core/config.ts";
+import { checkPath, isWithinRoot } from "./lib/core/paths.ts";
 import {
   bool,
   int,
@@ -43,6 +47,49 @@ const ISO_INSTANT =
 const instant = (description: string) => str(description, { pattern: ISO_INSTANT });
 const content = (description: string) => str(description, { minLength: 1, maxLength: 100_000 });
 const listed = (xs: string[] | undefined) => (xs?.length ? xs.join(", ") : "nobody");
+
+export const GOOGLE_ATTACHMENT_MAX_COUNT = 10;
+export const GOOGLE_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
+
+const googleMailAttachments = list(
+  str("Absolute path to a local file to attach.", { minLength: 1, maxLength: 4096 }),
+  `Local files to attach (at most ${GOOGLE_ATTACHMENT_MAX_COUNT} files, ${GOOGLE_ATTACHMENT_MAX_BYTES} bytes each; not under the ops home directory).`,
+  { maxItems: GOOGLE_ATTACHMENT_MAX_COUNT },
+);
+
+function attachmentSummary(paths: string[] | undefined): string {
+  if (!paths?.length) return "";
+  const names = paths.map((p) => basename(p) || p);
+  return `, ${paths.length} attachment${paths.length === 1 ? "" : "s"} (${names.join(", ")})`;
+}
+
+/** Validate and resolve local attachment paths (absolute, not under ops home, <= suite cap). */
+export function resolveGoogleMailAttachments(paths: string[], allowedRoots?: string[]): string[] {
+  if (paths.length > GOOGLE_ATTACHMENT_MAX_COUNT) {
+    throw new ToolError(`at most ${GOOGLE_ATTACHMENT_MAX_COUNT} attachments`);
+  }
+  const home = opsHome();
+  return paths.map((raw, i) => {
+    const checked = checkPath(raw, allowedRoots, "google");
+    if (!existsSync(checked)) {
+      throw new ToolError(`attachments[${i}] not found`);
+    }
+    const real = realpathSync(checked);
+    if (isWithinRoot(real, home)) {
+      throw new ToolError(`attachments[${i}] must not be under the ops home directory`);
+    }
+    const st = statSync(real);
+    if (!st.isFile()) {
+      throw new ToolError(`attachments[${i}] is not a file`);
+    }
+    if (st.size > GOOGLE_ATTACHMENT_MAX_BYTES) {
+      throw new ToolError(
+        `attachments[${i}] is larger than ${GOOGLE_ATTACHMENT_MAX_BYTES} bytes (suite attachment limit)`,
+      );
+    }
+    return real;
+  });
+}
 
 /** Addresses outside `scope.allowedRecipientDomains` (subdomains included); empty when unrestricted. */
 export function outsideDomains(addresses: string[], pcfg: ProviderConfig): string[] {
@@ -562,6 +609,39 @@ const tools = [
     run: (a, ctx) => withAccount(a.account, ctx, ["gmail", "labels", "list"], true),
   }),
   tool({
+    name: "google_mail_draft_list",
+    title: "List Gmail drafts",
+    tier: "read",
+    description: "List saved Gmail drafts with their IDs, subjects, recipients, and snippets.",
+    input: obj({
+      max: top(20, 100),
+      pageToken: str("Next-page token from a previous google_mail_draft_list call.", {
+        maxLength: 512,
+      }),
+      account: accountOpt,
+    }),
+    run: (a, ctx) => {
+      const args = ["gmail", "drafts", "list", "--max", String(a.max)];
+      if (a.pageToken) args.push("--page", notFlag(a.pageToken, "pageToken"));
+      return withAccount(a.account, ctx, args, true);
+    },
+  }),
+  tool({
+    name: "google_mail_draft_get",
+    title: "Read a Gmail draft",
+    tier: "read",
+    description: "Read a saved Gmail draft's recipients, subject, body, and attachment metadata.",
+    input: obj(
+      {
+        id: googleId("Draft"),
+        account: accountOpt,
+      },
+      ["id"],
+    ),
+    run: (a, ctx) =>
+      withAccount(a.account, ctx, ["gmail", "drafts", "get", notFlag(a.id, "id")], true),
+  }),
+  tool({
     name: "google_mail_send",
     title: "Send email",
     tier: "write",
@@ -601,26 +681,112 @@ const tools = [
     name: "google_mail_draft_create",
     title: "Create a Gmail draft",
     tier: "write",
-    description: "Create a draft for the user to review in Gmail before sending.",
+    description:
+      "Create a draft for the user to review in Gmail before sending. Supports optional recipients, threaded reply headers (`replyToMessageId` / `threadId`), and local file attachments (at most 10 files, 25 MB each; not under the ops home directory). Edit later with google_mail_draft_update or send with google_mail_draft_send.",
     input: obj(
       {
         to: emails("Recipients."),
         cc: emails("Cc recipients."),
+        bcc: emails("Bcc recipients."),
         subject: str("Subject.", { maxLength: 255 }),
         body: content("Plain-text body."),
+        replyToMessageId: googleId("Message to reply to as a threaded draft"),
+        threadId: googleId("Gmail thread"),
+        attachments: googleMailAttachments,
         account: accountOpt,
       },
       ["body"],
     ),
-    summarize: (a) => `create draft "${a.subject ?? "(no subject)"}" to ${listed(a.to)}`,
-    scope: (a, pcfg) => recipientScope([...(a.to ?? []), ...(a.cc ?? [])], pcfg),
+    summarize: (a) =>
+      `create draft "${a.subject ?? "(no subject)"}" to ${listed(a.to)}${
+        a.cc?.length ? `, cc ${listed(a.cc)}` : ""
+      }${a.bcc?.length ? `, bcc ${listed(a.bcc)}` : ""}${attachmentSummary(a.attachments)}`,
+    scope: (a, pcfg) => recipientScope([...(a.to ?? []), ...(a.cc ?? []), ...(a.bcc ?? [])], pcfg),
     run: async (a, ctx) => {
+      const files = a.attachments?.length
+        ? resolveGoogleMailAttachments(a.attachments, ctx.provider.scope.allowedRoots)
+        : [];
       const args = ["gmail", "drafts", "create", "--body", a.body];
       if (a.to?.length) args.push("--to", a.to.join(","));
       if (a.cc?.length) args.push("--cc", a.cc.join(","));
+      if (a.bcc?.length) args.push("--bcc", a.bcc.join(","));
       if (a.subject) args.push("--subject", a.subject);
+      if (a.replyToMessageId) {
+        args.push("--reply-to-message-id", notFlag(a.replyToMessageId, "replyToMessageId"));
+      }
+      if (a.threadId) args.push("--thread-id", notFlag(a.threadId, "threadId"));
+      for (const file of files) args.push("--attach", file);
       return withAccount(a.account, ctx, args);
     },
+  }),
+  tool({
+    name: "google_mail_draft_update",
+    title: "Update a Gmail draft",
+    tier: "write",
+    description:
+      "Update an existing Gmail draft's subject, body, recipients, or attachments. Omitting `to`/`cc`/`bcc` preserves existing recipients; omitting `attachments` preserves existing attachments, passing `attachments` replaces them, and `clearAttachments: true` removes all attachments.",
+    input: obj(
+      {
+        id: googleId("Draft"),
+        to: emails("Recipients (omit to keep existing)."),
+        cc: emails("Cc recipients (omit to keep existing)."),
+        bcc: emails("Bcc recipients (omit to keep existing)."),
+        subject: str("Updated subject.", { minLength: 1, maxLength: 255 }),
+        body: content("Updated plain-text body."),
+        attachments: googleMailAttachments,
+        clearAttachments: bool("Remove all existing attachments from the draft.", false),
+        account: accountOpt,
+      },
+      ["id", "subject", "body"],
+    ),
+    summarize: (a) =>
+      `update draft ${a.id.slice(0, 16)} "${a.subject}"${
+        a.to?.length ? ` to ${listed(a.to)}` : ""
+      }${a.clearAttachments ? " (clear attachments)" : attachmentSummary(a.attachments)}`,
+    scope: (a, pcfg) => recipientScope([...(a.to ?? []), ...(a.cc ?? []), ...(a.bcc ?? [])], pcfg),
+    run: async (a, ctx) => {
+      if (a.attachments?.length && a.clearAttachments) {
+        throw new ToolError("attachments and clearAttachments cannot both be set");
+      }
+      const files = a.attachments?.length
+        ? resolveGoogleMailAttachments(a.attachments, ctx.provider.scope.allowedRoots)
+        : [];
+      const args = [
+        "gmail",
+        "drafts",
+        "update",
+        notFlag(a.id, "id"),
+        "--subject",
+        a.subject,
+        "--body",
+        a.body,
+      ];
+      if (a.to?.length) args.push("--to", a.to.join(","));
+      if (a.cc?.length) args.push("--cc", a.cc.join(","));
+      if (a.bcc?.length) args.push("--bcc", a.bcc.join(","));
+      if (a.clearAttachments) {
+        args.push("--clear-attachments");
+      } else {
+        for (const file of files) args.push("--attach", file);
+      }
+      return withAccount(a.account, ctx, args);
+    },
+  }),
+  tool({
+    name: "google_mail_draft_send",
+    title: "Send a Gmail draft",
+    tier: "write",
+    description:
+      "Send an existing Gmail draft as-is to the recipients saved on it. Confirm recipients, subject, body, and attachments with the user first.",
+    input: obj(
+      {
+        id: googleId("Draft"),
+        account: accountOpt,
+      },
+      ["id"],
+    ),
+    summarize: (a) => `send draft ${a.id.slice(0, 16)}`,
+    run: (a, ctx) => withAccount(a.account, ctx, ["gmail", "drafts", "send", notFlag(a.id, "id")]),
   }),
   tool({
     name: "google_mail_reply",
