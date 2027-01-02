@@ -1,5 +1,5 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, extname, join } from "node:path";
 import {
   ATTACHMENT_CHUNK_BYTES,
   ATTACHMENT_MAX_BYTES,
@@ -64,6 +64,95 @@ export interface MailAttachment {
 export type ResolvedMailAttachment = AttachmentUploadFile;
 
 const seg = (id: string) => encodeURIComponent(id);
+const SIGNATURE_MAX_BYTES = 256 * 1024;
+
+const signatureOpt = bool(
+  "Append the configured email signature from ~/.ops/persona/signatures/ (default true; set false to omit).",
+  true,
+);
+
+export interface ResolvedMailSignature {
+  path: string;
+  format: "html" | "text";
+  content: string;
+}
+
+function inspectSignatureCandidate(
+  candidate: string,
+  mustStayWithin?: string,
+): ResolvedMailSignature | undefined {
+  if (!existsSync(candidate)) return undefined;
+  const real = realpathSync(candidate);
+  if (mustStayWithin && !isWithinRoot(real, mustStayWithin)) return undefined;
+  const st = statSync(real);
+  if (!st.isFile() || st.size === 0 || st.size > SIGNATURE_MAX_BYTES) return undefined;
+  const content = readFileSync(real, "utf8").trim();
+  if (!content) return undefined;
+  const ext = extname(real).toLowerCase();
+  return {
+    path: real,
+    format: ext === ".html" || ext === ".htm" ? "html" : "text",
+    content,
+  };
+}
+
+/**
+ * Resolve a deterministic local signature file for Outlook:
+ * 1. `providers.msgraph.signatureFile` (when configured)
+ * 2. `~/.ops/persona/signatures/<account>.{html,htm,txt}`
+ * 3. `~/.ops/persona/signatures/default.{html,htm,txt}`
+ */
+export function resolveMsgraphSignature(
+  account: string | undefined,
+  provider: ProviderConfig,
+): ResolvedMailSignature | undefined {
+  const rawConfigured = (provider as { signatureFile?: unknown }).signatureFile;
+  const configured = typeof rawConfigured === "string" ? rawConfigured.trim() : "";
+  if (configured) {
+    const found = inspectSignatureCandidate(configured);
+    if (found) return found;
+  }
+  const sigDir = join(opsHome(), "persona", "signatures");
+  if (!existsSync(sigDir)) return undefined;
+  const bases: string[] = [];
+  const acct =
+    account?.trim() || (typeof provider.account === "string" ? provider.account.trim() : "");
+  if (acct && /^[^@\s"<>,;]+@[^@\s"<>,;]+\.[^@\s"<>,;]+$/.test(acct)) {
+    bases.push(acct.toLowerCase());
+  }
+  bases.push("default");
+  for (const base of bases) {
+    for (const ext of [".html", ".htm", ".txt"]) {
+      const found = inspectSignatureCandidate(join(sigDir, `${base}${ext}`), sigDir);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function applyMailSignature(
+  body: string,
+  contentType: "text" | "html",
+  account: string | undefined,
+  provider: ProviderConfig,
+  enabled: boolean | undefined,
+): { contentType: "text" | "html"; content: string } {
+  if (enabled === false) return { contentType, content: body };
+  const sig = resolveMsgraphSignature(account, provider);
+  if (!sig) return { contentType, content: body };
+  if (sig.format === "html") {
+    const htmlBody =
+      contentType === "html" ? body : escapeHtmlText(body).replaceAll("\n", "<br>\n");
+    return { contentType: "html", content: `${htmlBody}\n<br><br>\n${sig.content}` };
+  }
+  if (contentType === "html") {
+    return {
+      contentType: "html",
+      content: `${body}\n<br><br>\n${escapeHtmlText(sig.content).replaceAll("\n", "<br>\n")}`,
+    };
+  }
+  return { contentType: "text", content: `${body}\n\n${sig.content}` };
+}
 
 /** Validate and resolve local attachment paths (absolute, not under ops home, ≤ suite cap). */
 export function resolveMailAttachments(
@@ -830,6 +919,7 @@ const tools = [
         body: content("Message body."),
         bodyType,
         attachments: mailAttachments(),
+        signature: signatureOpt,
         saveToSentItems: bool("Keep a copy in Sent Items.", true),
       },
       ["to", "subject", "body"],
@@ -841,6 +931,13 @@ const tools = [
       const files = a.attachments?.length
         ? resolveMailAttachments(a.attachments, ctx.provider.scope.allowedRoots)
         : [];
+      const renderedBody = applyMailSignature(
+        a.body,
+        a.bodyType,
+        undefined,
+        ctx.provider,
+        a.signature,
+      );
       const needsSession = files.some((file) => file.size > ATTACHMENT_SIMPLE_MAX_BYTES);
       if (needsSession) {
         if (a.saveToSentItems === false) {
@@ -854,7 +951,7 @@ const tools = [
             path: "/me/messages",
             body: {
               subject: a.subject,
-              body: { contentType: a.bodyType, content: a.body },
+              body: renderedBody,
               toRecipients: recipients(a.to),
               ccRecipients: recipients(a.cc),
               bccRecipients: recipients(a.bcc),
@@ -874,7 +971,7 @@ const tools = [
               message: withAttachments(
                 {
                   subject: a.subject,
-                  body: { contentType: a.bodyType, content: a.body },
+                  body: renderedBody,
                   toRecipients: recipients(a.to),
                   ccRecipients: recipients(a.cc),
                   bccRecipients: recipients(a.bcc),
@@ -917,6 +1014,7 @@ const tools = [
         replyToId: graphId("Message to reply to as a threaded draft"),
         replyAll: bool("Reply to all recipients when replyToId is set.", false),
         attachments: mailAttachments(),
+        signature: signatureOpt,
         account: accountOpt,
       },
       ["body"],
@@ -1017,6 +1115,13 @@ const tools = [
           "standalone drafts require a `subject` (or pass `replyToId` for a reply draft)",
         );
       }
+      const renderedBody = applyMailSignature(
+        a.body,
+        a.bodyType,
+        a.account,
+        ctx.provider,
+        a.signature,
+      );
       const files = a.attachments?.length
         ? resolveMailAttachments(a.attachments, ctx.provider.scope.allowedRoots)
         : [];
@@ -1031,7 +1136,7 @@ const tools = [
           body: withAttachments(
             {
               subject,
-              body: { contentType: a.bodyType, content: a.body },
+              body: renderedBody,
               toRecipients: recipients(a.to),
               ccRecipients: recipients(a.cc),
               bccRecipients: recipients(a.bcc),
@@ -1067,6 +1172,7 @@ const tools = [
         body: content("Updated message body."),
         bodyType,
         attachments: mailAttachments(),
+        signature: signatureOpt,
         account: accountOpt,
       },
       ["id"],
@@ -1089,7 +1195,7 @@ const tools = [
         patch.subject = subject;
       }
       if (a.body !== undefined) {
-        patch.body = { contentType: a.bodyType, content: a.body };
+        patch.body = applyMailSignature(a.body, a.bodyType, a.account, ctx.provider, a.signature);
       }
       if (a.to !== undefined) patch.toRecipients = recipients(a.to);
       if (a.cc !== undefined) patch.ccRecipients = recipients(a.cc);

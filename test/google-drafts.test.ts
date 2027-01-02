@@ -183,4 +183,53 @@ describe("ops-google Gmail draft lifecycle and attachments", () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it("appends deterministic local HTML signature with --html-from-text, falls back to --signature, and honors signature: false", async () => {
+    const home = makeTempDir("ops-google-sig-");
+    const prevHome = process.env.OPS_HOME;
+    process.env.OPS_HOME = home;
+    try {
+      const sigDir = join(home, "persona", "signatures");
+      mkdirSync(sigDir, { recursive: true });
+      const defaultSig = join(sigDir, "default.html");
+      writeFileSync(defaultSig, "<div>Best regards,<br>Example User</div>");
+      const realDefaultSig = realpathSync(defaultSig);
+
+      const calls: { args: string[] }[] = [];
+      const cli = makeMockCli(calls);
+
+      await runTool(
+        "google_mail_draft_create",
+        { to: ["prof@example.edu"], subject: "With sig", body: "Hello", signature: true },
+        cli,
+      );
+      const withSig = calls.at(-1);
+      assert.ok(withSig?.args.includes("--signature-file"));
+      assert.ok(withSig?.args.includes(realDefaultSig));
+      assert.ok(withSig?.args.includes("--html-from-text"));
+
+      await runTool(
+        "google_mail_draft_create",
+        { to: ["prof@example.edu"], subject: "No sig", body: "Hello", signature: false },
+        cli,
+      );
+      const withoutSig = calls.at(-1);
+      assert.equal(withoutSig?.args.includes("--signature-file"), false);
+      assert.equal(withoutSig?.args.includes("--signature"), false);
+
+      rmSync(defaultSig);
+      await runTool(
+        "google_mail_draft_update",
+        { id: "r-101", subject: "Fallback", body: "Updated", signature: true },
+        cli,
+      );
+      const fallbackCall = calls.at(-1);
+      assert.ok(fallbackCall?.args.includes("--signature"));
+      assert.equal(fallbackCall?.args.includes("--signature-file"), false);
+    } finally {
+      if (prevHome === undefined) delete process.env.OPS_HOME;
+      else process.env.OPS_HOME = prevHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
